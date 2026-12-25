@@ -1,0 +1,219 @@
+namespace fileserver
+
+priv linear struct Client {
+    socket: std.os.Fd
+    files: Vec<std.os.Fd>
+    token: std.sys.Token
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    scan: u64 = 0
+    sent: u64 = 0
+    close: bool = false
+    sections: Vec<Section> = []
+    current: u64 = 0
+    offset: u64 = 0
+    chunked: bool = false
+    started: u64 = 0
+    summary: str = ""
+    size: u64 = 0
+}
+
+priv fn close_client(move client: Client) needs { std.sys.Net, std.sys.Fs } {
+    let Client { socket, files, .. } = move client
+    for file in move files { std.sys.Fs.close(move file) ?? () }
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn send_next(mut client: Client) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    if client.sent < client.tx.len() {
+        let n = std.sys.Net.send_from(client.socket, client.tx, client.sent)?
+        client.sent += n
+        if client.sent < client.tx.len() { return false }
+        client.tx.clear()
+        client.sent = 0
+    }
+    if client.current < client.sections.len() {
+        let section = client.sections[client.current]
+        if client.offset == 0 { client.tx.push_str(section.prefix) }
+        let size = std.num.min(section.length - client.offset, FILE_CHUNK)
+        if size > 0 {
+            let files = client.files.view_linear()
+            if client.chunked {
+                let member = gzip_member(files[0], section.start + client.offset, size)?
+                client.tx.push_str("${std.text.fmt_hex_u64(member.len(), 0)}\r\n")
+                client.tx.push_bytes(member)
+                client.tx.push_str("\r\n")
+                client.size += member.len()
+            } else {
+                read_section(files[0], section.start + client.offset, size, mut client.tx)?
+            }
+            client.offset += size
+        }
+        if client.offset == section.length {
+            client.current += 1
+            client.offset = 0
+        }
+        if client.chunked && client.current == client.sections.len() { client.tx.push_str("0\r\n\r\n") }
+        return false
+    }
+    true
+}
+
+priv fn duration_text(ns: u64) -> str {
+    if ns < 1000 { return "${ns}ns" }
+    let divisor: u64 = if ns < 1_000_000 { 1000 } else if ns < 1_000_000_000 { 1_000_000 } else { 1_000_000_000 }
+    let unit = if divisor == 1000 { "µs" } else if divisor == 1_000_000 { "ms" } else { "s" }
+    let decimal = "${divisor + ns % divisor}"
+    let n = decimal.len()
+    while n > 1 && decimal.byte(n - 1) == '0' { n -= 1 }
+    let rest = if n == 1 { "" } else { ".${decimal[1..n]}" }
+    "${ns / divisor}$rest$unit"
+}
+
+priv fn prepare_request(c: Config, rules: Vec<Rule>, mut client: Client)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let limits = http.ConnLimits { max_head: 1048576, max_headers: 16384 }
+    let r = Request {}
+    let reply = Reply {}
+    match http.next_head(client.rx.view_of(), mut client.scan, limits) {
+        .More => return,
+        .Refused { status, .. } => {
+            client.close = true
+            reply = if status == 501 { message(405, "405 method not allowed") }
+                else { message(status.to_u64(), "$status ${status_text(status.to_u64())}") }
+        },
+        .Whole { head, end } => {
+            client.close = !head.keep_alive || head.chunked || head.content_length > 0
+            client.started = std.sys.Clock.now()
+            if read_request(client.rx.view_of(), head) is .Some(req) {
+                r = move req
+                reply = route(c, rules, r, mut client.files)
+                client.summary = "${r.method} \"${r.path}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
+            } else {
+                client.close = true
+                reply = message(400, "400 Bad Request")
+            }
+            client.rx.consume(end)
+            client.scan = 0
+        },
+    }
+    write_reply(reply, std.sys.Clock.wall(), r.method == "HEAD", client.close, mut client.tx)
+    client.chunked = reply.gzip && !reply.sections.is_empty()
+    client.size = if client.chunked { reply.bytes.len() } else if r.method == "HEAD" && reply.file { 0 } else { reply.size }
+    client.current = 0
+    if reply.status != 204 && reply.status != 304 { client.sections = move reply.sections }
+}
+
+priv fn advance_client(c: Config, rules: Vec<Rule>, mut client: Client, draining: bool) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if client.tx.is_empty() {
+        if draining || std.sys.Net.recv_upto(client.socket, mut client.rx, 16384)? == 0 { return false }
+    } else {
+        if !send_next(mut client)? { return true }
+        if !client.summary.is_empty() {
+            let duration = duration_text(std.sys.Clock.now() - client.started)
+            log_line("${client.summary} (served in $duration; ${client.size} bytes)")
+            client.summary = ""
+        }
+        if client.close || draining { return false }
+        let files = std.mem.replace(mut client.files, Vec.new_linear<std.os.Fd>())
+        for file in move files { std.sys.Fs.close(move file) ?? () }
+        client.sections = []
+    }
+    if !client.rx.is_empty() { prepare_request(c, rules, mut client) }
+    true
+}
+
+priv fn accept_client(listener: std.os.Fd, token: std.sys.Token, mut poller: std.sys.Poller, mut peers: Vec<Client>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let socket = std.sys.Net.accept_nonblocking(listener)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Poll.register_fd(mut poller, socket.borrow(), token, std.sys.Interest.of(.Readable))?
+    peers.push_linear(Client {
+        socket: move socket
+        token
+        files: Vec.new_linear<std.os.Fd>()
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+    })
+}
+
+priv fn handle_event(c: Config, rules: Vec<Rule>, event: std.sys.PollEvent, draining: bool,
+    mut poller: std.sys.Poller, mut peers: Vec<Client>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    for i in 0..peers.len_linear() {
+        if peers.view_linear()[i].token.raw != event.token.raw { continue }
+        let client = peers.swap_remove(i) ?? return
+        let active = advance_client(c, rules, mut client, draining) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        let interest = if client.tx.is_empty() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+        if active && (try std.sys.Poll.modify_fd(mut poller, client.socket.borrow(), client.token, interest)).is_ok() {
+            peers.push_linear(move client)
+        } else {
+            std.sys.Poll.deregister_fd(mut poller, client.socket.borrow()) ?? ()
+            close_client(move client)
+        }
+        return
+    }
+}
+
+priv fn accept_connections(c: Config, rules: Vec<Rule>, mut poller: std.sys.Poller, mut peers: Vec<Client>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let port = c.port.to_u16()
+    let address = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port)
+    let fallback = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {}) ?? std.sys.Net.listen(fallback, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let next: u64 = 1
+    while std.sys.Signals.try_recv(signals)?.is_none() {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))?
+        for event in events {
+            if event.token.raw == 0 {
+                accept_client(listener, std.sys.Token { raw: next }, mut poller, mut peers) ?? continue
+                next += 1
+            } else {
+                handle_event(c, rules, event, false, mut poller, mut peers)
+            }
+        }
+    }
+    log_line("Requesting server to stop. Please wait...")
+    std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+}
+
+priv fn serve(c: Config, rules: Vec<Rule>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let peers = Vec.new_linear<Client>()
+    defer {
+        for client in move peers { close_client(move client) }
+    }
+    accept_connections(c, rules, mut poller, mut peers)?
+    let deadline = std.sys.Clock.now() + 300_000_000_000
+    let i = peers.len_linear()
+    while i > 0 {
+        i -= 1
+        if peers.view_linear()[i].tx.is_empty() {
+            let idle = peers.swap_remove(i) ?? continue
+            std.sys.Poll.deregister_fd(mut poller, idle.socket.borrow()) ?? ()
+            close_client(move idle)
+        }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !peers.is_empty_linear() && std.sys.Clock.now() < deadline {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))?
+        for event in events {
+            handle_event(c, rules, event, true, mut poller, mut peers)
+        }
+    }
+    log_line("Server closed. Bye!")
+}

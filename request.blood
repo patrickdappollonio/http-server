@@ -1,0 +1,105 @@
+namespace fileserver
+
+priv struct Request {
+    method: str = "GET"
+    proto: str = "HTTP/1.1"
+    path: str = "/"
+    query: str = ""
+    auth: str = ""
+    encoding: str = ""
+    ranges: str = ""
+    if_range: str = ""
+    if_match: str = ""
+    if_none_match: str = ""
+    if_modified: str = ""
+    if_unmodified: str = ""
+}
+
+priv fn request_field(rx: [u8], h: http.RequestHead, key: str) -> str {
+    let span = http.header(rx, h, key) ?? return ""
+    let start = span.off.to_u64()
+    http.text(rx, start, start + span.len.to_u64()) ?? ""
+}
+
+priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
+    let path = ""
+    std.enc.push_percent_decode(mut path, http.path(rx, h)) ?? return .None
+    if path.is_empty() || path.contains("\\") { return .None }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return .None }
+    }
+    .Some(Request {
+        method: http.method_name(h.method)
+        proto: if h.minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
+        path
+        query: http.query_text(rx, h)
+        auth: request_field(rx, h, "Authorization")
+        encoding: request_field(rx, h, "Accept-Encoding")
+        ranges: request_field(rx, h, "Range")
+        if_range: request_field(rx, h, "If-Range")
+        if_match: request_field(rx, h, "If-Match")
+        if_none_match: request_field(rx, h, "If-None-Match")
+        if_modified: request_field(rx, h, "If-Modified-Since")
+        if_unmodified: request_field(rx, h, "If-Unmodified-Since")
+    })
+}
+
+priv fn query_field(field: str) -> Option<std.text.Pair> {
+    if field.is_empty() || field.contains(";") { return .None }
+    let pair = std.text.split_once(field, "=") ?? std.text.Pair { before: field.clone(), after: "" }
+    let before = ""
+    let after = ""
+    std.enc.push_percent_decode_form(mut before, pair.before) ?? return .None
+    std.enc.push_percent_decode_form(mut after, pair.after) ?? return .None
+    .Some(std.text.Pair { before, after })
+}
+
+priv fn query_value(query: str, key: str) -> str {
+    if query.is_empty() { return "" }
+    for field in query.split("&") {
+        if query_field(field) is .Some(p) && p.before == key { return p.after }
+    }
+    ""
+}
+
+priv fn log_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let fields: Vec<std.text.Pair> = []
+    let redacted = false
+    for field in query.split("&") {
+        let .Some(p) = query_field(field) else { continue }
+        if p.before == "token" {
+            if redacted { continue }
+            redacted = true
+            p.after = "REDACTED"
+        }
+        fields.push(move p)
+    }
+    fields.sort_by { a, b => a.before.cmp(b.before) }
+    let out = ""
+    for p in fields {
+        out.push(if out.is_empty() { "?" } else { "&" })
+        std.enc.push_percent(mut out, p.before, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, p.after, .Component)
+    }
+    out.replace("%20", "+")
+}
+
+priv fn safe_relative(path: str) -> Option<str> {
+    if path.contains("\\") || path.contains("\0") || std.path.has_win_prefix(path) { return .None }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            let _ = parts.pop() ?? return .None
+        } else if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn log_destination(url: str) -> str {
+    let parts = std.text.split_once(url, "?") ?? return url.clone()
+    "${parts.before}${log_query(parts.after)}"
+}

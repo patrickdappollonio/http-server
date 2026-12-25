@@ -1,0 +1,123 @@
+namespace fileserver
+
+priv struct Section {
+    start: u64
+    length: u64
+    prefix: str = ""
+}
+
+priv fn range_number(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(n)
+}
+
+priv fn parse_ranges(s: str, size: u64) -> Result<Vec<Section>, str> {
+    let sections: Vec<Section> = []
+    if s.is_empty() { return .Ok([]) }
+    if !s.starts_with("bytes=") { return .Err("invalid range") }
+    let count: u64 = 1
+    for i in 6..s.len() {
+        if s.byte(i) == ',' { count += 1 }
+        if count > 200 { return .Ok([]) }
+    }
+    let skipped = false
+    let total: u64 = 0
+    for entry in s[6..s.len()].clone().split(",") {
+        let spec = entry.trim()
+        if spec.is_empty() { continue }
+        let pair = std.text.split_once(spec, "-") ?? return .Err("invalid range")
+        let left = pair.before.trim()
+        let right = pair.after.trim()
+        let start: u64 = 0
+        let end = size
+        if left.is_empty() {
+            let .Some(suffix) = range_number(right) else { return .Err("invalid range") }
+            start = size - std.num.min(size, suffix)
+        } else {
+            let .Some(pos) = range_number(left) else { return .Err("invalid range") }
+            if pos >= size {
+                skipped = true
+                continue
+            }
+            start = pos
+            if !right.is_empty() {
+                let .Some(last) = range_number(right) else { return .Err("invalid range") }
+                if last < start { return .Err("invalid range") }
+                end = std.num.min(size, last + 1)
+            }
+        }
+        let length = end - start
+        if length > size - total { return .Ok([]) }
+        total += length
+        sections.push(Section { start, length })
+    }
+    if skipped && sections.is_empty() && size != 0 { return .Err("invalid range: failed to overlap") }
+    .Ok(move sections)
+}
+
+priv fn date_seconds(text: str) -> i64 {
+    let .Some(date) = http.parse_date(text) else { return std.i64.MIN }
+    date.ns / 1_000_000_000
+}
+
+priv fn content_range(section: Section, size: u64) -> str {
+    let last = section.start + section.length
+    let stop = if last == 0 { "-1" } else { "${last - 1}" }
+    "bytes ${section.start}-$stop/$size"
+}
+
+priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp) -> Reply
+    needs { std.sys.Random } {
+    let reply = Reply { kind: kind.clone() }
+    let seconds = modified.ns / 1_000_000_000
+    if modified.ns != 0 {
+        reply.headers.push("Last-Modified: ${http_date(modified)}\r\n")
+    }
+    let unmodified = date_seconds(r.if_unmodified)
+    if (!r.if_match.is_empty() && r.if_match != "*") ||
+        (r.if_match.is_empty() && modified.ns != 0 && unmodified != std.i64.MIN && unmodified < seconds) {
+        reply.status = 412
+        return reply
+    }
+    if r.if_none_match == "*" || (r.if_none_match.is_empty() && modified.ns != 0 && date_seconds(r.if_modified) >= seconds) {
+        reply.kind = ""
+        reply.status = 304
+        return reply
+    }
+    let requested = if r.if_range.is_empty() || (modified.ns != 0 && date_seconds(r.if_range) == seconds) { r.ranges.clone() } else { "" }
+    let sections = match parse_ranges(requested, size) {
+        .Err(reason) => {
+            let error = http_error(416, reason)
+            if reason == "invalid range: failed to overlap" { error.headers.push("Content-Range: bytes */$size\r\n") }
+            return error
+        },
+        .Ok(items) => items,
+    }
+    if sections.is_empty() {
+        sections.push(Section { start: 0, length: size })
+    } else {
+        reply.status = 206
+        if sections.len() == 1 {
+            reply.headers.push("Content-Range: ${content_range(sections[0], size)}\r\n")
+        } else {
+            let raw = std.sys.Random.bytes(30) ?? return http_error(500, "unable to create multipart response")
+            let boundary = std.enc.hex_str(raw)
+            reply.kind = "multipart/byteranges; boundary=$boundary"
+            let sep = ""
+            for section in mut sections {
+                section.prefix = "${sep}--$boundary\r\nContent-Range: ${content_range(section, size)}\r\nContent-Type: $kind\r\n\r\n"
+                sep = "\r\n"
+            }
+            sections.push(Section { start: 0, length: 0, prefix: "\r\n--$boundary--\r\n" })
+        }
+    }
+    reply.file = true
+    for section in sections { reply.size += section.prefix.len() + section.length }
+    if r.method != "HEAD" && reply.size != 0 { reply.sections = move sections }
+    reply
+}

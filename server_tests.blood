@@ -1,0 +1,149 @@
+namespace fileserver
+
+test "health response ETag is the quoted SHA-1 of the bytes on the wire" {
+    assert entity_tag(b"OK") == "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+}
+
+test "byte ranges are inclusive, clipped and bounded by the file" {
+    let .Ok(items) = parse_ranges("bytes=0-1,4-90,-2", 8) else { assert false; return }
+    assert items.len() == 3
+    assert items[0].length == 2
+    assert items[1].start == 4 && items[1].length == 4
+    assert items[2].start == 6 && items[2].length == 2
+    let .Ok(too_many) = parse_ranges("bytes=${std.text.repeat("0-0,", 201)}", 1024) else { assert false; return }
+    assert too_many.is_empty()
+    assert parse_ranges("bytes=90-", 8).is_err()
+    assert parse_ranges("bytes=0-18446744073709551616", 8).is_err()
+}
+
+test "request paths cannot escape the configured directory" {
+    assert safe_relative("sub/../file.txt") == .Some("file.txt")
+    assert safe_relative("../file.txt").is_none()
+    assert safe_relative("sub/../../file.txt").is_none()
+    assert safe_relative("..\\file.txt").is_none()
+}
+
+test "log query sorts fields and redacts repeated and encoded tokens" {
+    assert log_query("token=hunter2&z=hello%20world&%74oken=secret&a=x") == "?a=x&token=REDACTED&z=hello+world"
+    assert log_destination("/dest?token=secret&arg=x") == "/dest?arg=x&token=REDACTED"
+}
+
+test "ETags describe the compressed response and respect the configured limit" {
+    let c = Config { gzip: true, etag_max_size: 128 }
+    let r = Request { encoding: "gzip" }
+    let body = std.text.repeat("abc ", 1024)
+    let reply = message(200, body)
+    apply_headers(c, r, mut reply)
+    assert reply.gzip && reply.size <= 128
+    let decoded = std.compress.gzip.decompress(reply.bytes, body.len()) ?? []
+    assert decoded == std.bytes.of_str(body)
+    assert reply.headers.contains(entity_tag(reply.bytes))
+    let cached = message(200, body)
+    r.if_none_match = entity_tag(reply.bytes)
+    apply_headers(c, r, mut cached)
+    assert cached.status == 304 && cached.bytes.is_empty()
+    let plain = message(200, body)
+    r.encoding = "gzip;q=0"
+    apply_headers(c, r, mut plain)
+    assert !plain.gzip && !plain.headers.contains("Etag:")
+}
+
+test "wire request uses decoded path and form parameters, preserving raw query" {
+    let raw = "GET /a%20b?output=plain-list&foo=a+b HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n"
+    let .Ok(h) = try http.parse_head(raw, raw.len()) else { assert false; return }
+    let .Some(r) = read_request(raw, h) else { assert false; return }
+    assert r.path == "/a b"
+    let bad = "GET /line%0A HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let .Ok(head) = try http.parse_head(bad, bad.len()) else { assert false; return }
+    assert read_request(bad, head).is_none()
+    assert r.ranges == "bytes=0-3"
+    assert query_value(r.query, "foo") == "a b"
+    assert r.query == "output=plain-list&foo=a+b"
+}
+
+test "file types preserve case-sensitive mappings, sniffing, and empty-file charset" {
+    assert media_type("Dockerfile", b"FROM scratch") == "text/x-dockerfile; charset=utf-8"
+    assert media_type("index.html", b"") == "text/html"
+    assert media_type("no-extension", b"text") == "text/plain; charset=utf-8"
+    assert media_type("file.bin", b"abc") == "application/octet-stream"
+    assert media_type("legacy.txt", b"caf\xe9 caf\xe9 caf\xe9 caf\xe9 ") == "text/plain; charset=ISO-8859-1"
+}
+
+test "file HEAD, conditional dates, and partial responses have separate metadata" {
+    provide { std.sys.Host } {
+        let stamp = std.time.Timestamp { ns: 1_000_000_000 }
+        let r = Request { method: "HEAD" }
+        let head = file_plan(r, "text/plain", 30, stamp)
+        assert head.sections.is_empty() && head.size == 30
+        r.method = "GET"
+        r.ranges = "bytes=2-9"
+        let empty = file_plan(r, "text/plain", 0, stamp)
+        assert empty.sections.is_empty() && empty.size == 0
+        let partial = file_plan(r, "text/plain", 30, stamp)
+        assert partial.status == 206 && partial.size == 8
+        r.if_range = "Thu, 01 Jan 1970 00:00:00 GMT"
+        assert file_plan(r, "text/plain", 30, stamp).status == 200
+        r.if_modified = "Thu, 01 Jan 1970 00:00:01 GMT"
+        assert file_plan(r, "text/plain", 30, stamp).status == 304
+    }
+}
+
+test "method and basename filters precede CORS and authentication" {
+    provide { std.sys.Host } {
+        let c = Config { cors: true, username: "alice", password: "secret", prefix: "/private/" }
+        let opened = Vec.new_linear<std.os.Fd>()
+        let r = Request { method: "POST", path: "/private/.http-server.yaml" }
+        let denied = route(c, [], r, mut opened)
+        assert denied.status == 405 && denied.headers.is_empty()
+        r.method = "GET"
+        let hidden = route(c, [], r, mut opened)
+        assert hidden.status == 404 && !hidden.headers.contains("Access-Control")
+        r.path = "/private/_/health"
+        let health = route(c, [], r, mut opened)
+        assert health.status == 200 && health.headers.contains("Access-Control-Allow-Origin: *")
+        r.path = "/private/"
+        assert route(c, [], r, mut opened).status == 401
+        r.path = "//other/index.html"
+        assert route(c, [], r, mut opened).headers.contains("Location: /other/\r\n")
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
+}
+
+test "serve files under root only, denying configuration, rules and aliases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("serve")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        let c = Config { path: root.clone(), force_download_extensions: ["TXT"] }
+        std.sys.Fs.make_dir_all("$root/.http-server-temp")?
+        std.sys.write_text("$root/.http-server-temp/secret", "private")?
+        std.sys.write_text("$root/_redirections", "private")?
+        std.sys.write_text("$root/hello.txt", "public")?
+        std.sys.write_text(dir.join("outside")?, "private")?
+        let denied: Vec<str> = ["/_redirects", "/_redirections", "/.http-server-temp/secret", "/../outside"]
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("_redirections", "$root/rules")?
+            std.sys.Fs.symlink("../outside", "$root/leak")?
+            std.sys.Fs.symlink(".http-server-temp", "$root/config")?
+            denied.push("/rules")
+            denied.push("/leak")
+            denied.push("/config/secret")
+        }
+        std.sys.write_text("$root/big.txt", std.text.repeat("abcd", 60000))?
+        let opened = Vec.new_linear<std.os.Fd>()
+        for path in denied {
+            let reply = route(c, [], Request { path: path.clone() }, mut opened)
+            assert reply.status == 404
+        }
+        let short = Config { path: root.clone(), etag_max_size: 4096, gzip: true }
+        let zipped = route(short, [], Request { path: "/big.txt", encoding: "gzip" }, mut opened)
+        assert zipped.headers.contains(entity_tag(zipped.bytes))
+        assert (std.compress.gzip.decompress(zipped.bytes, 240000) ?? []).len() == 240000
+        for item in move opened { std.sys.Fs.close(move item) ?? () }
+        let opened = Vec.new_linear<std.os.Fd>()
+        let full = route(c, [], Request { path: "/hello.txt" }, mut opened)
+        assert full.status == 200 && full.bytes == std.bytes.of_str("public")
+        assert full.headers.contains("attachment; filename=\"hello.txt\"")
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
+}
