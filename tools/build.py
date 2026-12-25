@@ -49,9 +49,15 @@ def archive(target, version):
                            encoding="utf-8")
         windows = target.startswith("windows_")
         binary = work / ("http-server.exe" if windows else "http-server")
+        env = {**os.environ, "BLOOD_CPU": "generic"}
+        if target.startswith("darwin_"):
+            env["MACOSX_DEPLOYMENT_TARGET"] = "14.4"
         subprocess.run(["blood", "build", "--target", TARGETS[target], "-o", binary.name],
-                       cwd=work, env={**os.environ, "BLOOD_CPU": "generic"}, check=True)
+                       cwd=work, env=env, check=True)
         files = [Path("LICENSE"), Path("README.md"), binary]
+        notices = Path("THIRD_PARTY_NOTICES.md")
+        if notices.is_file():
+            files.append(notices)
         if windows:
             with zipfile.ZipFile(dist / f"http-server_{target}.zip", "w", zipfile.ZIP_DEFLATED) as out:
                 for file in files:
