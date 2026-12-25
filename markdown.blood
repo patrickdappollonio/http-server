@@ -1,0 +1,268 @@
+namespace fileserver
+
+priv struct MdDocument {
+    priv out: str = ""
+    priv ids: Map<str, u64> = Map.new()
+    priv mermaid: bool = false
+    priv definitions: bool = false
+    priv definition_depth: u64 = 0
+    priv description: Option<md.Fit> = .None
+    priv notes: MdFootnotes = MdFootnotes {}
+}
+
+pub fn markdown_html(source: str, assets: str) -> str {
+    let doc = MdDocument {}
+    let stream = md.EventStream.new(.Gfm)
+    let notes = if source.contains("[^") && source.contains("]:") {
+        let main_text = md_collect_notes(mut doc.notes, source)
+        md_blocks(mut doc, mut stream, main_text, 0)
+        md_render_notes(mut doc, mut stream, mut main_text)
+    } else {
+        md_blocks(mut doc, mut stream, source, 0)
+        []
+    }
+    if doc.mermaid {
+        doc.out.push("<script src=\"${md_escape(assets)}mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>")
+    }
+    md_endnotes(mut doc, notes)
+    doc.out
+}
+
+priv fn md_id(mut ids: Map<str, u64>, text: [u8]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for b in text {
+        if std.text.is_ascii_alnum(b) {
+            bytes.push_byte(std.text.ascii_lower(b))
+        } else if b is '_' | '-' | ' ' | '\t' {
+            bytes.push_byte('-')
+        } else if b == '\n' {
+            bytes.clear()
+        }
+    }
+    let base = if bytes.is_empty() { "heading" } else { std.text.from_utf8_lossy(bytes.view_of()) }
+    if ids.lookup(base) is .Some(next) {
+        let n = next
+        while ids.contains("$base-$n") { n += 1 }
+        let unique = "$base-$n"
+        ids.insert(move base, n + 1)
+        ids.insert(unique.clone(), 1)
+        return unique
+    }
+    ids.insert(base.clone(), 1)
+    base
+}
+
+priv fn md_verbatim(batch: md.Batch, span: md.Span, source: str, raw: bool) -> str {
+    let text = span.slice(batch.text)
+    let result = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < text.len {
+        let end = std.bytes.find_byte(text, start, text.len, '\n')
+        result.push_bytes(text[start..end])
+        if end == text.len { break }
+        let lf = span.start + end
+        let origin = batch.source_span(md.Span { start: lf, end: lf + 1 })
+        if origin.start < source.len() && source.byte(origin.start) == '\r' {
+            result.push_byte('\r')
+        }
+        if !raw || !origin.is_empty() { result.push_byte('\n') }
+        start = end + 1
+    }
+    std.text.from_utf8_lossy(result.view_of())
+}
+
+priv fn md_code(mut doc: MdDocument, info: [u8], code: str) {
+    let lang = std.text.from_utf8_lossy(info).trim()
+    let first = lang.find(" ") ?? lang.len()
+    let name = lang[0..first].clone()
+    let body = md_escape(code)
+    if name == "mermaid" {
+        doc.mermaid = true
+        doc.out.push("<pre class=\"mermaid\">")
+        doc.out.push(body.replace("&quot;", "&#34;").replace("'", "&#39;"))
+        doc.out.push("</pre>")
+    } else {
+        doc.out.push("<pre><code")
+        if !name.is_empty() { doc.out.push(" class=\"language-${md_escape(name)}\"") }
+        doc.out.push(">")
+        doc.out.push(body)
+        doc.out.push("</code></pre>\n")
+    }
+}
+
+priv fn md_column(mut out: str, tag: str, align: md.Align) {
+    let side = match align {
+        .Left => "left",
+        .Right => "right",
+        .Center => "center",
+        .None => "",
+    }
+    if side.is_empty() { out.push("<$tag>") }
+    else { out.push("<$tag style=\"text-align:$side\">") }
+}
+
+priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], columns: [md.TableColumn], start: u64) {
+    doc.out.push("<table>\n<thead>\n<tr>\n")
+    for column in columns {
+        md_column(mut doc.out, "th", column.align)
+        md_inline(mut doc, mut parser, column.cell.slice(text), true)
+        doc.out.push("</th>\n")
+    }
+    doc.out.push("</tr>\n</thead>\n")
+    let row_start = start
+    let cells: Vec<md.Span> = []
+    // The md renderer bounds synthesized cells to prevent quadratic growth on ragged tables.
+    let padding_budget = 1024 + text.len / 8
+    if start < text.len { doc.out.push("<tbody>\n") }
+    while row_start < text.len {
+        let end = std.bytes.find_byte(text, row_start, text.len, '\n')
+        let row = text[row_start..end]
+        md.split_table_row(row, mut cells)
+        doc.out.push("<tr>\n")
+        for i in 0..columns.len {
+            if i >= cells.len() {
+                if padding_budget == 0 { break }
+                padding_budget -= 1
+            }
+            md_column(mut doc.out, "td", columns[i].align)
+            if i < cells.len() { md_inline(mut doc, mut parser, cells[i].slice(row), true) }
+            doc.out.push("</td>\n")
+        }
+        doc.out.push("</tr>\n")
+        row_start = end + 1
+    }
+    if start < text.len { doc.out.push("</tbody>\n") }
+    doc.out.push("</table>\n")
+}
+
+priv fn md_list_item(mut out: str, kind: md.ListKind, position: md.ItemPosition, newline: bool) {
+    if position is .First { .. } {
+        match kind {
+            .Bullet => out.push("<ul>\n"),
+            .Ordered { start } => {
+                if start == 1 { out.push("<ol>\n") }
+                else { out.push("<ol start=\"$start\">\n") }
+            }
+        }
+    }
+    out.push(if newline { "<li>\n" } else { "<li>" })
+}
+
+priv fn md_checkbox(mut out: str, task: md.TaskState) {
+    if !(task is .None) {
+        out.push("<input ")
+        if task is .Checked { out.push("checked=\"\" ") }
+        out.push("disabled=\"\" type=\"checkbox\"> ")
+    }
+}
+
+priv fn md_close_definitions(mut doc: MdDocument) {
+    md_close_description(mut doc)
+    if doc.definitions {
+        doc.out.push("</dl>\n")
+        doc.definitions = false
+    }
+}
+
+priv fn md_blocks(mut doc: MdDocument, mut stream: md.EventStream, source: str, start: u64) {
+    let body = source[start..source.len()]
+    if body.contains("]:") {
+        let point = stream.begin_index()
+        stream.feed(body) { _, mut _ => {} }
+        stream.rewind(move point)
+    }
+    stream.feed(body) { batch, mut parser =>
+        md_batch(mut doc, mut parser, batch, source)
+    }
+    stream.finish() { batch, mut parser =>
+        md_batch(mut doc, mut parser, batch, source)
+    }
+    md_close_definitions(mut doc)
+}
+
+priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, source: str) {
+    let events = batch.events
+    let quotes: Vec<bool> = []
+    let skip_marker = false
+    for i in 0..events.len {
+        let next = i + 1
+        let follows = next < events.len && !(events[next] is .EndItem | .EndList { .. })
+        if doc.description.is_some() && doc.definition_depth < 64 && events[i] is .Code { text, .. } {
+            let start = batch.sources[i].start
+            if start < source.len() && source.byte(start) is ' ' | '\t' {
+                md_description_blocks(mut doc, mut parser, md_verbatim(batch, text, source, true))
+                continue
+            }
+        }
+        md_close_description(mut doc)
+        if !(events[i] is .Para { .. }) { md_close_definitions(mut doc) }
+        match events[i] {
+            .Heading { level, text } => {
+                if skip_marker {
+                    skip_marker = false
+                    if level == 2 { doc.out.push("<hr>\n") }
+                    continue
+                }
+                let title = text.slice(batch.text)
+                let id = md_id(mut doc.ids, title)
+                doc.out.push("<h$level class=\"content-header\" id=\"$id\">")
+                md_inline(mut doc, mut parser, title)
+                doc.out.push("<a href=\"#$id\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h$level>")
+            }
+            .Rule => doc.out.push("<hr>\n"),
+            .Code { info, text } => md_code(mut doc, info.slice(batch.text), md_verbatim(batch, text, source, false)),
+            .Raw { text } => doc.out.push(md_verbatim(batch, text, source, true)),
+            .Table { text, layout } => md_table(mut doc, mut parser, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body),
+            .Quote { count } => {
+                for depth in 0..count {
+                    let special = depth + 1 == count && md_admonition(mut doc.out, batch, i, source)
+                    quotes.push(special)
+                    if special { skip_marker = true }
+                    else { doc.out.push("<blockquote>\n") }
+                }
+            }
+            .EndQuote { count } => {
+                for _ in 0..count {
+                    let special = quotes.pop() ?? false
+                    doc.out.push(if special { "</div>" } else { "</blockquote>\n" })
+                }
+            }
+            .Item { kind, position, task } => {
+                md_list_item(mut doc.out, kind, position, follows && !md.is_tight_para(events, next))
+                if !follows { md_checkbox(mut doc.out, task) }
+            }
+            .EndItem => doc.out.push("</li>\n"),
+            .EndList { kind, count } => {
+                let end = if kind is .Bullet { "</li>\n</ul>\n" } else { "</li>\n</ol>\n" }
+                for _ in 0..count { doc.out.push(end) }
+            }
+            .Para { text, .. } => {
+                let raw = text.slice(batch.text)
+                let offset: u64 = 0
+                if skip_marker {
+                    skip_marker = false
+                    let lf = std.bytes.find_byte(raw, 0, raw.len, '\n')
+                    if lf == raw.len { continue }
+                    offset = lf + 1
+                }
+                let content = raw[offset..raw.len]
+                if md_definition(mut doc, mut parser, content, source, batch.sources[i].end) { continue }
+                md_close_definitions(mut doc)
+                let tight = md.is_tight_para(events, i)
+                if !tight { doc.out.push("<p>") }
+                if i > 0 && events[i - 1] is .Item { task, .. } {
+                    if task is .None && content.len == 3 && content[0] == '[' && content[2] == ']' && content[1] is ' ' | 'x' | 'X' {
+                        md_checkbox(mut doc.out, if content[1] == ' ' { .Unchecked } else { .Checked })
+                    } else {
+                        md_checkbox(mut doc.out, task)
+                        md_inline(mut doc, mut parser, content)
+                    }
+                } else {
+                    md_inline(mut doc, mut parser, content)
+                }
+                if !tight { doc.out.push("</p>\n") }
+                else if follows { doc.out.push("\n") }
+            }
+        }
+    }
+}
