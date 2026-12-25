@@ -5,6 +5,7 @@ pub const VERSION: str = "development"
 pub struct Config {
     pub port: u64 = 5000,
     pub path: str = "./",
+    pub timezone: str = ":local",
     pub prefix: str = "/",
     pub cors: bool = false,
     pub username: str = "",
@@ -182,11 +183,18 @@ pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.F
         }
         return .Ok(.None)
     }
+    opts.config.timezone = std.sys.Env.var("TZ") ?? ":local"
     let settings = config_settings()
     for flag in flags {
         if opts.changed.contains(flag.name) || flag.name == "help" || flag.name == "version" { continue }
-        let value = option_env(flag) ?? (settings.get(flag.name) ?? continue)
-        let _ = apply_option(mut opts, flag, value)
+        if option_env(flag) is .Some(value) {
+            let _ = apply_option(mut opts, flag, value)
+            continue
+        }
+        match settings.get(flag.name) ?? continue {
+            .Scalar(value) => { let _ = apply_option(mut opts, flag, value) },
+            .Extensions(extensions) => opts.config.force_download_extensions = extensions,
+        }
     }
     if validate_options(mut opts) is .Err(message) {
         return .Err("unable to validate configuration: $message")

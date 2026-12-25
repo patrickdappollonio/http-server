@@ -7,7 +7,12 @@ priv fn config_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } 
     .Some(stat.kind)
 }
 
-priv fn config_settings() -> Map<str, str> needs { std.sys.Fs } {
+priv enum ConfigSetting {
+    Scalar(str),
+    Extensions(Vec<str>),
+}
+
+priv fn config_settings() -> Map<str, ConfigSetting> needs { std.sys.Fs } {
     let extensions: Vec<str> = [".json", ".toml", ".yaml", ".yml", ".properties", ".props", ".prop", ".hcl", ".tfvars", ".dotenv", ".env", ".ini", ""]
     for suffix in extensions {
         let file = ".http-server$suffix"
@@ -19,8 +24,8 @@ priv fn config_settings() -> Map<str, str> needs { std.sys.Fs } {
     Map.new()
 }
 
-priv fn config_yaml(contents: str) -> Map<str, str> {
-    let settings = Map.new<str, str>()
+priv fn config_yaml(contents: str) -> Map<str, ConfigSetting> {
+    let settings = Map.new<str, ConfigSetting>()
     let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
     let doc = yaml.parse_all_with(contents, options) ?? return settings
     let .Some(root) = doc.root_id() else { return settings }
@@ -32,7 +37,18 @@ priv fn config_yaml(contents: str) -> Map<str, str> {
         let .Some(id) = doc.resolve(node) else { continue }
         if doc.is_null(id) { continue }
         let name = std.text.ascii_lower_str(doc.as_str(key) ?? continue)
-        settings.insert(name, config_value(doc, id))
+        if name == "force-download-extensions" && doc.kind(id) == .Seq {
+            let extensions: Vec<str> = []
+            let next = doc.first_child(id)
+            while next is .Some(item) {
+                next = doc.next_child(id, item)
+                let .Some(target) = doc.resolve(item) else { continue }
+                if !doc.is_null(target) && doc.as_str(target) is .Some(ext) { extensions.push(ext) }
+            }
+            settings.insert(name, .Extensions(extensions))
+        } else {
+            settings.insert(name, .Scalar(config_value(doc, id)))
+        }
     }
     settings
 }

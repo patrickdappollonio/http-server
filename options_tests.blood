@@ -20,8 +20,9 @@ test "help and version bypass invalid server settings" {
 test "explicit CLI values override environment aliases and YAML" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("site")?
-        std.sys.write_text(".http-server.yaml", "Port: 0\npath: missing\nbanner: |\n  line one\n  line two\ngzip: true\ntitle: 'file title'\nhide-links: TRUE\n")?
+        std.sys.write_text(".http-server.yaml", "Port: 0\npath: missing\nbanner: |\n  line one\n  line two\ngzip: true\ntitle: 'file title'\nhide-links: TRUE\nforce-download-extensions:\n  - jpg\n  - min.js\n  - Dockerfile\n  - .env\n  - 'a,b'\n")?
         std.sys.Env.TestControl.set("PORT", "20")
+        std.sys.Env.TestControl.set("TZ", "America/Toronto")
         std.sys.Env.TestControl.set("FILE_SERVER_PORT", "25")
         std.sys.Env.TestControl.set("FILE_SERVER_PATH", "site")
         std.sys.Env.TestControl.set("PATH", "not-the-site")
@@ -38,6 +39,7 @@ test "explicit CLI values override environment aliases and YAML" {
             return
         }
         assert c.port == 8080
+        assert c.timezone == "America/Toronto"
         assert c.path == "site"
         assert c.prefix == "/a-b/c_d/"
         assert c.title == "alias"
@@ -52,6 +54,26 @@ test "explicit CLI values override environment aliases and YAML" {
         }
         assert env.port == 20 && env.gzip
         assert env.force_download_extensions == ["ignore"]
+        std.sys.Env.TestControl.unset("FORCE_DOWNLOAD_EXTENSIONS")
+        std.sys.Env.TestControl.set("TZ", "")
+        let .Ok(.Some(file)) = configure() else {
+            assert false
+            return
+        }
+        assert file.force_download_extensions == ["jpg", "min.js", "Dockerfile", ".env", "a,b"]
+        assert file.timezone == ""
+        std.sys.write_text(".http-server.yaml", "formats: &formats [zip, pdf]\nforce-download-extensions: *formats\n")?
+        let .Ok(.Some(alias)) = configure() else {
+            assert false
+            return
+        }
+        assert alias.force_download_extensions == ["zip", "pdf"]
+        std.sys.write_text(".http-server.yaml", "force-download-extensions: 'jpg,\"a,b\"'\n")?
+        let .Ok(.Some(scalar)) = configure() else {
+            assert false
+            return
+        }
+        assert scalar.force_download_extensions == ["jpg", "a,b"]
     }
 }
 
@@ -72,6 +94,7 @@ test "first config file wins and invalid YAML is ignored" {
             return
         }
         assert defaults.port == 5000
+        assert defaults.timezone == ":local"
         assert defaults.etag_max_size == 5242880
         std.sys.write_text(".http-server.json", "port: 8e2\nusername: 0123\npassword: '0123'\n---\nport: 0")?
         let .Ok(.Some(first)) = configure() else {
@@ -86,7 +109,7 @@ test "first config file wins and invalid YAML is ignored" {
     }
 }
 
-test "flag syntax and validation errors use the user's original values" {
+test "flag syntax and validation errors describe inclusive limits and omit secrets" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Env.TestControl.push_arg("-é")
         assert configure().err() == .Some("unknown shorthand flag: 'Ã' in -é")
@@ -108,13 +131,23 @@ test "flag syntax and validation errors use the user's original values" {
         std.sys.Env.TestControl.clear_args()
         std.sys.Env.TestControl.push_arg("-p-1")
         std.sys.Env.TestControl.push_arg("--pathprefix=/bad//")
-        std.sys.Env.TestControl.push_arg("--jwt-key=key")
+        std.sys.Env.TestControl.push_arg("--jwt-key=test-signing-key")
+        std.sys.Env.TestControl.push_arg("--password=test-password")
         std.sys.Env.TestControl.push_arg("--username=name")
         let errors = configure().err() ?? ""
-        assert errors.starts_with("unable to validate configuration: multiple errors occurred:\n  - Parameter \"port\" is invalid: value must be less than 1")
+        assert errors.starts_with("unable to validate configuration: multiple errors occurred:\n  - Parameter \"port\" is invalid: value must be at least 1")
         assert errors.contains("Parameter \"pathprefix\"")
         assert errors.contains("cannot be used in conjunction with JWTSigningKey")
-        assert errors.ends_with("cannot be used in conjunction with Username (current value: \"key\")")
+        assert errors.contains("Parameter \"password\" is invalid: cannot be used in conjunction with JWTSigningKey")
+        assert errors.contains("Parameter \"jwt-key\" is invalid: cannot be used in conjunction with Username")
+        assert !errors.contains("test-signing-key") && !errors.contains("test-password")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("-p65536")
+        let title = "é".repeat(101)
+        std.sys.Env.TestControl.push_arg("--title=$title")
+        let limits = configure().err() ?? ""
+        assert limits.contains("Parameter \"port\" is invalid: value must be at most 65535")
+        assert limits.contains("Parameter \"title\" is invalid: value must be at most 100 characters")
     }
 }
 
@@ -131,7 +164,19 @@ test "custom pages, CSS containment, ETag units and startup messages" {
         std.sys.Env.TestControl.push_arg("--custom-404=site/404.html")
         std.sys.Env.TestControl.push_arg("--custom-css-file=elsewhere.css")
         assert (configure().err() ?? "").contains("outside the server's path")
-        std.sys.Env.TestControl.push_arg("--custom-css-file=site/theme.css")
+        std.sys.Fs.make_dir_all("site-other")?
+        std.sys.write_text("site-other/theme.css", "")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site-other/theme.css")
+        assert (configure().err() ?? "").contains("outside the server's path")
+        std.sys.Fs.symlink("../site-other/theme.css", "site/escape.css")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/escape.css")
+        assert configure().is_err()
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site")
+        assert (configure().err() ?? "").contains("parameter \"custom-css-file\"")
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/missing.css")
+        assert (configure().err() ?? "").contains("parameter \"custom-css-file\"")
+        std.sys.Fs.symlink("theme.css", "site/link.css")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/link.css")
         std.sys.Env.TestControl.push_arg("--etag-max-size=12MB")
         assert configure().err() == .Some("unable to validate configuration: unable to parse ETag max size: invalid size suffix: MB")
         std.sys.Env.TestControl.push_arg("--etag-max-size=12 k")
@@ -140,6 +185,6 @@ test "custom pages, CSS containment, ETag units and startup messages" {
             return
         }
         assert c.etag_max_size == 12288
-        assert startup(c, 0) == "SETUP:\n > Configured to use port: 5000\n > Serving path: site\n > Using custom 404 page: site/404.html\n > Using custom 404 status code: \"200 OK\"\n > ETag headers enabled for files smaller than 12 k\n > Using custom CSS file: site/theme.css\n > Redirections enabled from \"site/_redirections\" (found 0 redirections)\n"
+        assert startup(c, 0) == "SETUP:\n > Configured to use port: 5000\n > Serving path: site\n > Using custom 404 page: site/404.html\n > Using custom 404 status code: \"200 OK\"\n > ETag headers enabled for files smaller than 12 k\n > Using custom CSS file: site/link.css\n > Redirections enabled from \"site/_redirections\" (found 0 redirections)\n"
     }
 }
