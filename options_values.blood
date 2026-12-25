@@ -1,0 +1,140 @@
+namespace fileserver
+
+priv fn option_integer(value: str) -> Result<i64, str> {
+    let sign: u64 = if value.starts_with("-") || value.starts_with("+") { 1 } else { 0 }
+    let radix: u8 = 10
+    let start = sign
+    if value.len() > sign + 1 && value.byte(sign) == '0' {
+        radix = match std.text.ascii_lower(value.byte(sign + 1)) {
+            'x' => 16,
+            'o' => 8,
+            'b' => 2,
+            _ => 8,
+        }
+        if std.text.ascii_lower(value.byte(sign + 1)) is 'x' | 'o' | 'b' { start += 2 }
+    }
+    let digits = value[start..value.len()].clone()
+    if digits.contains("+") || digits.contains("-") { return .Err("invalid syntax") }
+    if digits.contains("__") || digits.ends_with("_") || (start == sign && digits.starts_with("_")) {
+        return .Err("invalid syntax")
+    }
+    let number = value[0..sign].clone()
+    number.push(digits.replace("_", ""))
+    let parsed = std.num.parse_i64_radix(number, radix) catch {
+        std.Malformed { .. } => return .Err("invalid syntax"),
+        std.Overflow { .. } => return .Err("value out of range"),
+    }
+    .Ok(parsed)
+}
+
+priv fn option_csv_error(record: u64, line: u64, column: u64, quoted: bool) -> str {
+    let prefix = if record == line { "" } else { "record on line $record; " }
+    let reason = if quoted { "extraneous or missing \" in quoted-field" } else { "bare \" in non-quoted-field" }
+    "${prefix}parse error on line $line, column $column: $reason"
+}
+
+priv fn option_csv(value: str) -> Result<Vec<str>, str> {
+    let fields: Vec<str> = []
+    if value.is_empty() { return .Ok(fields) }
+    let text = value.replace("\r\n", "\n")
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == '\n' { i += 1 }
+    if i == text.len() { return .Err("EOF") }
+    let line = i + 1
+    let record = line
+    let first = i
+    loop {
+        let field = ""
+        if i < text.len() && text.byte(i) == '"' {
+            i += 1
+            loop {
+                let start = i
+                while i < text.len() && text.byte(i) != '"' {
+                    if text.byte(i) == '\n' {
+                        line += 1
+                        first = i + 1
+                    }
+                    i += 1
+                }
+                field.push(text[start..i])
+                if i == text.len() {
+                    return .Err(option_csv_error(record, line, i - first + 1, true))
+                }
+                i += 1
+                if i == text.len() || text.byte(i) == ',' || text.byte(i) == '\n' { break }
+                if text.byte(i) != '"' {
+                    return .Err(option_csv_error(record, line, i - first, true))
+                }
+                field.push("\"")
+                i += 1
+            }
+        } else {
+            let start = i
+            while i < text.len() && text.byte(i) != ',' && text.byte(i) != '\n' {
+                if text.byte(i) == '"' {
+                    return .Err(option_csv_error(record, line, i - first + 1, false))
+                }
+                i += 1
+            }
+            field = text[start..i].clone()
+        }
+        fields.push(field)
+        if i == text.len() || text.byte(i) == '\n' { break }
+        i += 1
+    }
+    .Ok(fields)
+}
+
+priv fn apply_option(mut opts: ParsedOptions, flag: Flag, value: str) -> Result<(), str> {
+    if flag.kind == "int" {
+        let n = match option_integer(value) {
+            .Ok(parsed) => parsed,
+            .Err(reason) => {
+                let fallback: i64 = if reason == "invalid syntax" { 0 } else if value.starts_with("-") { std.i64.MIN } else { std.i64.MAX }
+                if flag.name == "port" { opts.port = fallback } else { opts.code = fallback }
+                return .Err("strconv.ParseInt: parsing ${std.text.fmt_quoted(value)}: $reason")
+            },
+        }
+        if flag.name == "port" { opts.port = n } else { opts.code = n }
+        return .Ok(())
+    }
+    let on = if flag.kind.is_empty() {
+        match value {
+            "true" | "True" | "TRUE" | "1" | "t" | "T" => true,
+            "false" | "False" | "FALSE" | "0" | "f" | "F" => false,
+            _ => return .Err("strconv.ParseBool: parsing ${std.text.fmt_quoted(value)}: invalid syntax"),
+        }
+    } else { false }
+    match flag.name {
+        "help" => opts.help = on,
+        "version" => opts.version = on,
+        "path" => opts.config.path = value.clone(),
+        "pathprefix" => opts.config.prefix = value.clone(),
+        "cors" => opts.config.cors = on,
+        "username" => opts.config.username = value.clone(),
+        "password" => opts.config.password = value.clone(),
+        "title" => opts.config.title = value.clone(),
+        "hide-links" => opts.config.hide_links = on,
+        "disable-cache-buster" => opts.config.disable_cache_buster = on,
+        "disable-markdown" => opts.config.disable_markdown = on,
+        "markdown-before-dir" => opts.config.markdown_before_dir = on,
+        "jwt-key" => opts.config.jwt_key = value.clone(),
+        "ensure-unexpired-jwt" => opts.config.ensure_unexpired_jwt = on,
+        "banner" => opts.config.banner = value.clone(),
+        "disable-etag" => opts.config.disable_etag = on,
+        "etag-max-size" => opts.config.etag_size_label = value.clone(),
+        "gzip" => opts.config.gzip = on,
+        "disable-redirects" => opts.config.disable_redirects = on,
+        "disable-directory-listing" => opts.config.disable_directory_listing = on,
+        "custom-404" => opts.config.custom_404 = value.clone(),
+        "hide-files-in-markdown" => opts.config.hide_files_in_markdown = on,
+        "custom-css-file" => opts.config.custom_css_file = value.clone(),
+        "render-all-markdown" => opts.config.render_all_markdown = on,
+        "force-download-extensions" => {
+            let extensions = option_csv(value)?
+            for ext in move extensions { opts.config.force_download_extensions.push(ext) }
+        },
+        _ => {},
+    }
+    .Ok(())
+}

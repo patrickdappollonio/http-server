@@ -1,0 +1,140 @@
+namespace fileserver
+
+@overflow(wrap)
+priv fn config_size(value: str) -> Result<u64, str> {
+    let s = value.trim()
+    if s.is_empty() { return .Err("empty size string") }
+    let end: u64 = 0
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    if end == 0 { return .Err("no numeric value found") }
+    let digits = s[0..end].clone()
+    let n = std.num.parse_i64(digits) ?? return .Err("invalid number: strconv.ParseInt: parsing \"$digits\": value out of range")
+    let unit = std.text.upper(s[end..s.len()].trim())
+    let multiplier: u64 = match unit {
+        "" | "B" => 1,
+        "K" => 1024,
+        "M" => 1048576,
+        "G" => 1073741824,
+        _ => return .Err("invalid size suffix: $unit"),
+    }
+    let size = n.to_u64() * multiplier
+    .Ok(if size > std.i64.MAX.to_u64() { 0 } else { size })
+}
+
+priv fn config_prefix_valid(prefix: str) -> bool {
+    if !prefix.starts_with("/") || !prefix.ends_with("/") || prefix.contains("//") { return false }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '/' { return false }
+    }
+    true
+}
+
+priv fn config_error(name: str, reason: str, value: str) -> str {
+    let message = "Parameter \"$name\" is invalid: $reason"
+    if name == "password" || name == "jwt-key" { return message }
+    "$message (current value: \"$value\")"
+}
+
+priv fn config_fields(c: Config, port: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    if port == 0 { errors.push(config_error("port", "required: ", "0")) }
+    else if port < 1 {
+        errors.push(config_error("port", "value must be at least 1", "$port"))
+    } else if port > 65535 { errors.push(config_error("port", "value must be at most 65535", "$port")) }
+    if c.path.is_empty() { errors.push(config_error("path", "required: ", c.path)) }
+    else if config_kind(c.path) != .Some(.Dir) { errors.push(config_error("path", "dir: ", c.path)) }
+    if !config_prefix_valid(c.prefix) {
+        errors.push(config_error("pathprefix", "must start and end with a forward slash, and include within alphanumeric, dashes or underscores, or additional forward slashes", c.prefix))
+    }
+    if std.text.char_count(c.title) > 100 { errors.push(config_error("title", "value must be at most 100 characters", c.title)) }
+    if std.text.char_count(c.banner) > 1000 { errors.push(config_error("banner", "value must be at most 1000 characters", c.banner)) }
+    if !c.jwt_key.is_empty() {
+        if !c.username.is_empty() { errors.push(config_error("username", "cannot be used in conjunction with JWTSigningKey", c.username)) }
+        if !c.password.is_empty() { errors.push(config_error("password", "cannot be used in conjunction with JWTSigningKey", c.password)) }
+        if !c.username.is_empty() || !c.password.is_empty() {
+            let field = if c.username.is_empty() { "Password" } else { "Username" }
+            errors.push(config_error("jwt-key", "cannot be used in conjunction with $field", c.jwt_key))
+        }
+    }
+    if !c.custom_css_file.is_empty() && regular_file(c, c.custom_css_file).is_none() {
+        errors.push(config_error("custom-css-file", "file: ", c.custom_css_file))
+    }
+    if errors.is_empty() { return .Ok(()) }
+    if errors.len() == 1 {
+        let message = errors[0]
+        return .Err("p${message[1..message.len()]}")
+    }
+    let messages = std.text.join(errors, "\n  - ")
+    .Err("multiple errors occurred:\n  - $messages")
+}
+
+pub fn custom_page_path(c: Config) -> Option<str> needs { std.sys.Fs } {
+    if c.custom_404.is_empty() { return .None }
+    let cwd = std.sys.Fs.resolve(".") ?? return .None
+    let file = std.path.normalize(std.path.join(cwd, c.custom_404))
+    let disk = std.sys.Fs.resolve(c.custom_404) ?? return .None
+    for path in [file.clone(), disk.clone()] {
+        for part in path.replace("\\", "/").split("/") {
+            if filtered(part) { return .None }
+        }
+    }
+    let base = std.path.normalize(std.path.join(cwd, c.path))
+    if file != disk || std.path.is_under_in(std.path.host_flavor(), file, base) {
+        return regular_file(c, disk)
+    }
+    if config_kind(disk) == .Some(.File) { .Some(move disk) } else { .None }
+}
+
+priv fn config_custom_page(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let path = c.custom_404
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => {
+            let quoted = std.text.fmt_quoted(path)
+            if kind == .NotFound { return .Err("custom not found file $quoted does not exist") }
+            let reason = match kind {
+                .NotDir => "not a directory",
+                .Denied => "permission denied",
+                .Invalid => "invalid argument",
+                _ => "input/output error",
+            }
+            return .Err("unable to process custom 404 page at $quoted: stat $path: $reason")
+        },
+    }
+    if custom_page_path(c).is_none() {
+        return .Err("unable to process custom 404 page at ${std.text.fmt_quoted(path)}: expected a regular, unprotected file")
+    }
+    .Ok(())
+}
+
+priv fn validate_options(mut opts: ParsedOptions) -> Result<(), str> needs { std.sys.Fs } {
+    let code = opts.code
+    if code != 0 && opts.config.custom_404.is_empty() {
+        return .Err("unable to set custom 404 status code if no custom page was set")
+    }
+    if !opts.config.custom_404.is_empty() { config_custom_page(opts.config)? }
+    if code != 0 && (code < 200 || status_text(code.to_u64()).is_empty()) {
+        return .Err("unsupported custom not found status code: $code")
+    }
+    opts.config.custom_404_code = code.to_u64()
+    if opts.config.etag_size_label.is_empty() { return .Err("etag max size is required: set it with --etag-max-size") }
+    let css = opts.config.custom_css_file
+    let path = opts.config.path
+    if !css.is_empty() {
+        let cwd = std.sys.Fs.resolve(".") ?? "/"
+        let base = std.path.normalize(std.path.join(cwd, path))
+        let file = std.path.normalize(std.path.join(cwd, css))
+        if file != base && !std.path.is_under_in(std.path.host_flavor(), file, base) {
+            return .Err("css file path ${std.text.fmt_quoted(css)} is outside the server's path ${std.text.fmt_quoted(path)}: it must be served from the server itself")
+        }
+    }
+    opts.config.etag_max_size = match config_size(opts.config.etag_size_label) {
+        .Ok(size) => size,
+        .Err(reason) => return .Err("unable to parse ETag max size: $reason"),
+    }
+    if opts.config.prefix.is_empty() { opts.config.prefix = "/" }
+    config_fields(opts.config, opts.port)?
+    opts.config.port = opts.port.to_u64()
+    opts.config.has_redirections = !opts.config.disable_redirects && config_kind(std.path.join(path, "_redirections")).is_some()
+    .Ok(())
+}

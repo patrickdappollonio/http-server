@@ -1,0 +1,226 @@
+namespace fileserver
+
+test "help and version bypass invalid server settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.set("PORT", "0")
+        std.sys.Env.TestControl.push_arg("-vh")
+        assert configure() is .Ok(.None)
+        let help = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert help.starts_with("A simple HTTP server and a directory listing tool.\n\nUsage:\n  http-server [flags]")
+        assert help.contains("-p, --port int")
+        assert help.ends_with("version for http-server\n")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("--version")
+        assert configure() is .Ok(.None)
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "http-server version development\n"
+    }
+}
+
+test "explicit CLI values override environment aliases and YAML" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text(".http-server.yaml", "Port: 0\npath: missing\nbanner: |\n  line one\n  line two\ngzip: true\ntitle: 'file title'\nhide-links: TRUE\nforce-download-extensions:\n  - jpg\n  - min.js\n  - Dockerfile\n  - .env\n  - 'a,b'\n")?
+        std.sys.Env.TestControl.set("PORT", "20")
+        std.sys.Env.TestControl.set("TZ", "America/Toronto")
+        std.sys.Env.TestControl.set("FILE_SERVER_PORT", "25")
+        std.sys.Env.TestControl.set("FILE_SERVER_PATH", "site")
+        std.sys.Env.TestControl.set("PATH", "not-the-site")
+        std.sys.Env.TestControl.set("FILE_SERVER_PAGE_TITLE", "alias")
+        std.sys.Env.TestControl.set("FILE_SERVER_PATH_PREFIX", "/a-b/c_d/")
+        std.sys.Env.TestControl.set("HTTP_USER", "user")
+        std.sys.Env.TestControl.set("HTTP_PASS", "pass")
+        std.sys.Env.TestControl.set("GZIP", "true")
+        std.sys.Env.TestControl.set("FORCE_DOWNLOAD_EXTENSIONS", "ignore")
+        let args: Vec<str> = ["--gzip=false", "-p=0x1f90", "--force-download-extensions=jpg,\"a,b\"", "--force-download-extensions", "zip", "ignored", "--", "--bad"]
+        for arg in args { std.sys.Env.TestControl.push_arg(arg) }
+        let .Ok(.Some(c)) = configure() else {
+            assert false
+            return
+        }
+        assert c.port == 8080
+        assert c.timezone == "America/Toronto"
+        assert c.path == "site"
+        assert c.prefix == "/a-b/c_d/"
+        assert c.title == "alias"
+        assert c.username == "user" && c.password == "pass"
+        assert c.banner == "line one\nline two\n"
+        assert !c.gzip && c.hide_links
+        assert c.force_download_extensions == ["jpg", "a,b", "zip"]
+        std.sys.Env.TestControl.clear_args()
+        let .Ok(.Some(env)) = configure() else {
+            assert false
+            return
+        }
+        assert env.port == 20 && env.gzip
+        assert env.force_download_extensions == ["ignore"]
+        std.sys.Env.TestControl.unset("FORCE_DOWNLOAD_EXTENSIONS")
+        std.sys.Env.TestControl.set("TZ", "")
+        let .Ok(.Some(file)) = configure() else {
+            assert false
+            return
+        }
+        assert file.force_download_extensions == ["jpg", "min.js", "Dockerfile", ".env", "a,b"]
+        assert file.timezone == ""
+        std.sys.write_text(".http-server.yaml", "formats: &formats [zip, pdf]\nforce-download-extensions: *formats\n")?
+        let .Ok(.Some(alias)) = configure() else {
+            assert false
+            return
+        }
+        assert alias.force_download_extensions == ["zip", "pdf"]
+        std.sys.write_text(".http-server.yaml", "force-download-extensions: 'jpg,\"a,b\"'\n")?
+        let .Ok(.Some(scalar)) = configure() else {
+            assert false
+            return
+        }
+        assert scalar.force_download_extensions == ["jpg", "a,b"]
+    }
+}
+
+test "first config file wins and invalid YAML is ignored" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.Env.TestControl.push_arg("-dsite")
+        std.sys.write_text(".http-server.json", "{\"port\":4321,\"disable-etag\":true}")?
+        std.sys.write_text(".http-server.yaml", "port: 1111")?
+        let .Ok(.Some(c)) = configure() else {
+            assert false
+            return
+        }
+        assert c.port == 4321 && c.disable_etag
+        std.sys.write_text(".http-server.json", "port: 0\nbroken: [")?
+        let .Ok(.Some(defaults)) = configure() else {
+            assert false
+            return
+        }
+        assert defaults.port == 5000
+        assert defaults.timezone == ":local"
+        assert defaults.etag_max_size == 5242880
+        std.sys.write_text(".http-server.json", "port: 8e2\nusername: 0123\npassword: '0123'\n---\nport: 0")?
+        let .Ok(.Some(first)) = configure() else {
+            assert false
+            return
+        }
+        assert first.port == 800
+        assert first.username == "83"
+        assert first.password == "0123"
+        std.sys.write_text(".http-server.json", "base: &base {username: alice, password: secret, port: 8080}\n<<: *base\nport: 8081\n")?
+        let .Ok(.Some(single)) = configure() else {
+            assert false
+            return
+        }
+        assert single.username == "alice" && single.password == "secret" && single.port == 8081
+        std.sys.write_text(".http-server.json", "auth: &auth {username: alice, password: secret}\nfirst: &first {<<: *auth, port: 8080}\nsecond: &second {username: bob, port: 1234, gzip: true}\nport: 8081\n<<: [*first, *second]\n")?
+        let .Ok(.Some(merged)) = configure() else {
+            assert false
+            return
+        }
+        assert merged.username == "alice" && merged.password == "secret" && merged.port == 8081 && merged.gzip
+        std.sys.write_text(".http-server.json", "base: &base {jwt-key: signing, force-download-extensions: [txt, pdf]}\n<<: [*base, *base]\n---\nbroken: [")?
+        let .Ok(.Some(jwt)) = configure() else {
+            assert false
+            return
+        }
+        assert jwt.jwt_key == "signing" && jwt.force_download_extensions == ["txt", "pdf"]
+        std.sys.write_text(".http-server.json", "base: &base {<<: *base, username: alice}\n<<: *base\n")?
+        assert configure().is_err()
+        std.sys.write_text(".http-server.json", "")?
+        std.sys.Env.TestControl.set("PORT", "bogus")
+        assert configure().err() == .Some("unable to validate configuration: parameter \"port\" is invalid: required:  (current value: \"0\")")
+    }
+}
+
+test "flag syntax and validation errors describe inclusive limits and omit secrets" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.TestControl.push_arg("-é")
+        assert configure().err() == .Some("unknown shorthand flag: 'Ã' in -é")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.set("CUSTOM_404_CODE", "9223372036854775808")
+        assert configure().err() == .Some("unable to validate configuration: unable to set custom 404 status code if no custom page was set")
+        std.sys.Env.TestControl.unset("CUSTOM_404_CODE")
+        std.sys.Env.TestControl.push_arg("--cors=yes")
+        assert configure().err() == .Some("invalid argument \"yes\" for \"--cors\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("-p08")
+        assert configure().err() == .Some("invalid argument \"08\" for \"-p, --port\" flag: strconv.ParseInt: parsing \"08\": invalid syntax")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("-p0x+2")
+        assert (configure().err() ?? "").ends_with("strconv.ParseInt: parsing \"0x+2\": invalid syntax")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("--force-download-extensions=a,\"b\nc")
+        assert (configure().err() ?? "").contains("record on line 1; parse error on line 2, column 2")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("-p-1")
+        std.sys.Env.TestControl.push_arg("--pathprefix=/bad//")
+        std.sys.Env.TestControl.push_arg("--jwt-key=test-signing-key")
+        std.sys.Env.TestControl.push_arg("--password=test-password")
+        std.sys.Env.TestControl.push_arg("--username=name")
+        let errors = configure().err() ?? ""
+        assert errors.starts_with("unable to validate configuration: multiple errors occurred:\n  - Parameter \"port\" is invalid: value must be at least 1")
+        assert errors.contains("Parameter \"pathprefix\"")
+        assert errors.contains("cannot be used in conjunction with JWTSigningKey")
+        assert errors.contains("Parameter \"password\" is invalid: cannot be used in conjunction with JWTSigningKey")
+        assert errors.contains("Parameter \"jwt-key\" is invalid: cannot be used in conjunction with Username")
+        assert !errors.contains("test-signing-key") && !errors.contains("test-password")
+        std.sys.Env.TestControl.clear_args()
+        std.sys.Env.TestControl.push_arg("-p65536")
+        let title = "é".repeat(101)
+        std.sys.Env.TestControl.push_arg("--title=$title")
+        let limits = configure().err() ?? ""
+        assert limits.contains("Parameter \"port\" is invalid: value must be at most 65535")
+        assert limits.contains("Parameter \"title\" is invalid: value must be at most 100 characters")
+    }
+}
+
+test "custom pages, CSS containment, ETag units and startup messages" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text("site/404.html", "")?
+        std.sys.write_text("site/theme.css", "")?
+        std.sys.write_text("site/_redirections", "")?
+        std.sys.Env.TestControl.push_arg("-d")
+        std.sys.Env.TestControl.push_arg("site")
+        std.sys.Env.TestControl.push_arg("--custom-404-code=200")
+        assert configure().err() == .Some("unable to validate configuration: unable to set custom 404 status code if no custom page was set")
+        std.sys.Env.TestControl.push_arg("--custom-404=missing")
+        assert configure().err() == .Some("unable to validate configuration: custom not found file \"missing\" does not exist")
+        std.sys.write_text("outside.html", "")?
+        std.sys.write_text("site/.http-server.yaml", "")?
+        std.sys.Fs.symlink("../outside.html", "site/escape")?
+        std.sys.Fs.symlink(".http-server.yaml", "site/config")?
+        for path in ["site", "site/_redirections", "site/.http-server.yaml", "site/escape", "site/config"] {
+            std.sys.Env.TestControl.push_arg("--custom-404=$path")
+            assert configure().is_err()
+        }
+        std.sys.Env.TestControl.push_arg("--custom-404=outside.html")
+        assert configure().is_ok()
+        std.sys.Env.TestControl.push_arg("--custom-404-code=103")
+        assert configure().err() == .Some("unable to validate configuration: unsupported custom not found status code: 103")
+        std.sys.Env.TestControl.push_arg("--custom-404-code=200")
+        std.sys.Env.TestControl.push_arg("--custom-404=site/404.html")
+        std.sys.Env.TestControl.push_arg("--custom-css-file=elsewhere.css")
+        assert (configure().err() ?? "").contains("outside the server's path")
+        std.sys.Fs.make_dir_all("site-other")?
+        std.sys.write_text("site-other/theme.css", "")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site-other/theme.css")
+        assert (configure().err() ?? "").contains("outside the server's path")
+        std.sys.Fs.symlink("../site-other/theme.css", "site/escape.css")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/escape.css")
+        assert configure().is_err()
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site")
+        assert (configure().err() ?? "").contains("parameter \"custom-css-file\"")
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/missing.css")
+        assert (configure().err() ?? "").contains("parameter \"custom-css-file\"")
+        std.sys.Fs.symlink("theme.css", "site/link.css")?
+        std.sys.Env.TestControl.push_arg("--custom-css-file=site/link.css")
+        std.sys.Env.TestControl.push_arg("--etag-max-size=12MB")
+        assert configure().err() == .Some("unable to validate configuration: unable to parse ETag max size: invalid size suffix: MB")
+        std.sys.Env.TestControl.push_arg("--etag-max-size=12 k")
+        let .Ok(.Some(c)) = configure() else {
+            assert false
+            return
+        }
+        assert c.etag_max_size == 12288
+        assert startup(c, 0) == "SETUP:\n > Configured to use port: 5000\n > Serving path: site\n > Using custom 404 page: site/404.html\n > Using custom 404 status code: \"200 OK\"\n > ETag headers enabled for files smaller than 12 k\n > Using custom CSS file: site/link.css\n > Redirections enabled from \"site/_redirections\" (found 0 redirections)\n"
+    }
+}
