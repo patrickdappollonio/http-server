@@ -29,7 +29,7 @@ fi
 
 mkdir toolchain
 if [[ $archive == *.zip ]]; then
-  unzip -q "$archive" -d toolchain
+  python -m zipfile -e "$archive" toolchain
   cygpath -w "$PWD/toolchain/bin" >> "$GITHUB_PATH"
 else
   tar -xzf "$archive" -C toolchain
