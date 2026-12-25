@@ -11,6 +11,7 @@ pub struct Rule {
 pub struct Destination {
     pub status: u64,
     pub location: str,
+    pub captures_token: bool = false,
 }
 
 pub fn load_rules(c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
@@ -209,7 +210,8 @@ pub fn resolve_redirect(rules: Vec<Rule>, path: str, query: str) -> Option<Desti
             while at < target.len() && target.byte(at) == '/' { at += 1 }
             target = target[at - 1..target.len()].clone()
         }
-        return .Some(Destination { status: rule.status, location: target })
+        let captures_token = (rule.query.get("token") ?? "").starts_with(":")
+        return .Some(Destination { status: rule.status, location: target, captures_token })
     }
     .None
 }
