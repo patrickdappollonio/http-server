@@ -104,6 +104,27 @@ test "first config file wins and invalid YAML is ignored" {
         assert first.port == 800
         assert first.username == "83"
         assert first.password == "0123"
+        std.sys.write_text(".http-server.json", "base: &base {username: alice, password: secret, port: 8080}\n<<: *base\nport: 8081\n")?
+        let .Ok(.Some(single)) = configure() else {
+            assert false
+            return
+        }
+        assert single.username == "alice" && single.password == "secret" && single.port == 8081
+        std.sys.write_text(".http-server.json", "auth: &auth {username: alice, password: secret}\nfirst: &first {<<: *auth, port: 8080}\nsecond: &second {username: bob, port: 1234, gzip: true}\nport: 8081\n<<: [*first, *second]\n")?
+        let .Ok(.Some(merged)) = configure() else {
+            assert false
+            return
+        }
+        assert merged.username == "alice" && merged.password == "secret" && merged.port == 8081 && merged.gzip
+        std.sys.write_text(".http-server.json", "base: &base {jwt-key: signing, force-download-extensions: [txt, pdf]}\n<<: [*base, *base]\n---\nbroken: [")?
+        let .Ok(.Some(jwt)) = configure() else {
+            assert false
+            return
+        }
+        assert jwt.jwt_key == "signing" && jwt.force_download_extensions == ["txt", "pdf"]
+        std.sys.write_text(".http-server.json", "base: &base {<<: *base, username: alice}\n<<: *base\n")?
+        assert configure().is_err()
+        std.sys.write_text(".http-server.json", "")?
         std.sys.Env.TestControl.set("PORT", "bogus")
         assert configure().err() == .Some("unable to validate configuration: parameter \"port\" is invalid: required:  (current value: \"0\")")
     }

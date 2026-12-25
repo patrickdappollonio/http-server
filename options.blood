@@ -184,7 +184,7 @@ pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.F
         return .Ok(.None)
     }
     opts.config.timezone = std.sys.Env.var("TZ") ?? ":local"
-    let settings = config_settings()
+    let settings = config_settings()?
     for flag in flags {
         if opts.changed.contains(flag.name) || flag.name == "help" || flag.name == "version" { continue }
         if option_env(flag) is .Some(value) {
