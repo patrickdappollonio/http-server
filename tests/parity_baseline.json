@@ -1,0 +1,3337 @@
+{
+  "cli/help": {
+    "exit": 0,
+    "stdout": {
+      "bytes": 2738,
+      "sha256": "de55f804a0ce3dcedab9c843751de49a7200ae280e3c56a02ffb196a4fd3fbf5"
+    },
+    "stderr": ""
+  },
+  "cli/short-help": {
+    "exit": 0,
+    "stdout": {
+      "bytes": 2738,
+      "sha256": "de55f804a0ce3dcedab9c843751de49a7200ae280e3c56a02ffb196a4fd3fbf5"
+    },
+    "stderr": ""
+  },
+  "cli/version": {
+    "exit": 0,
+    "stdout": "http-server version {build-version}\n",
+    "stderr": ""
+  },
+  "cli/short-version": {
+    "exit": 0,
+    "stdout": "http-server version {build-version}\n",
+    "stderr": ""
+  },
+  "cli/unknown-flag": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unknown flag: --no-such-option\n"
+  },
+  "cli/missing-flag-argument": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: flag needs an argument: --title\n"
+  },
+  "cli/invalid-integer": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: invalid argument \"not-an-int\" for \"-p, --port\" flag: strconv.ParseInt: parsing \"not-an-int\": invalid syntax\n"
+  },
+  "cli/invalid-boolean": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: invalid argument \"perhaps\" for \"--cors\" flag: strconv.ParseBool: parsing \"perhaps\": invalid syntax\n"
+  },
+  "cli/zero-port": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"port\" is invalid: required:  (current value: \"0\")\n"
+  },
+  "cli/high-port": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"port\" is invalid: value must be bigger than 65535 (for numbers) or longer than 65535 characters (for text) (current value: \"65536\")\n"
+  },
+  "cli/bad-path": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"path\" is invalid: dir:  (current value: \"absent\")\n"
+  },
+  "cli/bad-prefix": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"pathprefix\" is invalid: must start and end with a forward slash, and include within alphanumeric, dashes or underscores, or additional forward slashes (current value: \"missing/slashes\")\n"
+  },
+  "cli/invalid-title": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"title\" is invalid: value must be bigger than 100 (for numbers) or longer than 100 characters (for text) (current value: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")\n"
+  },
+  "cli/invalid-banner": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": {
+      "bytes": 1180,
+      "sha256": "9030ffb9a8b692dca4db732f4a27cba6956801e5c87a66c97f7cc97cf9d8f847"
+    }
+  },
+  "cli/invalid-etag-size": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: unable to parse ETag max size: invalid size suffix: MIB\n"
+  },
+  "cli/empty-etag-size": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: etag max size is required: set it with --etag-max-size\n"
+  },
+  "cli/404-code-without-file": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: unable to set custom 404 status code if no custom page was set\n"
+  },
+  "cli/missing-404-file": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: custom not found file \"absent\" does not exist\n"
+  },
+  "cli/unsupported-404-code": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: unsupported custom not found status code: 999\n"
+  },
+  "cli/outside-css": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: css file path \"absent.css\" is outside the server's path \"site\": it must be served from the server itself\n"
+  },
+  "cli/missing-css": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"custom-css-file\" is invalid: file:  (current value: \"site/absent.css\")\n"
+  },
+  "cli/exclusive-auth": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: multiple errors occurred:\n  - Parameter \"username\" is invalid: cannot be used in conjunction with JWTSigningKey (current value: \"reader\")\n  - Parameter \"password\" is invalid: cannot be used in conjunction with JWTSigningKey (current value: \"parity-pass\")\n  - Parameter \"jwt-key\" is invalid: cannot be used in conjunction with Username (current value: \"parity-fixture-key-used-only-in-tests\")\n"
+  },
+  "cli/invalid-redirections": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to load redirections file: redirection error on file \"bad-redirects/_redirections\": invalid status code on line 1: unsupported redirection status: \"unsupported\"\n"
+  },
+  "cli/multiple-validation-errors": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: multiple errors occurred:\n  - Parameter \"port\" is invalid: required:  (current value: \"0\")\n  - Parameter \"path\" is invalid: dir:  (current value: \"absent\")\n  - Parameter \"pathprefix\" is invalid: must start and end with a forward slash, and include within alphanumeric, dashes or underscores, or additional forward slashes (current value: \"invalid\")\n"
+  },
+  "default/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "default/health": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "OK"
+  },
+  "default/health-head": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": ""
+  },
+  "default/file": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "default/head": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/binary": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "256"
+      ],
+      "content-type": [
+        "application/octet-stream"
+      ],
+      "etag": [
+        "\"4916d6bdb7f78e6803698cab32d1586ea457dfc8\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": {
+      "base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+    }
+  },
+  "default/empty": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "0"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/sniff": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "29"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8; charset=utf-8"
+      ],
+      "etag": [
+        "\"5ace472baf469f70a9289c6df3256564fe56c967\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<html><p>Sniff me</p></html>\n"
+  },
+  "default/legacy-charset": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "200"
+      ],
+      "content-type": [
+        "text/plain; charset=ISO-8859-1"
+      ],
+      "etag": [
+        "\"6204784c34d8ae1c02a5f5eb88f2db6cb57309f3\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": {
+      "base64": "Y2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SBjYWbpIGNhZukgY2Fm6SA="
+    }
+  },
+  "default/escaped-name": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "26"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"823f1fcf40af6f83401dd31ee699fa3d292c7c29\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "text with an escaped path\n"
+  },
+  "default/ordinary-dotfile": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "18"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8; charset=utf-8"
+      ],
+      "etag": [
+        "\"0393cf8af8bbbb4788a1de4b26de94ae597a7492\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "ordinary dot file\n"
+  },
+  "default/config-filter": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "default/config-prefix-filter": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "default/encoded-config-filter": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "default/legacy-redirect-filter": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "default/current-redirect-file": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "217"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8; charset=utf-8"
+      ],
+      "etag": [
+        "\"6729167aa28c09f9d18079d388c294d1302b9363\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "# Redirect fixture\n/old /hello.txt permanent\n/pick/:item?key=:value?! /target/:item?selected=:value temporary\n/wild/* /archive/:splat permanent\n/external https://example.test/landing temporary\n/old /ignored temporary\n"
+  },
+  "default/missing": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "default/missing-head": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": ""
+  },
+  "default/unsupported-method": {
+    "status": 405,
+    "headers": {
+      "content-length": [
+        "22"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "405 method not allowed"
+  },
+  "default/html": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"2031e1ed9d1b8d49da88b823b3bde18b45ef4d88\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 9797,
+      "sha256": "60d17f050ab7c6c8b635e57e8b22be4f125413c7963eaf5a7683ec03fee696fa"
+    }
+  },
+  "default/html-head": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"2031e1ed9d1b8d49da88b823b3bde18b45ef4d88\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": ""
+  },
+  "default/json": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"8857367429b29891b201b068473ae6a8aa433bb3\""
+      ]
+    },
+    "body": {
+      "bytes": 2290,
+      "sha256": "2efa6c5094574e9d72adbe0028e1af3043f56c08e02529b04f94431b5dca8ab6"
+    }
+  },
+  "default/terminal": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"7f5298d9b29d69e440ad162e875a6caef28f2721\""
+      ],
+      "content-length": [
+        "1241"
+      ]
+    },
+    "body": {
+      "bytes": 1241,
+      "sha256": "dfd8b83b92bcb525a23a113a5dc4b17844754ab013474fa0f14020572bf1853b"
+    }
+  },
+  "default/plain-list": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"5c4d0e4d7668b6be5cf4e5557af8834b5e5f7a6d\""
+      ],
+      "content-length": [
+        "214"
+      ]
+    },
+    "body": "catalog/\ndocs/\nempty/\nhtm/\n.ordinary\n404.html\n_redirections\ncafé & tea+.txt\nchapter.md\ncustom.css\ndata.bin\nDockerfile\ndraft.CSV\nempty.dat\nhello.txt\nINDEX.MD\nlarge.txt\nlegacy.txt\nREADME.md\nreport \"quote\".txt\nsniff\n"
+  },
+  "default/subdir-html": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9cfd276faf1e8b69ce56c065bae3815ba3c069da\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 4163,
+      "sha256": "ba94844d2fa5d4b89d8b68ef45851510b7f5279c1d0395a9caa86779ce13f1fd"
+    }
+  },
+  "default/subdir-json": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"4a15343c3b79e51f933cb96d8011603ae46ba36d\""
+      ],
+      "content-length": [
+        "660"
+      ]
+    },
+    "body": {
+      "bytes": 660,
+      "sha256": "5be784abf2e3e739e33934c7adb03307bea90ae4de4cf0cef588853045e7643b"
+    }
+  },
+  "default/subdir-terminal": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"4d4eacabff8510969163d9319e3277beb5fd28cd\""
+      ],
+      "content-length": [
+        "390"
+      ]
+    },
+    "body": "Current directory: /catalog/\nParent directory: /\n\nType  Name               Size  Modified\n----  ----               ----  --------\nFILE  Alpha.txt          6     2020-01-02T03:04:05Z\nFILE  alpine.txt         7     2020-01-02T03:04:05Z\nFILE  Beta.txt           5     2020-01-02T03:04:05Z\nFILE  index.markdown     21    2020-01-02T03:04:05Z\nFILE  space & plus+.txt  18    2020-01-02T03:04:05Z\n"
+  },
+  "default/empty-html": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"5631e92ee46b4a47e603ff28b633d75a87df7994\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 2493,
+      "sha256": "a0e231fe086aae64008c433d146a23e9ba3233d3138e81fe9ce3eeb7b908d464"
+    }
+  },
+  "default/empty-json": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"fc83f27344f9b750e71cd69ee046c6b10bf53f8a\""
+      ],
+      "content-length": [
+        "56"
+      ]
+    },
+    "body": "{\"current_path\":\"/empty/\",\"parent_path\":\"/\",\"files\":[]}\n"
+  },
+  "default/empty-plain-list": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "default/explicit-html-format": {
+    "status": 500,
+    "headers": {
+      "content-length": [
+        "78"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "error rendering directory listing -- see application logs for more information"
+  },
+  "default/unknown-format": {
+    "status": 400,
+    "headers": {
+      "content-length": [
+        "82"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "unsupported output format: \"other\" (supported formats: json, terminal, plain-list)"
+  },
+  "default/format-case": {
+    "status": 400,
+    "headers": {
+      "content-length": [
+        "81"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "unsupported output format: \"JSON\" (supported formats: json, terminal, plain-list)"
+  },
+  "default/first-format": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"8857367429b29891b201b068473ae6a8aa433bb3\""
+      ]
+    },
+    "body": {
+      "bytes": 2290,
+      "sha256": "2efa6c5094574e9d72adbe0028e1af3043f56c08e02529b04f94431b5dca8ab6"
+    }
+  },
+  "default/html-index": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "24"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "etag": [
+        "\"7e5eb2f8811250d2a83731c6d6a0932a4de6776d\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<p>HTML index wins.</p>\n"
+  },
+  "default/htm-index": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "21"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "etag": [
+        "\"a8b70538ed5af0775843e937c292b7801eb2b43a\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<p>HTM fallback.</p>\n"
+  },
+  "default/index-redirect": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/docs/"
+      ],
+      "content-length": [
+        "41"
+      ]
+    },
+    "body": "<a href=\"/docs/\">Moved Permanently</a>.\n\n"
+  },
+  "default/htm-redirect": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/htm/"
+      ]
+    },
+    "body": ""
+  },
+  "default/slash-redirect": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/catalog/"
+      ],
+      "content-length": [
+        "44"
+      ]
+    },
+    "body": "<a href=\"/catalog/\">Moved Permanently</a>.\n\n"
+  },
+  "default/readme-direct": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"30c5f7422cae6af82ba3d75b9d3571474619ef31\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 3316,
+      "sha256": "f0b9c8911e97623097112e297841a314aa70c6ef4ec5297c2b6a465a48e8c020"
+    }
+  },
+  "default/markdown-index-direct": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"658247c7f8ec9f1348473867ec5dd0bf5bb49acc\""
+      ],
+      "content-length": [
+        "2039"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 2039,
+      "sha256": "376c2ee33660763022ba09d2097647d9f980c391c1ea980e16d1bdf500986066"
+    }
+  },
+  "default/markdown-raw": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "36"
+      ],
+      "content-type": [
+        "text/markdown; charset=utf-8"
+      ],
+      "etag": [
+        "\"421fe0fd3cb410a6ac85845865c8a6db82cada65\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "# Chapter\n\n[Link](docs/) and café.\n"
+  },
+  "default/style": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "5892"
+      ],
+      "content-type": [
+        "text/css; charset=utf-8"
+      ],
+      "etag": [
+        "\"5494593f82834f71e7f1c6dcb124de6622fa5b7a\""
+      ]
+    },
+    "body": {
+      "bytes": 5892,
+      "sha256": "1809d355c51e2fcdabfad64f9ef62c60ef1826c5d009ba8cf3d7a36844bfd6c7"
+    }
+  },
+  "default/style-head": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "5892"
+      ],
+      "content-type": [
+        "text/css; charset=utf-8"
+      ]
+    },
+    "body": ""
+  },
+  "default/svg": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "3045"
+      ],
+      "content-type": [
+        "image/svg+xml"
+      ],
+      "etag": [
+        "\"8abecfeb0f8b2fbd0af56ea2d86641d48f6bbd9f\""
+      ]
+    },
+    "body": {
+      "bytes": 3045,
+      "sha256": "1784f48808b4b4abef3ac4aadc4b7fc33bf5d881879a4b851976633579d8530b"
+    }
+  },
+  "default/asset-directory": {
+    "status": 200,
+    "headers": {
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "etag": [
+        "\"d91f12866f0766b438bb0fe952389bd27e3b8fb0\""
+      ],
+      "content-length": [
+        "411"
+      ]
+    },
+    "body": "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n<a href=\"code.js\">code.js</a>\n<a href=\"file-server.svg\">file-server.svg</a>\n<a href=\"fontawesome-6.2.0.css\">fontawesome-6.2.0.css</a>\n<a href=\"fonts/\">fonts/</a>\n<a href=\"gfm.css\">gfm.css</a>\n<a href=\"mermaid-11.6.0.min.js\">mermaid-11.6.0.min.js</a>\n<a href=\"roboto-font.css\">roboto-font.css</a>\n<a href=\"style.css\">style.css</a>\n</pre>\n"
+  },
+  "default/font": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "107460"
+      ],
+      "content-type": [
+        "font/woff2"
+      ],
+      "etag": [
+        "\"380bea4e9eb484d835d89cc608f2af7c3179e8a4\""
+      ]
+    },
+    "body": {
+      "bytes": 107460,
+      "sha256": "3fe890d088ecf0cc9bc1b9069201e52972dbad6237865524090e15982d0de718"
+    }
+  },
+  "default/unknown-asset": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "19"
+      ]
+    },
+    "body": "404 page not found\n"
+  },
+  "default/wrong-asset-version": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "default/redirect-first-rule": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/hello.txt"
+      ],
+      "content-length": [
+        "45"
+      ]
+    },
+    "body": "<a href=\"/hello.txt\">Moved Permanently</a>.\n\n"
+  },
+  "default/redirect-head": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/hello.txt"
+      ]
+    },
+    "body": ""
+  },
+  "default/redirect-captures": {
+    "status": 302,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/target/example?selected=sample&more=a+b&more=c"
+      ],
+      "content-length": [
+        "78"
+      ]
+    },
+    "body": "<a href=\"/target/example?selected=sample&amp;more=a+b&amp;more=c\">Found</a>.\n\n"
+  },
+  "default/redirect-missing-query": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "default/redirect-splat": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/archive/one/two"
+      ],
+      "content-length": [
+        "51"
+      ]
+    },
+    "body": "<a href=\"/archive/one/two\">Moved Permanently</a>.\n\n"
+  },
+  "default/redirect-external": {
+    "status": 302,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "https://example.test/landing"
+      ],
+      "content-length": [
+        "51"
+      ]
+    },
+    "body": "<a href=\"https://example.test/landing\">Found</a>.\n\n"
+  },
+  "default/etag-match": {
+    "status": 304,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/etag-miss": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "default/etag-weak": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "default/etag-wildcard": {
+    "status": 304,
+    "headers": {
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/etag-match-head": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/modified-since": {
+    "status": 304,
+    "headers": {
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/unmodified-since": {
+    "status": 412,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "default/if-match": {
+    "status": 412,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "default/closed-range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "4"
+      ],
+      "content-range": [
+        "bytes 1-4/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"7110eda4d09e062aa5e4a390b0a572ac0d2c0220\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "1234"
+  },
+  "default/suffix-range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "4"
+      ],
+      "content-range": [
+        "bytes 33-36/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"8714e0ef31edb00e33683f575274379955b3526c\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "xyz\n"
+  },
+  "default/open-range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "3"
+      ],
+      "content-range": [
+        "bytes 34-36/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"1ac87243f06abcb7b4355ee46c6a37b7555a88be\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "yz\n"
+  },
+  "default/mixed-range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "350"
+      ],
+      "content-type": [
+        "multipart/byteranges; boundary=000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "etag": [
+        "\"e19d0b9bdecf1200870b57707f7f0e4282b88530\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "--000000000000000000000000000000000000000000000000000000000000\r\nContent-Range: bytes 0-2/37\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n012\r\n--000000000000000000000000000000000000000000000000000000000000\r\nContent-Range: bytes 10-12/37\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nabc\r\n--000000000000000000000000000000000000000000000000000000000000--\r\n"
+  },
+  "default/range-head": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "4"
+      ],
+      "content-range": [
+        "bytes 1-4/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "default/invalid-range": {
+    "status": 416,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "invalid range\n"
+  },
+  "default/unsatisfiable-range": {
+    "status": 416,
+    "headers": {
+      "content-range": [
+        "bytes */37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "33"
+      ]
+    },
+    "body": "invalid range: failed to overlap\n"
+  },
+  "default/if-range-date": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "4"
+      ],
+      "content-range": [
+        "bytes 1-4/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"7110eda4d09e062aa5e4a390b0a572ac0d2c0220\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "1234"
+  },
+  "default/if-range-etag": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "presentation/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ./\n > ETag headers disabled\n > Using custom CSS file: custom.css\n > Custom page title: Fixture <site>\n > Consider helping the project here: https://github.com/patrickdappollonio/http-server/\n > Cache busting for static assets disabled\n > Markdown rendering before directory listing enabled\n > All markdown file rendering enabled\nStarting server...\n",
+    "stderr": "http: superfluous response.WriteHeader call from github.com/patrickdappollonio/http-server/internal/middlewares.(*logResponseWriter).WriteHeader (log_request.go:33)\nhttp: superfluous response.WriteHeader call from github.com/patrickdappollonio/http-server/internal/middlewares.(*logResponseWriter).WriteHeader (log_request.go:33)\nhttp: superfluous response.WriteHeader call from github.com/patrickdappollonio/http-server/internal/middlewares.(*logResponseWriter).WriteHeader (log_request.go:33)\n"
+  },
+  "presentation/html": {
+    "status": 200,
+    "headers": {
+      "content-length": [
+        "1152"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 1152,
+      "sha256": "206d7e28ee424a98fed6d918dc74428d5936f13419bc0189e65ca546fafed8ba"
+    }
+  },
+  "presentation/markdown": {
+    "status": 200,
+    "headers": {
+      "content-length": [
+        "1152"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 1152,
+      "sha256": "206d7e28ee424a98fed6d918dc74428d5936f13419bc0189e65ca546fafed8ba"
+    }
+  },
+  "presentation/uppercase-markdown": {
+    "status": 200,
+    "headers": {
+      "content-length": [
+        "1152"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 1152,
+      "sha256": "206d7e28ee424a98fed6d918dc74428d5936f13419bc0189e65ca546fafed8ba"
+    }
+  },
+  "presentation/custom-css": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "31"
+      ],
+      "content-type": [
+        "text/css; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "body { color: rebeccapurple; }\n"
+  },
+  "presentation/embedded-css": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "5892"
+      ],
+      "content-type": [
+        "text/css; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 5892,
+      "sha256": "1809d355c51e2fcdabfad64f9ef62c60ef1826c5d009ba8cf3d7a36844bfd6c7"
+    }
+  },
+  "presentation/old-style": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "presentation/forced-text": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"hello.txt\""
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "presentation/forced-quoted-name": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"report \\\"quote\\\".txt\""
+      ],
+      "content-length": [
+        "18"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "quoted attachment\n"
+  },
+  "presentation/forced-filename": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"Dockerfile\""
+      ],
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/x-dockerfile; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "FROM scratch\n"
+  },
+  "presentation/forced-case": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"draft.CSV\""
+      ],
+      "content-length": [
+        "17"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "name,value\none,1\n"
+  },
+  "presentation/not-forced": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "256"
+      ],
+      "content-type": [
+        "application/octet-stream"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": {
+      "base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+    }
+  },
+  "presentation/etag-disabled": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"hello.txt\""
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "presentation/server-config-disabled": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "hide-files/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "hide-files/readme-listing": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"30c5f7422cae6af82ba3d75b9d3571474619ef31\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 3316,
+      "sha256": "f0b9c8911e97623097112e297841a314aa70c6ef4ec5297c2b6a465a48e8c020"
+    }
+  },
+  "hide-files/empty-listing": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"d5625957f8fcb74c5a6ddd546de66fef77a6c802\""
+      ],
+      "content-length": [
+        "1817"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 1817,
+      "sha256": "80b573c55719947784336eec432e3f6e4a7e8d733dfd4a4b047f307c67c7466d"
+    }
+  },
+  "hide-files/json-still-lists": {
+    "status": 200,
+    "headers": {
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"4a15343c3b79e51f933cb96d8011603ae46ba36d\""
+      ],
+      "content-length": [
+        "660"
+      ]
+    },
+    "body": {
+      "bytes": 660,
+      "sha256": "5be784abf2e3e739e33934c7adb03307bea90ae4de4cf0cef588853045e7643b"
+    }
+  },
+  "disable-markdown/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > Markdown rendering disabled\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "disable-markdown/listing": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"43ebea458d3df161b6a2d0776ee80bce982bea96\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 8298,
+      "sha256": "04b4fa91dd57ffe07a62c6596661ee78e335c9a11fad7e9a61fb943a2f69967d"
+    }
+  },
+  "disable-markdown/readme-direct": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"30c5f7422cae6af82ba3d75b9d3571474619ef31\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 3316,
+      "sha256": "f0b9c8911e97623097112e297841a314aa70c6ef4ec5297c2b6a465a48e8c020"
+    }
+  },
+  "disable-markdown/other-markdown": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "36"
+      ],
+      "content-type": [
+        "text/markdown; charset=utf-8"
+      ],
+      "etag": [
+        "\"421fe0fd3cb410a6ac85845865c8a6db82cada65\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "# Chapter\n\n[Link](docs/) and café.\n"
+  },
+  "disable-listing/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > Directory listing disabled (including markdown rendering)\n > Using custom 404 page: site/404.html\n > Using custom 404 status code: \"410 Gone\"\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "disable-listing/readme-directory": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "disable-listing/plain-directory": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "disable-listing/html-index": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "24"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "etag": [
+        "\"7e5eb2f8811250d2a83731c6d6a0932a4de6776d\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<p>HTML index wins.</p>\n"
+  },
+  "disable-listing/single-markdown": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"30c5f7422cae6af82ba3d75b9d3571474619ef31\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 3316,
+      "sha256": "f0b9c8911e97623097112e297841a314aa70c6ef4ec5297c2b6a465a48e8c020"
+    }
+  },
+  "disable-listing/missing-custom-status": {
+    "status": 410,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "32"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<h1>Synthetic missing page</h1>\n"
+  },
+  "disable-listing/missing-custom-head": {
+    "status": 410,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "32"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "disable-listing/missing-custom-range": {
+    "status": 410,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "5"
+      ],
+      "content-range": [
+        "bytes 0-4/32"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<h1>S"
+  },
+  "custom-404/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > Using custom 404 page: site/404.html\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "custom-404/default-status": {
+    "status": 404,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "32"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "<h1>Synthetic missing page</h1>\n"
+  },
+  "gzip/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > Gzip compression enabled for supported content types\n > ETag headers enabled for files smaller than 5M\n > CORS headers enabled: adding \"Access-Control-Allow-Origin=*\" header\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": "Gzip enabled for all requests\n"
+  },
+  "gzip/compress-text": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-encoding": [
+        "gzip"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"9a709668073bf5949c227dabd17fcd9fdec2daa7\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ],
+      "content-length": [
+        "21120"
+      ]
+    },
+    "body": {
+      "bytes": 21120,
+      "sha256": "ad14af1caff0babea1bed3130700afa3ba7dc178c52883a9902278862fd5bf49"
+    }
+  },
+  "gzip/identity-text": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "21120"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"9a709668073bf5949c227dabd17fcd9fdec2daa7\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": {
+      "bytes": 21120,
+      "sha256": "ad14af1caff0babea1bed3130700afa3ba7dc178c52883a9902278862fd5bf49"
+    }
+  },
+  "gzip/gzip-zero-quality": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "21120"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"9a709668073bf5949c227dabd17fcd9fdec2daa7\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": {
+      "bytes": 21120,
+      "sha256": "ad14af1caff0babea1bed3130700afa3ba7dc178c52883a9902278862fd5bf49"
+    }
+  },
+  "gzip/gzip-multiple": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-encoding": [
+        "gzip"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"9a709668073bf5949c227dabd17fcd9fdec2daa7\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ],
+      "content-length": [
+        "21120"
+      ]
+    },
+    "body": {
+      "bytes": 21120,
+      "sha256": "ad14af1caff0babea1bed3130700afa3ba7dc178c52883a9902278862fd5bf49"
+    }
+  },
+  "gzip/small-body": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "gzip/binary-body": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "256"
+      ],
+      "content-type": [
+        "application/octet-stream"
+      ],
+      "etag": [
+        "\"4916d6bdb7f78e6803698cab32d1586ea457dfc8\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": {
+      "base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+    }
+  },
+  "gzip/range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "4096"
+      ],
+      "content-range": [
+        "bytes 0-4095/21120"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"7a84a3d21ba9b7a7f53b106e1b8c3bbd81db20d5\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": {
+      "bytes": 4096,
+      "sha256": "395a2ddef7d737e18d85e575fe303aed67645710f141424e357ebe00065ba152"
+    }
+  },
+  "gzip/head": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "21120"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": ""
+  },
+  "gzip/html": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-encoding": [
+        "gzip"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "etag": [
+        "\"2031e1ed9d1b8d49da88b823b3bde18b45ef4d88\""
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ],
+      "content-length": [
+        "9797"
+      ]
+    },
+    "body": {
+      "bytes": 9797,
+      "sha256": "60d17f050ab7c6c8b635e57e8b22be4f125413c7963eaf5a7683ec03fee696fa"
+    }
+  },
+  "gzip/asset": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-encoding": [
+        "gzip"
+      ],
+      "content-type": [
+        "text/css; charset=utf-8"
+      ],
+      "etag": [
+        "\"5494593f82834f71e7f1c6dcb124de6622fa5b7a\""
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    },
+    "body": {
+      "bytes": 5892,
+      "sha256": "1809d355c51e2fcdabfad64f9ef62c60ef1826c5d009ba8cf3d7a36844bfd6c7"
+    }
+  },
+  "gzip/cors-error": {
+    "status": 404,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "gzip/cors-method-order": {
+    "status": 405,
+    "headers": {
+      "content-length": [
+        "22"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "405 method not allowed"
+  },
+  "gzip/cors-filter-order": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "gzip/cors-redirect": {
+    "status": 301,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/hello.txt"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ],
+      "content-length": [
+        "45"
+      ]
+    },
+    "body": "<a href=\"/hello.txt\">Moved Permanently</a>.\n\n"
+  },
+  "etag-size/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 37\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "etag-size/text-at-limit": {
+    "status": 304,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "etag-size/over-limit": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "21120"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": {
+      "bytes": 21120,
+      "sha256": "ad14af1caff0babea1bed3130700afa3ba7dc178c52883a9902278862fd5bf49"
+    }
+  },
+  "etag-size/under-limit": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "OK"
+  },
+  "basic/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > Path prefix: /locked/\n > ETag headers enabled for files smaller than 5M\n > CORS headers enabled: adding \"Access-Control-Allow-Origin=*\" header\n > Basic authentication enabled with username: reader\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "basic/prefix-root-redirect": {
+    "status": 302,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/locked/"
+      ],
+      "content-length": [
+        "31"
+      ]
+    },
+    "body": "<a href=\"/locked/\">Found</a>.\n\n"
+  },
+  "basic/prefix-slash-redirect": {
+    "status": 301,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/locked/"
+      ],
+      "content-length": [
+        "43"
+      ]
+    },
+    "body": "<a href=\"/locked/\">Moved Permanently</a>.\n\n"
+  },
+  "basic/prefix-starts-at-boundary": {
+    "status": 404,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "19"
+      ]
+    },
+    "body": "404 page not found\n"
+  },
+  "basic/anonymous": {
+    "status": 401,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "www-authenticate": [
+        "Basic realm=\"http-server\""
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "basic/malformed-auth": {
+    "status": 401,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "www-authenticate": [
+        "Basic realm=\"http-server\""
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "basic/wrong-password": {
+    "status": 401,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "www-authenticate": [
+        "Basic realm=\"http-server\""
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "basic/authenticated": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "basic/authenticated-head": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": ""
+  },
+  "basic/authenticated-listing": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "etag": [
+        "\"d2ecfb9e85365d5d5858a2d769bb44f5c23b52e1\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 10000,
+      "sha256": "5b060d94f44e2657feb12c5e2dbed2a0ca1000de8bfe29e3060d20ccd70ebecd"
+    }
+  },
+  "basic/authenticated-subdir": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "application/json"
+      ],
+      "etag": [
+        "\"32b95b9c9b22650cf3e7171bd6b41b15f36a3b49\""
+      ],
+      "content-length": [
+        "709"
+      ]
+    },
+    "body": {
+      "bytes": 709,
+      "sha256": "805f401b5735854b727fe00a2d7c31711a9725ebce0f56c9f2cfc876dd51d59d"
+    }
+  },
+  "basic/anonymous-health": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "OK"
+  },
+  "basic/anonymous-asset": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "cache-control": [
+        "public, max-age=31536000"
+      ],
+      "content-length": [
+        "3045"
+      ],
+      "content-type": [
+        "image/svg+xml"
+      ],
+      "etag": [
+        "\"8abecfeb0f8b2fbd0af56ea2d86641d48f6bbd9f\""
+      ]
+    },
+    "body": {
+      "bytes": 3045,
+      "sha256": "1784f48808b4b4abef3ac4aadc4b7fc33bf5d881879a4b851976633579d8530b"
+    }
+  },
+  "basic/anonymous-index-redirect": {
+    "status": 301,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/locked/docs/"
+      ],
+      "content-length": [
+        "48"
+      ]
+    },
+    "body": "<a href=\"/locked/docs/\">Moved Permanently</a>.\n\n"
+  },
+  "basic/filter-then-auth": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "basic/redirect-then-auth": {
+    "status": 301,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/hello.txt"
+      ],
+      "content-length": [
+        "45"
+      ]
+    },
+    "body": "<a href=\"/hello.txt\">Moved Permanently</a>.\n\n"
+  },
+  "basic-legacy-env/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > Basic authentication enabled with username: reader\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "basic-legacy-env/anonymous": {
+    "status": 401,
+    "headers": {
+      "www-authenticate": [
+        "Basic realm=\"http-server\""
+      ],
+      "content-length": [
+        "0"
+      ]
+    },
+    "body": ""
+  },
+  "basic-legacy-env/authenticated": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "basic-partial/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "basic-partial/username-only": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "jwt/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > JWT authentication enabled with given key\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "jwt/anonymous": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/malformed": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/signed": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "jwt/raw-authorization": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "jwt/query-token": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "jwt/header-precedence": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/wrong-signature": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/different-algorithm": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/expired": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/future-not-before": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "jwt/health": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "OK"
+  },
+  "timed-jwt/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > JWT authentication enabled with given key\n > JWT claims \"exp\" and \"nbf\" will be validated\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "timed-jwt/valid": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "timed-jwt/missing-times": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt/missing-issued-at": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt/future-issued-at": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt/invalid-expiration": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "config/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ../site\n > Path prefix: /from-config/\n > ETag headers enabled for files smaller than 5M\n > CORS headers enabled: adding \"Access-Control-Allow-Origin=*\" header\n > Custom page title: From config\n > Redirections enabled from \"../site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "config/path-from-config": {
+    "status": 302,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/from-config/"
+      ],
+      "content-length": [
+        "36"
+      ]
+    },
+    "body": "<a href=\"/from-config/\">Found</a>.\n\n"
+  },
+  "config/title-from-config": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "etag": [
+        "\"2b93433efbb74ef1f1c7072aba3263f1d06ed59c\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 10135,
+      "sha256": "87edd3af2f97ac86edfc7e1da2383409dff86c617fe0771bd5d7c9ce19aeaeeb"
+    }
+  },
+  "config/cors-and-download-from-config": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "env/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ../alternate\n > Path prefix: /from-env/\n > ETag headers enabled for files smaller than 5M\n > Custom page title: Unprefixed title\nStarting server...\n",
+    "stderr": ""
+  },
+  "env/path-alias": {
+    "status": 302,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/from-env/"
+      ],
+      "content-length": [
+        "33"
+      ]
+    },
+    "body": "<a href=\"/from-env/\">Found</a>.\n\n"
+  },
+  "env/unprefixed-title-wins": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"1914aca5c8f36cf6ccc8304db0e01dc5517fdb66\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 2523,
+      "sha256": "f2f259cf5990e61b997617ca3769316b850368d72d9ef61a04657faa765b5b98"
+    }
+  },
+  "env/unprefixed-cors-wins": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-disposition": [
+        "attachment; filename=\"hello.txt\""
+      ],
+      "content-length": [
+        "36"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"4302b09fd163f427a6a447a09a52d2b0daf54d81\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "file from environment-selected root\n"
+  },
+  "flag-precedence/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ../site\n > Path prefix: /from-flag/\n > ETag headers enabled for files smaller than 5M\n > Custom page title: Flag title\n > Redirections enabled from \"../site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "flag-precedence/pathprefix-flag-wins": {
+    "status": 302,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/from-flag/"
+      ],
+      "content-length": [
+        "34"
+      ]
+    },
+    "body": "<a href=\"/from-flag/\">Found</a>.\n\n"
+  },
+  "flag-precedence/title-flag-wins": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"8488fe3177a545280a87a8ed01082cbd3888d3ff\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 10075,
+      "sha256": "d35883bdb84ac6e6fdd0862383d00b47c4df7a53a1966625bec984e5d7d777f7"
+    }
+  },
+  "flag-precedence/boolean-flag-wins": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "alias-title/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ../site\n > Path prefix: /from-config/\n > ETag headers enabled for files smaller than 5M\n > CORS headers enabled: adding \"Access-Control-Allow-Origin=*\" header\n > Custom page title: Alias title\n > Redirections enabled from \"../site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "alias-title/title-alias-wins-over-config": {
+    "status": 200,
+    "headers": {
+      "access-control-allow-headers": [
+        "Content-Type"
+      ],
+      "access-control-allow-methods": [
+        "GET, HEAD"
+      ],
+      "access-control-allow-origin": [
+        "*"
+      ],
+      "etag": [
+        "\"5550fb6ec8b2ea082d92d831b24ad30fc11f4458\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 10135,
+      "sha256": "8a8f9307e1cc436ad28cf6170349371f9663e9f6c666583874036705149fbc0b"
+    }
+  },
+  "json-config/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ../site\n > ETag headers enabled for files smaller than 5M\n > Custom page title: JSON configuration\n > Redirections enabled from \"../site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "json-config/listing": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"a922c56fd770733f5a612959a9f5f71b4f656cc2\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 9801,
+      "sha256": "15d61b25265d5e0d00016c82ad7b652df6991fd3607654cacc176e6a0314d0a6"
+    }
+  },
+  "toml-config/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ./\n > ETag headers enabled for files smaller than 5M\nStarting server...\n",
+    "stderr": ""
+  },
+  "toml-config/listing": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"833d84a19004b8beb00f94d32519e3f23797c028\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 2260,
+      "sha256": "965dd4a25bdc5c8c8dfce163ab3b08e424c816b9640ac56546006cafdd384fd9"
+    }
+  },
+  "bad-config/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ./\n > ETag headers enabled for files smaller than 5M\nStarting server...\n",
+    "stderr": ""
+  },
+  "bad-config/ignored-malformed-config": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"833d84a19004b8beb00f94d32519e3f23797c028\""
+      ],
+      "content-type": [
+        "text/html; charset=utf-8"
+      ]
+    },
+    "body": {
+      "bytes": 2260,
+      "sha256": "965dd4a25bdc5c8c8dfce163ab3b08e424c816b9640ac56546006cafdd384fd9"
+    }
+  },
+  "default-path/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: ./\n > ETag headers enabled for files smaller than 5M\n > Redirections enabled from \"_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "default-path/working-directory": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  }
+}
