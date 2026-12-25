@@ -1,0 +1,6 @@
+Package {
+    name: "embed_assets"
+    entry: "embed_assets.main"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio]
+}
