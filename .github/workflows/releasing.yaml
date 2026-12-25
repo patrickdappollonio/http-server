@@ -1,37 +1,149 @@
-name: Releasing
+name: Build and release
 on:
   push:
-    tags:
-      - "*"
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/docker-http-server
 
 jobs:
-  goreleaser:
-    name: Release Application
-    runs-on: ubuntu-latest
+  test-app:
+    name: Test Application
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: Test application
-        run: go test ./...
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          registry: "ghcr.io"
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Release application to Github
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          distribution: goreleaser
-          version: latest
-          args: release --clean
+      - name: Select release or snapshot version
+        id: version
+        if: github.event_name == 'pull_request' || github.ref_type == 'tag'
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$GITHUB_REF_NAME
+            version=${tag#v}
+          else
+            previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+            [[ $previous =~ ^v([0-9]+\.[0-9]+)\.([0-9]+)($|[-+]) ]]
+            version="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]} + 1))-next"
+            tag="v$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Install Blood
+        run: bash tools/setup-blood.sh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+      - run: make ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  archive:
+    needs: test-app
+    if: github.event_name == 'pull_request' || github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux_x86_64, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, target: linux_arm64, arch: arm64 }
+          - { runner: macos-15, target: darwin_arm64 }
+          - { runner: macos-15, target: darwin_x86_64 }
+          - { runner: windows-2025, target: windows_x86_64 }
+          - { runner: windows-2025, target: windows_arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.test-app.outputs.version }}
+      TAG: ${{ needs.test-app.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        shell: bash
+        run: bash tools/setup-blood.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Install static libc
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+      - name: Build archive
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then
+            python -B tools/build.py archive "$TARGET" "$VERSION"
+          else
+            python3 -B tools/build.py archive "$TARGET" "$VERSION"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build and smoke-test scratch image
+        if: runner.os == 'Linux'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          tar -xzf "dist/http-server_$TARGET.tar.gz" http-server
+          file http-server | grep 'statically linked'
+          python3 -B tests/parity.py ./http-server --candidate-version "$VERSION"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          docker build --platform "linux/$ARCH" -t "$IMAGE:$TAG-$ARCH" \
+            --label "org.opencontainers.image.title=http-server" \
+            --label "org.opencontainers.image.description=http-server version $VERSION. See release notes at $repo/releases/tag/$TAG" \
+            --label "org.opencontainers.image.url=$repo" \
+            --label "org.opencontainers.image.source=$repo" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.created=$(date -u +%FT%TZ)" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          test "$(docker run --rm "$IMAGE:$TAG-$ARCH" --version)" = "http-server version $VERSION"
+          docker save -o "dist/image-$ARCH.tar" "$IMAGE:$TAG-$ARCH"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [test-app, archive]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.test-app.outputs.version }}
+      TAG: ${{ needs.test-app.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+      - name: Checksum archives
+        run: |
+          sha256sum http-server_{darwin,linux}_{arm64,x86_64}.tar.gz http-server_windows_{arm64,x86_64}.zip > checksums.txt
+          sha256sum --check checksums.txt
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish images
+        run: |
+          for arch in amd64 arm64; do
+            docker load -i "image-$arch.tar"
+            docker push "$IMAGE:$TAG-$arch"
+          done
+          docker buildx imagetools create \
+            -t "$IMAGE:v$VERSION" -t "$IMAGE:v${VERSION%%.*}" -t "$IMAGE:latest" \
+            "$IMAGE:$TAG-amd64" "$IMAGE:$TAG-arm64"
+      - name: Create GitHub release
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes checksums.txt http-server_*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

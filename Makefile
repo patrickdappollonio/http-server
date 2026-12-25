@@ -1,0 +1,11 @@
+.PHONY: build prepare test check lint ci archive
+
+build prepare test check lint:
+	python3 -B tools/build.py $@
+
+ci:
+	python3 -B tools/build.py ci
+	python3 -B tests/parity.py ./http-server
+
+archive:
+	python3 -B tools/build.py archive "$$TARGET" "$$VERSION"

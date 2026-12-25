@@ -1,4 +1,2 @@
-.github/
-LICENSE
-README.md
-renovate.json
+*
+!http-server
