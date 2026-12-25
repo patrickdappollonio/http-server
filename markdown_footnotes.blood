@@ -1,0 +1,129 @@
+namespace fileserver
+
+priv struct MdFootnotes {
+    priv bodies: Map<str, str> = Map.new()
+    priv numbers: Map<str, u64> = Map.new()
+    priv order: Vec<str> = []
+    priv counts: Vec<u64> = []
+}
+
+priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
+    let skip: Vec<md.Span> = []
+    md.parse_events(source, .Gfm) { batch, mut _ =>
+        for i in 0..batch.events.len {
+            if batch.events[i] is .Code { .. } | .Raw { .. } {
+                skip.push(batch.sources[i])
+            }
+        }
+    }
+    let lines = source.split("\n")
+    let index: u64 = 0
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        while index < skip.len() && skip[index].end <= offset { index += 1 }
+        let protected = index < skip.len() && skip[index].start <= offset
+        offset += lines[i].len() + 1
+        let line = lines[i].trim()
+        let current = i
+        i += 1
+        if protected || !line.starts_with("[^") { continue }
+        let close = line.find("]:") ?? { continue }
+        if close <= 2 || (line.find("]") ?? line.len()) != close { continue }
+        let key = line[2..close].clone()
+        let body = line[close + 2..line.len()].trim()
+        lines[current] = ""
+        let blank = false
+        while i < lines.len() {
+            let continuation = lines[i].starts_with("    ") || lines[i].starts_with("\t")
+            if !continuation && !lines[i].trim().is_empty() { break }
+            offset += lines[i].len() + 1
+            if continuation {
+                if blank { body.push("\n") }
+                let prefix: u64 = if lines[i].starts_with("\t") { 1 } else { 4 }
+                body.push("\n")
+                body.push(lines[i][prefix..lines[i].len()])
+                blank = false
+            } else {
+                blank = true
+            }
+            lines[i] = ""
+            i += 1
+        }
+        if !notes.bodies.contains(key) { notes.bodies.insert(move key, move body) }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn md_ref_id(number: u64, count: u64) -> str {
+    if count == 0 { "fnref:$number" } else { "fnref$count:$number" }
+}
+
+priv fn md_reference(mut doc: MdDocument, key: str) {
+    let i = doc.notes.numbers.lookup(key) ?? {
+        let idx = doc.notes.order.len()
+        doc.notes.numbers.insert(key.clone(), idx)
+        doc.notes.order.push(key.clone())
+        doc.notes.counts.push(0)
+        idx
+    }
+    let n = i + 1
+    let id = md_ref_id(n, doc.notes.counts[i])
+    doc.notes.counts[i] += 1
+    doc.out.push("<sup id=\"$id\"><a href=\"#fn:$n\" class=\"footnote-ref\" role=\"doc-noteref\">$n</a></sup>")
+}
+
+priv fn md_text(mut doc: MdDocument, mut state: MdInline, source: [u8], alt: bool) {
+    let text = std.mem.take(mut state.pending)
+    if text.is_empty() { return }
+    if alt || doc.notes.bodies.len() == 0 {
+        doc.out.push(md_escape(text))
+        return
+    }
+    let start: u64 = 0
+    let offset: u64 = 0
+    while offset < text.len() {
+        let open = text.find_from("[^", offset) ?? { break }
+        let end = text.find_from("]", open + 2) ?? { break }
+        let key = text[open + 2..end].clone()
+        offset = end + 1
+        if !doc.notes.bodies.contains(key) { continue }
+        let at = md_locate(mut state, source, text[open..offset])
+        if at == source.len { continue }
+        let begin = at
+        while begin > 0 && source[begin - 1] == '\\' { begin -= 1 }
+        if (at - begin) % 2 != 0 { continue }
+        doc.out.push(md_escape(text[start..open].clone()))
+        md_reference(mut doc, key)
+        start = offset
+    }
+    doc.out.push(md_escape(text[start..text.len()].clone()))
+}
+
+priv fn md_endnotes(mut doc: MdDocument) {
+    if doc.notes.order.is_empty() { return }
+    let main = std.mem.take(mut doc.out)
+    let rendered: Vec<str> = []
+    while rendered.len() < doc.notes.order.len() {
+        let key = doc.notes.order[rendered.len()].clone()
+        let body = doc.notes.bodies.lookup(key) ?? ""
+        md_blocks(mut doc, body)
+        rendered.push(std.mem.take(mut doc.out))
+    }
+    doc.out = move main
+    doc.out.push("<div class=\"footnotes\" role=\"doc-endnotes\">\n<hr>\n<ol>\n")
+    for i in 0..rendered.len() {
+        let n = i + 1
+        doc.out.push("<li id=\"fn:$n\">\n")
+        let paragraph = rendered[i].ends_with("</p>\n")
+        let stop = if paragraph { rendered[i].len() - 5 } else { rendered[i].len() }
+        doc.out.push(rendered[i][0..stop])
+        for j in 0..doc.notes.counts[i] {
+            let id = md_ref_id(n, j)
+            doc.out.push("&#160;<a href=\"#$id\" class=\"footnote-backref\" role=\"doc-backlink\">&#x21a9;&#xfe0e;</a>")
+        }
+        if paragraph { doc.out.push("</p>\n") }
+        doc.out.push("</li>\n")
+    }
+    doc.out.push("</ol>\n</div>\n")
+}

@@ -1,0 +1,64 @@
+namespace fileserver
+
+test "headings have unique anchors generated from the Markdown source" {
+    let html = markdown_html("# Hi *you*\n## Hi you\n# 中", "/assets/")
+    assert html == "<h1 class=\"content-header\" id=\"hi-you\">Hi <em>you</em><a href=\"#hi-you\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h1><h2 class=\"content-header\" id=\"hi-you-1\">Hi you<a href=\"#hi-you-1\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h2><h1 class=\"content-header\" id=\"heading\">中<a href=\"#heading\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h1>"
+}
+
+test "image fragments control alignment and titles are attribute escaped" {
+    let html = markdown_html("![**alt** &amp;](a#align-right 'my &amp; \"title\"') ![b](b#other)", "/assets/")
+    assert html == "<p><img src=\"a\" align=\"right\" alt=\"alt &amp;\" title=\"my &amp; &quot;title&quot;\"> <img src=\"b#other\" alt=\"b\"></p>\n"
+}
+
+test "banners accept inline formatting only and escape dangerous links" {
+    let banner = banner_html("# **Hi**\n<script> ~~ok~~ [x](javascript:y) `a&b` https://x.com <https://x.com>")
+    assert banner == "<p># <strong>Hi</strong>&lt;script&gt; ~~ok~~ <a href=\"\">x</a> <code>a&amp;b</code> https://x.com <a href=\"https://x.com\">https://x.com</a></p>\n"
+    assert banner_html("") == ""
+}
+
+test "GFM tables, task lists and raw markup" {
+    let html = markdown_html("|A|B|\n|:-|-:|\n|~~x~~|y|\n\n- [x] done\n\n<div>HTML</div>\n", "/assets/")
+    assert html == "<table>\n<thead>\n<tr>\n<th style=\"text-align:left\">A</th>\n<th style=\"text-align:right\">B</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align:left\"><del>x</del></td>\n<td style=\"text-align:right\">y</td>\n</tr>\n</tbody>\n</table>\n<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> done</li>\n</ul>\n<div>HTML</div>\n"
+}
+
+test "Mermaid uses the configured assets path once per document" {
+    let html = markdown_html("```mermaid\na --> b\n```\n\n~~~mermaid\nc\n~~~", "/test/assets/")
+    assert html == "<pre class=\"mermaid\">a --&gt; b\n</pre><pre class=\"mermaid\">c\n</pre><script src=\"/test/assets/mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>"
+}
+
+test "admonitions preserve nested Markdown and escape the label" {
+    let note = markdown_html("> [!TIP]\n> **Hello**\n>\n> More", "/assets/")
+    assert note.starts_with("<div class=\"admonition admonition-tip\">")
+    assert note.ends_with("</svg><strong>Tip</strong></p><p><strong>Hello</strong></p>\n<p>More</p>\n</div>")
+    assert markdown_html("> [!x\" <y>]\n> body", "/").contains("x&quot; &lt;y&gt;")
+}
+
+test "definition lists and footnotes preserve reference order and backlinks" {
+    let html = markdown_html("Term\n: **definition**\n\nx[^b] y[^a] z[^b]\n\n[^a]: one\n[^b]: two\n[^c]: unused", "/assets/")
+    assert html.starts_with("<dl>\n<dt>Term</dt>\n<dd><strong>definition</strong></dd>\n</dl>\n<p>x<sup id=\"fnref:1\">")
+    assert html.contains("<li id=\"fn:1\">\n<p>two&#160;")
+    assert html.contains("href=\"#fnref1:1\"")
+    assert !html.contains("unused")
+}
+
+test "explicit links allow single-label hosts and bare links require domain names" {
+    let html = markdown_html("http://localhost:8000 <http://localhost> https://x.test/a.", "/")
+    assert html == "<p>http://localhost:8000 <a href=\"http://localhost\">http://localhost</a> <a href=\"https://x.test/a\">https://x.test/a</a>.</p>\n"
+}
+
+test "loose task lists and definitions retain paragraph wrappers" {
+    let html = markdown_html("Term\n\n: definition\n\n    *more*\n\n- [ ] first\n\n- [x] second", "/")
+    assert html.starts_with("<dl>\n<dt>Term</dt>\n<dd>\n<p>definition</p>\n<p><em>more</em></p>\n</dd>\n</dl>\n")
+    assert html.contains("<li>\n<p><input checked=\"\" disabled=\"\" type=\"checkbox\"> second</p>\n</li>")
+}
+
+test "escaped footnotes and fenced definitions stay literal" {
+    let html = markdown_html("Escaped \\[^a] and cited[^a]\n\n[^a]: hello\n\n~~~\n[^b]: test\n~~~", "/")
+    assert html.starts_with("<p>Escaped [^a] and cited<sup id=\"fnref:1\">")
+    assert html.contains("<pre><code>[^b]: test\n</code></pre>")
+}
+
+test "code and raw HTML preserve original line endings" {
+    let html = markdown_html("~~~go\r\na\r\nb\n~~~\r\n\r\n<div>x</div>\r\n\r\n<div>y</div>", "/")
+    assert html == "<pre><code class=\"language-go\">a\r\nb\n</code></pre>\n<div>x</div>\r\n<div>y</div>"
+}
