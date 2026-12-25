@@ -45,7 +45,7 @@ test "definition lists and footnotes preserve reference order and backlinks" {
     let note = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n[id]: https://example.com", "/")
     assert note.contains("<p>See <a href=\"https://example.com\">link</a>.&#160;")
     let local = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n    [id]: https://example.com", "/")
-    assert local.contains("<p>See <a href=\"https://example.com\">link</a>.")
+    assert local.contains("<p>See <a href=\"https://example.com\">link</a>.</p>\n&#160;<a href=\"#fnref:1\"")
 }
 
 test "explicit links allow single-label hosts and bare links require domain names" {
@@ -63,6 +63,12 @@ test "loose task lists and definitions retain paragraph wrappers" {
     assert nested == "<dl>\n<dt>Term</dt>\n<dd>First\n<ul>\n<li>Item A</li>\n<li>Item B</li>\n</ul>\n</dd>\n<dt>Another</dt>\n<dd>Definition</dd>\n</dl>\n"
     let linked = markdown_html("Term\n: First\n\n    - [link][id]\n\n[id]: https://example.com", "/")
     assert linked.contains("<li><a href=\"https://example.com\">link</a></li>")
+    let raw = markdown_html("Term\n: First\n\n    <div>\n      Hello\n    </div>\n", "/")
+    assert raw.contains("<dd>First\n  <div>\n    Hello\n  </div>\n</dd>")
+    let last = markdown_html("Term\n:  First\n\n    <div>Hello</div>", "/")
+    assert last.contains("<dd>First\n <div>Hello</div></dd>")
+    let short = markdown_html("Term\n: First\n\n  <div>Hello</div>\n", "/")
+    assert short.contains("<dd>First\n<div>Hello</div>\n</dd>")
 }
 
 test "escaped footnotes and fenced definitions stay literal" {
@@ -74,4 +80,10 @@ test "escaped footnotes and fenced definitions stay literal" {
 test "code and raw HTML preserve original line endings" {
     let html = markdown_html("~~~go\r\na\r\nb\n~~~\r\n\r\n<div>x</div>\r\n\r\n<div>y</div>", "/")
     assert html == "<pre><code class=\"language-go\">a\r\nb\n</code></pre>\n<div>x</div>\r\n<div>y</div>"
+    let raw = markdown_html("First[^a].\r\n\r\n[^a]:  <div>Hello</div>  \r\n", "/")
+    assert raw.contains("<li id=\"fn:1\">\n  <div>Hello</div>  \r\n&#160;")
+    let last = markdown_html("First[^a].\n\n[^a]: <div>Hello</div>", "/")
+    assert last.contains("<li id=\"fn:1\">\n <div>Hello</div>&#160;")
+    let paragraph = markdown_html("First[^a].\n\n[^a]: <p>Example</p>\n", "/")
+    assert paragraph.contains("<li id=\"fn:1\">\n <p>Example</p>\n&#160;")
 }

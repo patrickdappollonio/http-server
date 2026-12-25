@@ -6,7 +6,7 @@ priv struct MdDocument {
     priv mermaid: bool = false
     priv definitions: bool = false
     priv definition_depth: u64 = 0
-    priv description: Option<md.Fit> = .None
+    priv description: Option<MdDescription> = .None
     priv notes: MdFootnotes = MdFootnotes {}
 }
 
@@ -15,10 +15,10 @@ pub fn markdown_html(source: str, assets: str) -> str {
     let stream = md.EventStream.new(.Gfm)
     let notes = if source.contains("[^") && source.contains("]:") {
         let main_text = md_collect_notes(mut doc.notes, source)
-        md_blocks(mut doc, mut stream, main_text, 0)
+        let _ = md_blocks(mut doc, mut stream, main_text, 0)
         md_render_notes(mut doc, mut stream, mut main_text)
     } else {
-        md_blocks(mut doc, mut stream, source, 0)
+        let _ = md_blocks(mut doc, mut stream, source, 0)
         []
     }
     if doc.mermaid {
@@ -164,35 +164,35 @@ priv fn md_close_definitions(mut doc: MdDocument) {
     }
 }
 
-priv fn md_blocks(mut doc: MdDocument, mut stream: md.EventStream, source: str, start: u64) {
+priv fn md_blocks(mut doc: MdDocument, mut stream: md.EventStream, source: str, start: u64) -> bool {
     let body = source[start..source.len()]
     if body.contains("]:") {
         let point = stream.begin_index()
         stream.feed(body) { _, mut _ => {} }
         stream.rewind(move point)
     }
+    let note_end = if start == 0 { 0 } else { source.len() }
+    while note_end > start && std.text.is_ascii_space(source.byte(note_end - 1)) { note_end -= 1 }
+    let paragraph = false
     stream.feed(body) { batch, mut parser =>
-        md_batch(mut doc, mut parser, batch, source)
+        paragraph = md_batch(mut doc, mut parser, batch, source, note_end)
     }
     stream.finish() { batch, mut parser =>
-        md_batch(mut doc, mut parser, batch, source)
+        paragraph = md_batch(mut doc, mut parser, batch, source, note_end)
     }
     md_close_definitions(mut doc)
+    paragraph
 }
 
-priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, source: str) {
+priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, source: str, note_end: u64) -> bool {
     let events = batch.events
     let quotes: Vec<bool> = []
     let skip_marker = false
     for i in 0..events.len {
         let next = i + 1
         let follows = next < events.len && !(events[next] is .EndItem | .EndList { .. })
-        if doc.description.is_some() && doc.definition_depth < 64 && events[i] is .Code { text, .. } {
-            let start = batch.sources[i].start
-            if start < source.len() && source.byte(start) is ' ' | '\t' {
-                md_description_blocks(mut doc, mut parser, md_verbatim(batch, text, source, true))
-                continue
-            }
+        if doc.description is .Some(description) && doc.definition_depth < 64 && events[i] is .Code { .. } | .Raw { .. } {
+            if md_description_blocks(mut doc, mut parser, source, batch.sources[i], description) { continue }
         }
         md_close_description(mut doc)
         if !(events[i] is .Para { .. }) { md_close_definitions(mut doc) }
@@ -260,9 +260,13 @@ priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, s
                 } else {
                     md_inline(mut doc, mut parser, content)
                 }
+                if note_end > 0 && !tight && next == events.len && batch.sources[i].end == note_end {
+                    return true
+                }
                 if !tight { doc.out.push("</p>\n") }
                 else if follows { doc.out.push("\n") }
             }
         }
     }
+    false
 }
