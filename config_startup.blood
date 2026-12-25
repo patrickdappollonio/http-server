@@ -71,7 +71,7 @@ pub fn status_text(code: u64) -> str {
 pub fn startup(c: Config, rule_count: u64) -> str {
     let out = "SETUP:\n > Configured to use port: ${c.port}\n > Serving path: ${c.path}\n"
     if c.prefix != "/" && !c.prefix.is_empty() { out.push(" > Path prefix: ${c.prefix}\n") }
-    if c.disable_directory_listing { out.push(" > Directory listing disabled (including markdown rendering)\n") }
+    if c.disable_directory_listing { out.push(" > Directory listing disabled\n") }
     if !c.custom_404.is_empty() { out.push(" > Using custom 404 page: ${c.custom_404}\n") }
     if c.custom_404_code != 0 {
         out.push(" > Using custom 404 status code: \"${c.custom_404_code} ${status_text(c.custom_404_code)}\"\n")
@@ -86,7 +86,7 @@ pub fn startup(c: Config, rule_count: u64) -> str {
     }
     if !c.jwt_key.is_empty() {
         out.push(" > JWT authentication enabled with given key\n")
-        if c.ensure_unexpired_jwt { out.push(" > JWT claims \"exp\" and \"nbf\" will be validated\n") }
+        if c.ensure_unexpired_jwt { out.push(" > JWT claims \"exp\" and \"iat\" required\n") }
     }
     if !c.title.is_empty() { out.push(" > Custom page title: ${c.title}\n") }
     if c.hide_links { out.push(" > Consider helping the project here: https://github.com/patrickdappollonio/http-server/\n") }

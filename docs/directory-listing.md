@@ -1,77 +1,73 @@
 # Directory listing support
 
-If the directory does not contain any `index.html` or `index.htm` file, the `http-server` will render a directory listing page, which will list all the files and folders in the directory, excluding `http-server`'s configuration files.
-
-Old versions of this program would render the contents in the `/html` folder, however, this was changed to a more dynamic approach, since `/html` was not a cross-platform suitable configuration value.
-
-To allow for directory listing mode, folders cannot contain a folder called `_` (underscore). `http-server` reserves underscore folders for the directory listing mode and its assets.
-
-An example of what the directory listing page looks like is below:
+When a directory contains `index.html` or `index.htm`, `http-server` serves the index file. Otherwise it generates a directory listing. The same [path filters](static-file-server.md) apply to the listing and to direct requests. The server uses URLs under `/_/` for built-in endpoints and listing assets.
 
 ![Directory listing](../img/sample-site.png)
 
 ### Alternative output formats
 
-By default, directory listings are rendered as HTML pages. However, you can request alternative formats using the `output` query parameter:
+Directory listings use HTML by default. The `output` query parameter selects the format.
 
-* `?output=json` - Returns a JSON representation of the directory contents
-* `?output=terminal` - Returns a terminal-friendly tabular representation of the directory contents
-* `?output=plain-list` - Returns a minimal list of filenames with directories having trailing slashes
+* `?output=html` renders the HTML page.
+* `?output=json` returns a JSON representation of the directory contents.
+* `?output=terminal` returns a plain-text table.
+* `?output=plain-list` separates names with newlines and appends a slash to directory names.
 
-For example, to get a JSON listing of a directory:
+To get a JSON listing, request the directory URL with `output=json`.
+
 ```
 GET /example/?output=json
 ```
 
-The JSON output includes the current path, parent path, and an array of files with their metadata:
+The JSON output includes the current path, parent path, and an array of files with their metadata. The JSON and terminal examples show a directory size of `0`. The actual value comes from the filesystem and can vary. It does not measure the total size of the files inside.
+
 ```json
 {
   "current_path": "/example/",
   "parent_path": "/",
   "files": [
     {
-      "name": "file.txt",
-      "size": 1024,
-      "is_directory": false,
-      "mod_time": "2023-04-15 10:30:45",
-      "path": "/example/file.txt"
-    },
-    {
       "name": "subfolder",
       "size": 0,
       "is_directory": true,
-      "mod_time": "2023-04-15 09:20:30",
+      "mod_time": "2023-04-15T09:20:30Z",
       "path": "/example/subfolder/"
+    },
+    {
+      "name": "file.txt",
+      "size": 1024,
+      "is_directory": false,
+      "mod_time": "2023-04-15T10:30:45Z",
+      "path": "/example/file.txt"
     }
   ]
 }
 ```
 
-The terminal output provides a formatted tabular listing suitable for terminal display:
+The terminal output displays the same entries in a table.
+
 ```
 Current directory: /example/
 Parent directory: /
 
 Type  Name       Size  Modified
 ----  ----       ----  --------
-FILE  file.txt   1024  2023-04-15 10:30:45
-DIR   subfolder  0     2023-04-15 09:20:30
+DIR   subfolder  0     2023-04-15T09:20:30Z
+FILE  file.txt   1024  2023-04-15T10:30:45Z
 ```
 
-The plain-list output provides a minimal list of files and directories, with directories being at the top and having a trailing slash:
+The plain list puts directories first. A name containing a newline spans multiple lines because the server prints names verbatim. Use `?output=json` to parse names reliably in scripts.
 
 ```
 subfolder/
 file.txt
 ```
 
-If an unsupported format is specified, the server will return a 400 Bad Request error with a message indicating the supported formats.
+An unsupported value returns `400 Bad Request`.
 
 ### Disabling directory listing
 
-If you want to disable the directory listing feature, you can use the `--disable-directory-listing` option (or one of the available options via environment variables or configuration file). This will prevent the directory listing page from showing up, and instead, the user will see a `404 Not Found` error.
-
-Disabling directory listing also disables the [Markdown rendering feature](#markdown-support), as the Markdown rendering feature is only available when the directory listing feature is enabled.
+Use `--disable-directory-listing` to return `404 Not Found` for directories without an HTML index. Direct requests for eligible Markdown files still render as HTML unless you set `--disable-markdown`.
 
 ### Title change
 
@@ -79,13 +75,11 @@ The page title can be changed with the `--title` option (or one of the available
 
 ### Hiding developer links
 
-While I would appreciate you leaving the links to this repository, I understand it's not often the case these can be kept. To hide the links, use the `--hide-links` option (or one of the available options via environment variables or configuration file).
+Use `--hide-links` to hide the project links in the header and footer.
 
 ### File highlighting
 
 `http-server` includes support for highlighting files in the UI. Useful when you want to direct the end user's attention toward one or more files being shown via the directory listing feature. To "highlight" a file, `CTRL+Shift+Click` (or `CMD+Shift+Click` on macOS) on the file name in the UI. This will add a URL parameter with the files selected and you can share this URL with end users.
-
-Old versions of `http-server` required only using `CTRL` (or `CMD`) and clicking for highlighting, however, this was changed to avoid conflicts with the browser's default behavior of opening the file in a new tab.
 
 Several file extensions include custom icons. More icons can be added provided the Icon Font in use, [Font Awesome](https://fontawesome.com/), supports the icon. If you see a generic file icon and you would like to have an extension to include a custom icon from Font Awesome, please [open an issue](https://github.com/patrickdappollonio/http-server/issues/new).
 
@@ -93,35 +87,24 @@ When file highlighting is in use, Markdown title anchors are not supported, and 
 
 ### Markdown support
 
-When working as a directory listing tool, if the directory contains a `README.md`, `readme.md` or `index.md` file (either with `.md` or `.markdown` extension), it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it will render _after_ the directory listing. To render it _before_ you can use `--markdown-before-dir`.
+HTML directory listings can include a `README`, `readme`, or `index` file with a `.md` or `.markdown` extension. The server displays the rendered Markdown below the listing by default. Use `--markdown-before-dir` to put it above the listing or `--hide-files-in-markdown` to hide the file table on HTML listing pages.
 
-The goal of this feature is to quickly provide the option for site operators to provide instructions to end users in the form of a document. You can combine the markdown rendering feature with the file highlighting feature to direct the end user's attention to specific files too, for example.
+A direct request for one of these files also renders it as a standalone page. Other Markdown files are served as source unless you set `--render-all-markdown`. Set `--disable-markdown` to turn off rendering both in directory listings and on direct requests. The [force-download setting](force-download.md) applies when the server sends the file itself.
 
-When using markdown, consider:
+The renderer supports CommonMark and GitHub Flavored Markdown features such as tables and task lists, along with heading anchors, fenced code, and Mermaid diagrams. It can display relative links and images as well as external links and images.
 
-* **Features**
-  * CommonMark and GitHub Flavored Markdown are supported
-  * Mermaid diagrams are supported, and the diagram is rendered centered in the page
-  * Code fences are supported
-  * Headings will include anchors to quickly jump to the given content
-  * Links to files within the directory being printed are also supported
-  * Images loaded from the directory in use are supported, as well as 3rd party images
-* **Limitations**
-  * Raw HTML within markdown files is not supported, and it will be replaced with `<-- raw HTML omitted -->`
-  * Code fences' syntax highlighting is not supported
-  * Title anchors are not supported when file highlighting is in use, and viceversa
-  * Direct links straight to a Markdown file are not rendered as HTML. Markdown files are only rendered within the directory listing feature.
-  * Markdown files in directory listing mode won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+> [!WARNING]
+> The renderer includes raw HTML in the page. Enable Markdown rendering only for content from authors you trust to publish HTML on the same site.
 
 #### Image alignment
 
-Since raw HTML is not supported, `http-server` supports Markdown image alignment. To use it, update the image URL in Markdown to end with one of the following:
+To align a Markdown image, add one of these fragments to the end of its URL.
 
 * `#align-left` to align the image to the left
 * `#align-right` to align the image to the right
 * `#align-center` to center the image
 
-If you don't specify an alignment, the image will be set to its own paragraph block. This is different than `#align-left` since this will make the image "float" to the left instead, making the text surround the image.
+With `#align-left` or `#align-right`, text can flow around the image.
 
 #### Mermaid diagrams
 
@@ -129,28 +112,18 @@ If you don't specify an alignment, the image will be set to its own paragraph bl
 
 ### Markdown banner
 
-Another utility to draw attention to specific details is the "banner" feature. In short, it's a yellow stripe that appears right below the page header (the blue one) and allows you to provide a message that shows centered in the stripe. This is useful for providing a warning or a notice to end users.
-
-The message is configured with `--banner`, and it supports a very basic Markdown: only links, bold and italic are supported.
-
-For example, the following command:
+Use `--banner` to display a short notice beneath the page header. The banner accepts inline Markdown, including links, emphasis, and inline code. The renderer removes line breaks and prevents raw HTML from running in the banner.
 
 ```bash
 http-server --banner '**Information:** Documents below are provided as-is, with no guarantees. For more information, see our [help page](https://www.example.org).'
 ```
 
-Will render the following banner:
-
 ![Markdown banner](../img/banner.png)
-
-Only a very limited subset of Markdown is supported including bold, italic and links. Paragraphs are removed. The `banner` feature is meant to be used for simple messages. If you need more complex messages, consider using the Markdown rendering feature instead.
 
 ### CORS support
 
-`http-server` supports CORS, which means you can use it to serve files to other domains. This is done by setting the `Access-Control-Allow-Origin` header to `*`. See [CORS requests](./cors-requests.md) for more information.
+Use `--cors` to allow cross-origin reads of listing responses. See [CORS requests](cors-requests.md).
 
 ### Air-gapped environment
 
-`http-server` is self-contained. Previous versions will load specific assets from the web, which made them unsuitable for environments with no internet access or in corporate environments. Starting from version `v2`, all assets are bundled with the binary, and the `http-server` will not load any external assets.
-
-Behaviour-wise, this allows for custom icons in directory listing mode, as well as using the "Roboto" and "Roboto Mono" fonts to render the UI and potential markdown files. For these fonts, the following charsets are supported: `cyrillic`, `cyrillic-ext`, `greek`, `greek-ext`, `latin`, `latin-ext`, and `vietnamese`.
+The binary bundles listing styles, icons, scripts, and the Roboto and Roboto Mono fonts. The bundled fonts cover Cyrillic, Cyrillic Extended, Greek, Greek Extended, Latin, Latin Extended, and Vietnamese. External resources referenced in your own Markdown or HTML still require access to their origin.

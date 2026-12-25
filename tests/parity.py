@@ -11,12 +11,18 @@ import socket
 import subprocess
 import tempfile
 import time
+import zlib
+from copy import deepcopy
 from pathlib import Path
 
-from parity_cases import ASSETS, CLI_CASES, SCENARIOS, fixture
+from parity_cases import (
+    ASSETS, CLI_CASES, CORRECTED_BODIES, EXTRA_CLI, EXTRA_SCENARIOS, HTTP_FILE_TIME,
+    REDIRECTS, SAFETY, SCENARIOS, STREAM_FILE, fixture, safety_fixture,
+)
 
 BASELINE = Path(__file__).with_name("parity_baseline.json")
 RELEASE_VERSION = "2.10.3"
+LINUX_AMD64_RELEASE_SHA256 = "85daedaaef4aa6f72a188e5a454c209db4dfeb39aac497988821e28a528e9403"
 DEVELOPMENT_VERSION = "development"
 NETWORK_TIMEOUT = 6
 PROCESS_TIMEOUT = 8
@@ -43,22 +49,25 @@ def normalize_log(output, root):
     return LOG_TIMESTAMP.sub(b"", output).replace(os.fsencode(root) + b"/", b"<fixture>/")
 
 
-def run_cli(binary, root, name, version, allow_unprinted_version):
+def run_cli(binary, root, name, flags, version, allow_unprinted_version):
     result = subprocess.run(
-        [binary, *CLI_CASES[name]], cwd=root, env=environment(root), stdin=subprocess.DEVNULL,
+        [binary, *flags], cwd=root, env=environment(root), stdin=subprocess.DEVNULL,
         capture_output=True, timeout=PROCESS_TIMEOUT,
     )
     stdout = normalize_log(result.stdout, root)
-    if name in {"version", "short-version"}:
-        expected = f"http-server version {version}\n".encode()
-        # The Go logger can exit before forwarding the version line.
-        if stdout == expected or (allow_unprinted_version and not stdout):
-            stdout = b"http-server version {build-version}\n"
-    return {
+    observation = {
         "exit": result.returncode,
         "stdout": stdout,
         "stderr": normalize_log(result.stderr, root),
     }
+    if name in {"version", "short-version"}:
+        expected = f"http-server version {version}\n".encode()
+        # The Go logger can exit before forwarding the version line.
+        if stdout == expected or (allow_unprinted_version and not stdout):
+            observation["stdout"] = b"http-server version {build-version}\n"
+        else:
+            observation["error"] = f"{flags[0]} expected {expected!r}, got {stdout!r}"
+    return observation
 
 
 def free_port():
@@ -178,6 +187,38 @@ def request(port, root, probe, version):
     return {"status": status, "headers": headers, "body": raw_body}
 
 
+def stream_checks(port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=NETWORK_TIMEOUT)
+    try:
+        connection.connect()
+        first_socket = connection.sock
+        results = {}
+        for name, headers in (("stream", {}), ("stream-gzip", {"Accept-Encoding": "gzip"})):
+            connection.request("GET", "/stream.txt", headers=headers)
+            with connection.getresponse() as response:
+                body = response.read()
+                if response.getheader("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                results[name] = {
+                    "status": response.status,
+                    "encoding": response.getheader("Content-Encoding"),
+                    "body": body == STREAM_FILE,
+                    "same_socket": connection.sock is first_socket,
+                }
+        connection.request("GET", "/_/health")
+        with connection.getresponse() as response:
+            results["after-stream"] = {
+                "status": response.status, "body": response.read(),
+                "same_socket": connection.sock is first_socket,
+            }
+        return results
+    finally:
+        connection.close()
+
+
+REQUEST_ERRORS = (OSError, ValueError, EOFError, zlib.error, http.client.HTTPException)
+
+
 def run_scenario(binary, root, scenario, version):
     observations = {}
     port = free_port()
@@ -199,8 +240,13 @@ def run_scenario(binary, root, scenario, version):
             for probe in scenario.requests:
                 try:
                     observations[probe.name] = request(port, root, probe, version)
-                except (OSError, ValueError, http.client.HTTPException) as error:
+                except REQUEST_ERRORS as error:
                     observations[probe.name] = {"error": str(error)}
+            if scenario is SAFETY:
+                try:
+                    observations.update(stream_checks(port))
+                except REQUEST_ERRORS as error:
+                    observations["stream"] = {"error": str(error)}
         except (OSError, RuntimeError) as error:
             launch_error = str(error)
         finally:
@@ -213,6 +259,13 @@ def run_scenario(binary, root, scenario, version):
         stderr.seek(0)
         output = normalize_log(stdout.read(), root)
         start, marker, _ = output.partition(b"Starting server...\n")
+        if scenario is SAFETY:
+            observations["log-redaction"] = {
+                "secrets": any(secret in output for secret in (b"first-secret", b"next-secret")),
+                "request": b'GET "/carry?q=1&token=REDACTED" -- HTTP/1.1 302 Found' in output,
+                "redirect": (b'REDIR "/carry?q=1&token=REDACTED" -> "/target?q=1&token=REDACTED" '
+                             b'(status: 302)') in output,
+            }
         output = start + marker
         output = output.replace(b"Configured to use port: " + str(port).encode() + b"\n",
                                 b"Configured to use port: <port>\n")
@@ -226,19 +279,26 @@ def run_scenario(binary, root, scenario, version):
         return {"startup": startup, **observations}
 
 
-def observe(binary, root, selected, version, allow_unprinted_version=False):
+def observe(binary, root, selected, version, allow_unprinted_version=False, extended=False):
     cases = {}
+    scenarios = SCENARIOS.copy()
+    cli = CLI_CASES.copy()
+    if extended:
+        scenarios.update(EXTRA_SCENARIOS)
+        if selected & {"safety", "cli"}:
+            safety_fixture(root)
+        cli.update({name: flags for name, (flags, _) in EXTRA_CLI.items()})
     if "cli" in selected:
-        for name in CLI_CASES:
+        for name, flags in cli.items():
             try:
-                cases[f"cli/{name}"] = run_cli(binary, root, name, version, allow_unprinted_version)
+                cases[f"cli/{name}"] = run_cli(binary, root, name, flags, version, allow_unprinted_version)
             except (OSError, subprocess.TimeoutExpired) as error:
                 cases[f"cli/{name}"] = {"error": str(error)}
-    for name in SCENARIOS:
+    for name, scenario in scenarios.items():
         if name not in selected:
             continue
         try:
-            observations = run_scenario(binary, root, SCENARIOS[name], version)
+            observations = run_scenario(binary, root, scenario, version)
         except OSError as error:
             observations = {"startup": {"error": str(error)}}
         cases.update({f"{name}/{probe}": value for probe, value in observations.items()})
@@ -259,6 +319,114 @@ def compact(observations):
         key: compact_bytes(value) if isinstance(value, bytes) else value
         for key, value in observation.items()
     } for name, observation in observations.items()}
+
+
+def corrected_expectations(release, root):
+    corrected = deepcopy(release)
+    for name, (length, sha256, tag) in CORRECTED_BODIES.items():
+        response = corrected[name]
+        response["body"] = {"bytes": length, "sha256": sha256}
+        headers = response["headers"]
+        if tag:
+            headers["etag"] = [f'"{tag}"']
+        if name == "presentation/html":
+            del headers["content-length"]
+        elif "content-length" in headers:
+            headers["content-length"] = [str(length)]
+    corrected["default/html-head"]["headers"] = corrected["default/html"]["headers"]
+    corrected["default/explicit-html-format"] = corrected["default/html"]
+    corrected["default/current-redirect-file"] = release["default/legacy-redirect-filter"]
+    plain = corrected["default/plain-list"]
+    plain["body"] = plain["body"].replace("\n_redirections\n", "\n")
+    plain["headers"]["etag"] = [etag(plain["body"].encode())]
+    plain["headers"]["content-length"] = [str(len(plain["body"].encode()))]
+    for name in ("default/ordinary-dotfile", "default/sniff", "presentation/forced-case"):
+        mime = "text/html" if name == "default/sniff" else "text/plain"
+        corrected[name]["headers"]["content-type"] = [mime + "; charset=utf-8"]
+
+    readme = (root / "site/README.md").read_bytes()
+    corrected["disable-markdown/readme-direct"] = {
+        "status": 200, "body": readme.decode(), "headers": {
+            "accept-ranges": ["bytes"], "content-length": [str(len(readme))],
+            "content-type": ["text/markdown; charset=utf-8"],
+            "etag": [etag(readme)], "last-modified": [HTTP_FILE_TIME],
+        },
+    }
+    corrected["presentation/startup"]["stderr"] = ""
+    for name in ("config/cors-and-download-from-config", "flag-precedence/boolean-flag-wins"):
+        corrected[name]["headers"]["content-disposition"] = ['attachment; filename="hello.txt"']
+
+    for name in ("cli/help", "cli/short-help"):
+        corrected[name]["stdout"] = {
+            "bytes": 2749, "sha256": "dddb5c548e30144951d978cb212552eacdec49857773beac93c184bf8f65df84",
+        }
+    listing = corrected["disable-listing/startup"]
+    listing["stdout"] = listing["stdout"].replace("Directory listing disabled (including markdown rendering)",
+                                                  "Directory listing disabled")
+    timed = corrected["timed-jwt/startup"]
+    timed["stdout"] = timed["stdout"].replace('JWT claims "exp" and "nbf" will be validated',
+                                              'JWT claims "exp" and "iat" required')
+
+    for name, limit in (("high-port", "65535"), ("invalid-title", "100 characters"),
+                        ("invalid-banner", "1000 characters")):
+        flag, value = CLI_CASES[name][0].split("=")
+        message = (f'Error: unable to validate configuration: parameter "{flag[2:]}" is invalid: '
+                   f'value must be at most {limit} (current value: "{value}")\n')
+        corrected["cli/" + name]["stderr"] = compact_bytes(message.encode())
+    corrected["cli/exclusive-auth"]["stderr"] = (
+        'Error: unable to validate configuration: multiple errors occurred:\n'
+        '  - Parameter "username" is invalid: cannot be used in conjunction with JWTSigningKey (current value: "reader")\n'
+        '  - Parameter "password" is invalid: cannot be used in conjunction with JWTSigningKey\n'
+        '  - Parameter "jwt-key" is invalid: cannot be used in conjunction with Username\n'
+    )
+    return {key: value for key, value in corrected.items() if value != release[key]}
+
+
+def supplemental_expectations(release):
+    expected = {
+        "cli/" + name: {"exit": 1, "stdout": "", "stderr": f"Error: {error}\n"}
+        for name, (_, error) in EXTRA_CLI.items()
+    }
+    for name, value in release.items():
+        if name.startswith("timed-jwt/"):
+            expected[name.replace("timed-jwt/", "timed-jwt-flag/")] = value
+
+    expected["safety/startup"] = {
+        "exit": 0, "stderr": "Gzip enabled for all requests\n",
+        "stdout": ('SETUP:\n > Configured to use port: <port>\n > Serving path: safe\n'
+                   ' > Gzip compression enabled for supported content types\n'
+                   ' > ETag headers enabled for files smaller than 37\n'
+                   ' > Redirections enabled from "safe/_redirections" (found 2 redirections)\n'
+                   'Starting server...\n'),
+    }
+    hidden = release["default/legacy-redirect-filter"]
+    expected["safety/encoded-rules"] = hidden
+    expected["safety/rules-head"] = {**hidden, "body": ""}
+    expected["safety/malformed-query"] = {
+        "status": 400, "body": "400 Bad Request", "headers": {
+            "content-type": ["text/plain; charset=utf-8"], "content-length": ["15"],
+        },
+    }
+    for name in ("via-link", "outside", "parent", "no-capture"):
+        expected["safety/" + name] = {
+            "status": 404, "body": "404 not found", "headers": {
+                "content-type": ["text/plain; charset=utf-8"], "content-length": ["13"],
+                "vary": ["Accept-Encoding"],
+            },
+        }
+    for name, (_, location) in REDIRECTS.items():
+        body = f'<a href="{location.replace("&", "&amp;")}">Found</a>.\n\n'
+        expected["safety/" + name] = {
+            "status": 302, "body": body, "headers": {
+                "content-type": ["text/html; charset=utf-8"], "content-length": [str(len(body))],
+                "location": [location], "vary": ["Accept-Encoding"],
+            },
+        }
+    expected["safety/log-redaction"] = {"secrets": False, "request": True, "redirect": True}
+    expected["safety/stream"] = {"status": 200, "encoding": None, "body": True, "same_socket": True}
+    expected["safety/stream-gzip"] = {**expected["safety/stream"], "encoding": "gzip"}
+    expected["safety/after-stream"] = {"status": 200, "body": "OK", "same_socket": True}
+    return expected
 
 
 def show_difference(expected, actual, expected_raw, actual_raw):
@@ -285,23 +453,31 @@ def show_difference(expected, actual, expected_raw, actual_raw):
                     print("   ", line[:220])
 
 
-def compare(expected, actual, expected_raw, actual_raw):
+def compare(expected, actual, expected_raw, actual_raw, corrections):
     mismatches = 0
     for name in sorted(expected.keys() | actual.keys()):
         if name not in expected or name not in actual:
             print(f"{name}: {'no expectation' if name not in expected else 'no observation'}")
         elif expected[name] != actual[name]:
             print(name)
-            show_difference(expected[name], actual[name], expected_raw.get(name, {}), actual_raw[name])
+            original = {} if name in corrections else expected_raw.get(name, {})
+            show_difference(expected[name], actual[name], original, actual_raw[name])
         else:
+            if name in corrections:
+                print(f"{name}: matched intentional correction")
             continue
         mismatches += 1
     print(f"{len(expected.keys() | actual.keys())} checks, {mismatches} mismatches")
     return int(mismatches > 0)
 
 
+def is_release(binary, version):
+    return (version == RELEASE_VERSION
+            and hashlib.sha256(binary.read_bytes()).hexdigest() == LINUX_AMD64_RELEASE_SHA256)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Check an http-server executable against Go behavior.")
+    parser = argparse.ArgumentParser(description="Check release behavior and intentional fixes.")
     parser.add_argument("candidate", type=Path)
     parser.add_argument("reference", nargs="?", type=Path)
     parser.add_argument("--candidate-version", default=DEVELOPMENT_VERSION)
@@ -310,38 +486,68 @@ def main():
     parser.add_argument("--record", type=Path, help="write observations for a trusted reference binary")
     parser.add_argument("--scratch", type=Path, help="parent directory for the temporary fixture")
     groups = {"cli", *SCENARIOS}
-    parser.add_argument("--only", choices=sorted(groups), action="append")
+    parser.add_argument("--strict-release", action="store_true", help="compare only the original Go release checks")
+    parser.add_argument("--only", choices=sorted(groups | EXTRA_SCENARIOS.keys()), action="append")
     args = parser.parse_args()
     if args.record and (args.reference or args.only):
         parser.error("--record captures the full suite from one reference binary")
+    if args.record and args.record.exists() and args.record.samefile(BASELINE):
+        parser.error("the checked-in release snapshot is immutable, choose another --record path")
     if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version)
                for version in (args.candidate_version, args.reference_version)):
         parser.error("version labels must be valid single path components")
+    try:
+        verified_reference = args.reference is not None and is_release(args.reference, args.reference_version)
+        release_check = verified_reference if args.reference else args.strict_release or bool(args.record)
+        verified_candidate = release_check and is_release(args.candidate, args.candidate_version)
+    except OSError as error:
+        parser.error(str(error))
+    extended = not (args.strict_release or args.record or verified_candidate)
+    if extended:
+        groups.update(EXTRA_SCENARIOS)
     selected = set(args.only) if args.only else groups
+    if selected - groups:
+        parser.error("supplemental checks are unavailable for release comparisons")
 
+    expected_raw = {}
+    if args.reference:
+        with tempfile.TemporaryDirectory(prefix="http-server-reference-", dir=args.scratch) as work:
+            root = Path(work)
+            fixture(root)
+            expected_raw = observe(args.reference.resolve(), root, selected, args.reference_version,
+                                   allow_unprinted_version=verified_reference)
+        failures = [name for name, observation in expected_raw.items() if "error" in observation]
+        if failures:
+            for name in failures:
+                print(f"Reference {name}: {expected_raw[name]['error']}")
+            return 2
+        expected = compact(expected_raw)
+    elif not args.record:
+        expected = {
+            name: result for name, result in json.loads(args.baseline.read_text()).items()
+            if name.split("/", 1)[0] in selected
+        }
+
+    corrections = {}
     with tempfile.TemporaryDirectory(prefix="http-server-parity-", dir=args.scratch) as work:
         root = Path(work)
         fixture(root)
-        expected_raw = {}
-        if args.reference:
-            expected_raw = observe(args.reference.resolve(), root, selected, args.reference_version,
-                                   allow_unprinted_version=True)
-            failures = [name for name, observation in expected_raw.items() if "error" in observation]
-            if failures:
-                for name in failures:
-                    print(f"Reference {name}: {expected_raw[name]['error']}")
-                return 2
-            expected = compact(expected_raw)
-        elif not args.record:
-            expected = {
-                name: result for name, result in json.loads(args.baseline.read_text()).items()
-                if name.split("/", 1)[0] in selected
-            }
-
-        self_comparison = bool(args.reference and args.reference.resolve() == args.candidate.resolve()
-                               and args.candidate_version == args.reference_version)
+        if extended:
+            release = json.loads(BASELINE.read_text())
+            corrected = corrected_expectations(release, root)
+            for name, result in corrected.items():
+                if name.split("/", 1)[0] not in selected:
+                    continue
+                if expected.get(name) != release[name]:
+                    print(f"Reference {name} differs from the release snapshot, cannot apply correction")
+                    return 2
+                corrections[name] = result
+            expected.update(corrections)
+            supplemental = supplemental_expectations({**release, **corrected})
+            expected.update({name: value for name, value in supplemental.items()
+                             if name.split("/", 1)[0] in selected})
         actual_raw = observe(args.candidate.resolve(), root, selected, args.candidate_version,
-                             allow_unprinted_version=bool(args.record) or self_comparison)
+                             allow_unprinted_version=verified_candidate, extended=extended)
         actual = compact(actual_raw)
         if args.record:
             failures = [name for name, observation in actual.items() if "error" in observation]
@@ -357,7 +563,7 @@ def main():
             print(f"Recorded {len(actual)} checks in {args.record}")
             return 0
 
-        return compare(expected, actual, expected_raw, actual_raw)
+        return compare(expected, actual, expected_raw, actual_raw, corrections)
 
 
 if __name__ == "__main__":

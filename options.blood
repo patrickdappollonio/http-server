@@ -53,7 +53,7 @@ priv fn option_flags() -> Vec<Flag> {
         Flag { name: "disable-etag", description: "disable etag header generation" },
         Flag { name: "disable-markdown", description: "disable the markdown rendering feature" },
         Flag { name: "disable-redirects", description: "disable redirection file handling" },
-        Flag { name: "ensure-unexpired-jwt", description: "enable time validation for JWT claims \"exp\" and \"nbf\"" },
+        Flag { name: "ensure-unexpired-jwt", description: "require JWT claims \"exp\" and \"iat\" and reject future issue times" },
         Flag { name: "etag-max-size", kind: "string", description: "maximum size for etag header generation, where bigger size = more memory usage (default \"5M\")" },
         Flag { name: "force-download-extensions", kind: "strings", description: "file extensions that should be downloaded instead of displayed in browser" },
         Flag { name: "gzip", description: "enable gzip compression for supported content-types" },

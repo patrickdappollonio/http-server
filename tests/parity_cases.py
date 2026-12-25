@@ -377,3 +377,120 @@ CLI_CASES = {
     "invalid-redirections": ("--path=bad-redirects",),
     "multiple-validation-errors": ("--port=0", "--path=absent", "--pathprefix=invalid"),
 }
+
+
+# Normalized Go responses with the redirect file outside the served directory.
+# The presentation fixture uses complete cards, with the Markdown card moved first.
+CORRECTED_BODIES = {
+    "alias-title/title-alias-wins-over-config": (
+        9821, "6123b765f379b4ed7204312359d303eedc79d71d12746e603f15b42dd2f82779",
+        "151bf6092b8f6ae048243c10df69463d58dac38f",
+    ),
+    "basic/authenticated-listing": (
+        9691, "f2ac5d3feb7e3f6bc26efe62ca8a81859cbf4942c84dc3544e054a70132525c5",
+        "53dd9998e31599ff2bf351cda6e32a4149164eef",
+    ),
+    "config/title-from-config": (
+        9821, "779ee74685dfc86ff941ed8f339484c20fc7e837ba1352a766a08f0b9109ffd4",
+        "e242626a780b4d86359839b78acabfe0bcaec94c",
+    ),
+    "default/html": (
+        9495, "bc191a9a847e4b2514bd4564c0cd76837b6a2ec8a335de2997cb8e7ddc02a74e",
+        "a3e31e86d16f649492f161400e6ba7e054a6df2b",
+    ),
+    "default/json": (
+        2175, "679721e372d0fb6cfc6811e7d471fa31e603880debd5b6a519296d0008b5ee72",
+        "f7a9f47969e428585da826d9b059a3c1e7ec4d42",
+    ),
+    "default/terminal": (
+        1187, "317f8b3cee2b5e42f0897b3452ed02012a9dd093151ddda5a698dc5f30640095",
+        "7c6daf0e48c3030c20e8d7f84ca9efac4c11a7bc",
+    ),
+    "disable-markdown/listing": (
+        7996, "f73aa4312bbac2b5851981e7c2a5aa08150e3e6c5c16f1ea202a8a494189adbf",
+        "fddf108af28336a813007ae8e396abc5981d290f",
+    ),
+    "flag-precedence/title-flag-wins": (
+        9763, "cf66308f7102a195f5e6db817660d49c80cea3998047bbf8de0c80ad6fef00dd",
+        "4f31978a0ca8eac973e01c39bccb75df40153018",
+    ),
+    "json-config/listing": (
+        9499, "b4152cf3e314cfecefbb51cffc688eec4278d8a4f0479e39826a6459b3db99b9",
+        "803044a2efc23839527aa4a85fa632aa274a446a",
+    ),
+    "presentation/html": (
+        8757, "9b4c3459519144ab20070bbd31d26797250bec85a54b030064f8443ff22dab21",
+        None,
+    ),
+    "presentation/markdown": (
+        1327, "1179b8cd66b1540f0581d086accc440cd7a2bbc076af5f32d3c413e9ec0e8133",
+        None,
+    ),
+    "presentation/uppercase-markdown": (
+        1347, "991f4182bad9a2811a57eb0c4e7b782115883194d19b40f2147edb98ca293e2a",
+        None,
+    ),
+}
+CORRECTED_BODIES["gzip/html"] = CORRECTED_BODIES["default/html"]
+CORRECTED_BODIES["default/first-format"] = CORRECTED_BODIES["default/json"]
+
+EXTRA_CLI = {
+    "negative-port": (
+        ("--port=-1",),
+        'unable to validate configuration: parameter "port" is invalid: value must be at least 1 (current value: "-1")',
+    ),
+    "sibling-css": (
+        ("-d", "safe", "--custom-css-file=safe-other/theme.css"),
+        'unable to validate configuration: css file path "safe-other/theme.css" is outside the server\'s path "safe": '
+        'it must be served from the server itself',
+    ),
+    "symlink-css": (
+        ("-d", "safe", "--custom-css-file=safe/link.css"),
+        'unable to validate configuration: parameter "custom-css-file" is invalid: file:  (current value: "safe/link.css")',
+    ),
+    "wildcard-position": (
+        ("-d", "bad-pattern"),
+        'unable to load redirections file: redirection error on file "bad-pattern/_redirections": '
+        'invalid use of wildcard on line 2: "*" can only be used at the end of a path',
+    ),
+}
+
+STREAM_FILE = b"Hello from a large file!\n" * 220000
+REDIRECTS = {
+    "normal": ("/jump?next=local", "/local"),
+    "empty-authority": ("/jump?next=%2Fexample.test", "/example.test"),
+    "backslash": ("/jump?next=%5Cexample.test", "/%5Cexample.test"),
+    "line-break": ("/jump?next=a%0D%0Ab", "/a%0D%0Ab"),
+    "logs": ("/carry?token=first-secret&%74oken=next-secret&q=1",
+             "/target?token=first-secret&token=next-secret&q=1"),
+}
+
+SAFETY = Scenario([
+    Request("encoded-rules", "/%5Fredirections"),
+    Request("rules-head", "/_redirections", "HEAD"),
+    Request("via-link", "/rules"),
+    Request("outside", "/link.css"),
+    Request("parent", "/%2E%2E/safe-other/theme.css"),
+    Request("malformed-query", "/jump?next=%zz"),
+    Request("no-capture", "/jump?next=one;two"),
+    *(Request(name, target) for name, (target, _) in REDIRECTS.items()),
+], flags=("-d", "safe", "--gzip", "--etag-max-size", "37"))
+
+EXTRA_SCENARIOS = {
+    "safety": SAFETY,
+    "timed-jwt-flag": Scenario(SCENARIOS["timed-jwt"].requests,
+                               flags=("-d", "site", "--jwt-key", JWT_KEY, "--ensure-unexpired-jwt")),
+}
+
+
+def safety_fixture(root):
+    safe = root / "safe"
+    safe.mkdir()
+    (root / "safe-other").mkdir()
+    (root / "safe-other/theme.css").write_text("private")
+    (safe / "link.css").symlink_to("../safe-other/theme.css")
+    (safe / "rules").symlink_to("_redirections")
+    (safe / "_redirections").write_text("/jump?next=:url /:url temporary\n/carry?! /target temporary\n")
+    (root / "bad-pattern").mkdir()
+    (root / "bad-pattern/_redirections").write_text("# bad pattern\n/old/*/more /new temporary\n")
+    (safe / "stream.txt").write_bytes(STREAM_FILE)
