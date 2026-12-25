@@ -1,0 +1,172 @@
+namespace fileserver
+
+priv fn listing_escape(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&#34;").replace("'", "&#39;").replace("+", "&#43;").replace("\u{0}", "�")
+}
+
+priv fn listing_href(path: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '&' { bytes.push_str("&amp;") }
+        else if b == '+' { bytes.push_str("&#43;") }
+        else if std.text.is_ascii_alnum(b) || std.bytes.rfind_byte("-._~/:=@$", b).is_some() {
+            bytes.push_byte(b)
+        } else {
+            bytes.push_byte('%')
+            bytes.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4))
+            bytes.push_byte(std.enc.hex_digit_upper(b.to_u64()))
+        }
+    }
+    bytes.into_str_lossy()
+}
+
+priv fn listing_stylesheet(c: Config) -> str needs { std.sys.Fs } {
+    if c.custom_css_file.is_empty() { return "" }
+    let .Some(disk) = regular_file(c, c.custom_css_file) else { return "" }
+    let base = std.sys.Fs.resolve(c.path) ?? return ""
+    let relative = std.path.relative_in(std.path.host_flavor(), base, disk)
+    let path = if std.path.host_flavor() is .Windows { relative.replace("\\", "/") } else { relative }
+    let href = listing_href(std.path.join(c.prefix, path))
+    "<link rel=\"stylesheet\" href=\"$href\">"
+}
+
+priv fn listing_header(c: Config, assets: str) -> str needs { std.sys.Fs } {
+    let title = if c.title.is_empty() { "HTTP File Server" } else { listing_escape(c.title) }
+    let root = listing_href(c.prefix)
+    let base = listing_href(assets)
+    let css = listing_stylesheet(c)
+    let out = """
+        <!doctype html>
+
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="generator" content="github.com/patrickdappollonio/http-server ${listing_escape(VERSION)}">
+          <meta name="theme-color" content="#3f51b5">
+          <title>$title</title>
+          <link rel="stylesheet" href="${base}style.css">
+          <link rel="stylesheet" href="${base}roboto-font.css">
+          <link rel="stylesheet" href="${base}fontawesome-6.2.0.css">
+          <link rel="icon" type="image/svg+xml" href="${base}file-server.svg"><link rel="stylesheet" href="${base}gfm.css">
+          $css
+        </head>
+
+
+        <body>
+
+        <header>
+          <div class="container">
+            <nav>
+              <a class="page-title" href="$root">$title</a>
+        """
+    if !c.hide_links {
+        out.push("""
+
+                  <ul>
+                    <li>
+                      <a href="https://github.com/patrickdappollonio/http-server" rel="noopener" target="_blank"><i class="fab fa-github"></i> Github Repo</a>
+                    </li>
+                    <li>
+                      <a href="https://ghcr.io/patrickdappollonio/docker-http-server" rel="noopener" target="_blank"><i class="fab fa-docker"></i> Container Image</a>
+                    </li>
+                  </ul>
+            """)
+    }
+    out.push("\n    </nav>\n  </div>\n</header>")
+    let banner = banner_html(c.banner.replace("\n", ""))
+    if !banner.is_empty() {
+        out.push("""
+
+            <section id="banner">
+              <div class="container">
+                $banner
+              </div>
+            </section>
+            """)
+    }
+    out.push("\n\n\n<section id=\"directory-listing\">\n  <div class=\"container\">")
+    out
+}
+
+priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) {
+    out.push("""
+
+            <div class="card-large">
+              <ul class="files">
+                <li>
+                  <span class="files-heading">
+                    <span class="name"><strong>Name</strong></span>
+                    <span class="size"><strong>Size</strong></span>
+                    <span class="date"><strong>Modified</strong></span>
+                  </span>
+                </li>
+        """)
+    if !parent.is_empty() {
+        out.push("""
+
+                    <li class="file">
+                      <a href="${listing_href(parent)}">
+                        <span class="name"><i class="fas fa-level-up-alt"></i> ..</span>
+                        <span class="size"></span>
+                        <span class="date"></span>
+                      </a>
+                    </li>
+            """)
+    }
+    for file in files {
+        let name = listing_escape(file.name)
+        let href = listing_href(listing_path(url, file))
+        let size = if file.directory { "-" } else { listing_size(file.size) }
+        let date = listing_escape(listing_date(zone, file.modified, true))
+        out.push("""
+
+                    <li class="file">
+                      <a href="$href" data-name="$name">
+                        <span class="name"><i class="${listing_icon(file)}"></i> $name</span>
+                        <span class="size">$size</span>
+                        <span class="date">$date</span>
+                      </a>
+                    </li>
+            """)
+    }
+    if files.is_empty() {
+        out.push("""
+
+                    <li class="file">
+                      <div class="no-files">Directory is empty.</div>
+                    </li>
+            """)
+    }
+    out.push("\n      </ul>\n    </div>")
+}
+
+priv fn listing_footer(c: Config, assets: str) -> str {
+    let out = "\n  </div>\n</section>\n\n"
+    if !c.hide_links {
+        out.push("""
+
+            <footer>
+              <div class="container">
+                <p>
+                  Powered by <a href="https://github.com/patrickdappollonio/http-server" target="_blank" rel="noopener"><code>http-server</code></a>
+                  by <a href="https://www.patrickdap.com/?ref=http-server" target="_blank" rel="noopener">Patrick D'appollonio</a>.
+                  Icons by <a href="https://fontawesome.com/" target="_blank" rel="nofollow noopener">FontAwesome</a>.
+                </p>
+              </div>
+            </footer>
+
+            """)
+    }
+    out.push("\n\n<script src=\"${listing_href(assets)}code.js\"></script>\n</body>\n</html>\n")
+    out
+}
+
+priv fn listing_card(mut out: str, markdown: str) {
+    if markdown.is_empty() { return }
+    out.push("\n    \n<div class=\"card-large\">\n  <div class=\"markdown-body\">")
+    out.push(markdown)
+    out.push("</div>\n</div>")
+}
