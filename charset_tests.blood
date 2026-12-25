@@ -1,0 +1,46 @@
+namespace fileserver
+
+test "only charset confidence above 50 adds a parameter" {
+    assert media_type("data.txt", b"the\xfex") == "text/plain"
+    assert media_type("data.txt", b"the\xfe") == "text/plain; charset=ISO-8859-1"
+    assert media_type("data.txt", b"\x80\x90\x00\xff\x05\x01\x0e") == "text/plain"
+    assert media_type("data.bin", b"\xff\xfeA\x00") == "application/octet-stream"
+}
+
+test "Unicode recognition distinguishes byte order, width and a split UTF-8 sequence" {
+    assert media_type("file.txt", b"\xff\xfe\x00\x00a\x00\x00\x00") == "text/plain; charset=UTF-32LE"
+    assert media_type("file.txt", b"\x00\x00\xfe\xff\x00\x00\x00a") == "text/plain; charset=UTF-32BE"
+    assert media_type("file.txt", b"\xff\xfea\x00") == "text/plain; charset=UTF-16LE"
+    assert media_type("file.txt", b"\xfe\xff\x00a") == "text/plain; charset=UTF-16BE"
+    assert media_type("file.txt", b"\xc3\xa1\xc3\xa1\xc3") == "text/plain; charset=UTF-8"
+}
+
+test "single-byte models distinguish scripts, code pages and C1 punctuation" {
+    assert media_type("file.json", b"\x93This is the first of the pages\x94") == "application/json; charset=windows-1252"
+    assert media_type("file.txt", b"Ceci est le texte de la premi\xe8re page") == "text/plain; charset=ISO-8859-1"
+    assert media_type("file.txt", b"\xdd\xf2\xee \xf2\xe5\xea\xf1\xf2 \xed\xe0") == "text/plain; charset=windows-1251"
+    assert media_type("file.txt", b"\xfc\xd4\xcf \xd4\xc5\xcb\xd3\xd4 \xce\xc1") == "text/plain; charset=KOI8-R"
+    assert media_type("file.txt", b"\xe6\xe4 \xe4\xe5\xe0 \xe4\xf1\xf4") == "text/plain; charset=ISO-8859-8-I"
+    assert media_type("file.txt", b"To jest polski tekst do sprawdzenia dzia\xb3ania") == "text/plain; charset=ISO-8859-2"
+}
+
+test "multibyte models recognize encoded characters and escape sequences" {
+    assert media_type("file.txt", b"\x1b\x24B\xff\x1b(B") == "text/plain; charset=ISO-2022-JP"
+    let shift_jis = b"\x82\xb1\x82\xea\x82\xcd\x93\xfa\x96{\x8c\xea\x82\xcc\x95\xb6\x8f\xcd\x82\xc5\x82\xb7\x81B\x93\xfa\x96{\x8c\xea\x82\xcc"
+    assert media_type("file.txt", shift_jis) == "text/plain; charset=Shift_JIS"
+    let euc_jp = b"\xa4\xb3\xa4\xec\xa4\xcf\xc6\xfc\xcb\xdc\xb8\xec\xa4\xce\xca\xb8\xbe\xcf\xa4\xc7\xa4\xb9\xa1\xa3\xc6\xfc\xcb\xdc\xb8\xec\xa4\xce"
+    assert media_type("file.txt", euc_jp) == "text/plain; charset=EUC-JP"
+    let euc_kr = b"\xc0\xcc\xb0\xcd\xc0\xba \xc7\xd1\xb1\xb9\xbe\xee\xb7\xce \xc0\xdb\xbc\xba\xb5\xc8 \xb9\xae\xbc\xad\xc0\xd4\xb4\xcf\xb4"
+    assert media_type("file.txt", euc_kr) == "text/plain; charset=EUC-KR"
+    let gb18030 = b"\xd5\xe2\xca\xc7\xd2\xbb\xb8\xf6\xd6\xd0\xce\xc4\xb5\xc4\xb2\xe2\xca\xd4\xce\xc4\xbc\xfe\xa3\xac\xce\xd2\xc3\xc7\xb5\xc4\xb9\xa4"
+    assert media_type("file.txt", gb18030) == "text/plain; charset=GB-18030"
+    let big5 = b"\xb3o\xacO\xa4@\xad\xd3\xa4\xa4\xa4\xe5\xaa\xba\xb4\xfa\xb8\xd5\xa4\xe5\xa5\xf3\xa1A\xa7\xda\xad\xcc\xaa\xba\xa4u"
+    assert media_type("file.txt", big5) == "text/plain; charset=Big5"
+}
+
+test "compound filenames use the final case-sensitive extension or an exact basename" {
+    assert named_media_type("archive.tar.gz") == "application/gzip"
+    assert named_media_type("archive.tar.GZ") == ""
+    assert named_media_type("Cargo.toml") == "text/plain"
+    assert named_media_type("other.Cargo.toml") == ""
+}

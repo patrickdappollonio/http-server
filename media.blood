@@ -189,26 +189,8 @@ priv fn media_type(name: str, sample: [u8]) -> str {
         }
     }
     if sample.is_empty() || kind == "application/octet-stream" { return kind }
-    if (try std.bytes.validate_utf8(sample)).is_ok() {
-        kind.push("; charset=utf-8")
-    } else if std.bytes.starts_with(sample, b"\xff\xfe") {
-        kind.push("; charset=UTF-16LE")
-    } else if std.bytes.starts_with(sample, b"\xfe\xff") {
-        kind.push("; charset=UTF-16BE")
-    } else if kind.starts_with("text/") {
-        let high: u64 = 0
-        let letters: u64 = 0
-        let windows = false
-        for b in sample {
-            if b < 32 && b != 9 && b != 10 && b != 13 { return kind }
-            if b >= 128 && b <= 159 { windows = true }
-            if b >= 128 { high += 1 }
-            if std.text.is_ascii_alpha(b) { letters += 1 }
-        }
-        if high >= 2 && letters >= high * 2 {
-            kind.push(if windows { "; charset=windows-1252" } else { "; charset=ISO-8859-1" })
-        }
-    }
+    let charset = detect_charset(sample)
+    if !charset.is_empty() { kind.push("; charset=$charset") }
     kind
 }
 

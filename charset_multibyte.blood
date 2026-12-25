@@ -1,0 +1,103 @@
+namespace fileserver
+
+// Character ranges and scores from https://github.com/saintfish/chardet/tree/5e3ef4b5456d
+@derive(Copy)
+priv enum CharsetFamily { ShiftJis, Gb18030, Euc, Big5 }
+
+priv fn charset_multibyte(sample: [u8], mut best: CharsetMatch) {
+    charset_consider(mut best, "Shift_JIS", charset_pair_score(sample, .ShiftJis, PAIRS_SJIS))
+    charset_consider(mut best, "GB-18030", charset_pair_score(sample, .Gb18030, PAIRS_GB_18030))
+    charset_consider(mut best, "EUC-JP", charset_pair_score(sample, .Euc, PAIRS_EUC_JP))
+    charset_consider(mut best, "EUC-KR", charset_pair_score(sample, .Euc, PAIRS_EUC_KR))
+    charset_consider(mut best, "Big5", charset_pair_score(sample, .Big5, PAIRS_BIG5))
+    if std.bytes.rfind_byte(sample, 0x1b).is_none() { return }
+    charset_consider(mut best, "ISO-2022-JP", charset_escape_score(sample, [
+        "$$(C", "$$(D", "$$@", "$$A", "$$B", "&@", "(B", "(H", "(I", "(J", ".A", ".F",
+    ]))
+    charset_consider(mut best, "ISO-2022-KR", charset_escape_score(sample, ["$$)C"]))
+    charset_consider(mut best, "ISO-2022-CN", charset_escape_score(sample, [
+        "$$)A", "$$)G", "$$*H", "$$)E", "$$+I", "$$+J", "$$+K", "$$+L", "$$+M", "N", "O",
+    ]))
+}
+
+priv fn charset_escape_score(sample: [u8], escapes: [str]) -> u64 {
+    let hits: u64 = 0
+    let total: u64 = 0
+    let shifts: u64 = 0
+    for i in 0..sample.len() {
+        if sample[i] == 0x0e || sample[i] == 0x0f { shifts += 1 }
+        if sample[i] != 0x1b { continue }
+        total += 1
+        for escape in escapes {
+            if std.bytes.starts_with(sample[i + 1..sample.len()], escape) {
+                hits += 1
+                break
+            }
+        }
+    }
+    if 2 * hits <= total { return 0 }
+    let score = 100 * (2 * hits - total) / total
+    let penalty = 10 * (5 - std.num.min(5, hits + shifts))
+    if score > penalty { score - penalty } else { 0 }
+}
+
+priv fn charset_is_single(family: CharsetFamily, b: u8) -> bool {
+    match family {
+        .ShiftJis => b <= 0x7f || (b >= 0xa1 && b <= 0xdf),
+        .Gb18030 => b <= 0x80,
+        .Euc => b <= 0x8d,
+        .Big5 => b <= 0x7f || b == 0xff,
+    }
+}
+
+priv fn charset_pair_score(sample: [u8], family: CharsetFamily, frequent: [u32]) -> u64 {
+    let reader = std.bytes.Reader.new(sample)
+    let bad: u64 = 0
+    let pairs: u64 = 0
+    let common: u64 = 0
+    while reader.remaining() >= 2 {
+        let first = reader.u8() ?? break
+        if charset_is_single(family, first) { continue }
+        let second = reader.u8() ?? break
+        let width: u64 = 2
+        let valid = second >= 0x40 && second <= 0xfe
+        match family {
+            .ShiftJis => (),
+            .Big5 => { valid = valid && second != 0x7f },
+            .Gb18030 => {
+                valid = valid && second != 0x7f
+                if first == 0xff {
+                    valid = true
+                } else if std.text.is_ascii_digit(second) {
+                    width = 4
+                    let third = reader.u8() ?? break
+                    if third >= 0x81 && third <= 0xfe {
+                        let fourth = reader.u8() ?? break
+                        valid = std.text.is_ascii_digit(fourth)
+                    }
+                }
+            },
+            .Euc => {
+                if first == 0x8f {
+                    width = 3
+                    let third = reader.u8() ?? break
+                    valid = third >= 0xa1
+                } else {
+                    valid = second >= 0xa1 || (first >= 0x90 && first <= 0xa0) || first == 0xff
+                }
+            },
+        }
+        if reader.is_empty() { break }
+        if valid {
+            pairs += 1
+            let code = (first.to_u32() << 8) | second.to_u32()
+            if width == 2 && charset_contains(frequent, code) { common += 1 }
+        } else {
+            bad += 1
+            if bad >= 2 && bad * 5 >= pairs { return 0 }
+        }
+    }
+    if pairs <= 10 || pairs < 20 * bad { return 0 }
+    let scale = 90.0 / (pairs.to_f64() / 4.0).ln()
+    std.num.min(100, ((common + 1).to_f64().ln() * scale + 10.0).to_u64())
+}
