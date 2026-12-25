@@ -90,19 +90,24 @@ priv fn http_date(time: std.time.Timestamp) -> str {
     std.time.format_civil(std.time.utc(time), "%a, %d %b %Y %T GMT")
 }
 
-priv fn write_reply(reply: Reply, now: std.time.Timestamp, head: bool, close: bool, mut tx: std.bytes.Bytes) {
-    tx.push_str("HTTP/1.1 ${reply.status} ${status_text(reply.status)}\r\n")
+priv fn write_reply(reply: Reply, now: std.time.Timestamp, r: Request, close: bool, mut tx: std.bytes.Bytes) -> bool {
+    let head = r.method == "HEAD"
+    let legacy = r.proto == "HTTP/1.0"
+    tx.push_str("${r.proto} ${reply.status} ${status_text(reply.status)}\r\n")
     tx.push_str(reply.headers)
     tx.push_str("Date: ${http_date(now)}\r\n")
     if close { tx.push_str("Connection: close\r\n") }
+    else if legacy { tx.push_str("Connection: keep-alive\r\n") }
     if !reply.kind.is_empty() && reply.status != 304 && reply.status != 204 {
         tx.push_str("Content-Type: ${reply.kind}\r\n")
     }
-    let chunked = (reply.gzip && !reply.sections.is_empty()) || ((!reply.file || reply.gzip) && reply.size > 2048)
+    let streaming = reply.gzip && !reply.sections.is_empty()
+    let large = (!reply.file || reply.gzip) && reply.size > 2048
+    let chunked = !head && !legacy && (streaming || large)
     if reply.status != 304 && reply.status != 204 && !reply.omit_length {
         if chunked {
             tx.push_str("Transfer-Encoding: chunked\r\n")
-        } else {
+        } else if !streaming && !(head && large) {
             tx.push_str("Content-Length: ${reply.size}\r\n")
         }
     }
@@ -115,4 +120,5 @@ priv fn write_reply(reply: Reply, now: std.time.Timestamp, head: bool, close: bo
             if reply.sections.is_empty() { tx.push_str("0\r\n\r\n") }
         }
     }
+    chunked
 }

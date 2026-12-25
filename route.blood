@@ -33,7 +33,8 @@ priv fn location_header(url: str) -> str {
 }
 
 priv fn redirect_to(r: Request, status: u64, destination: str, external: bool) -> Reply {
-    let url = destination.clone()
+    let url = ""
+    if external { url = destination.clone() } else { std.enc.push_percent(mut url, destination, .Path) }
     if !external || (!url.starts_with("//") && !url.contains("://")) {
         if !url.starts_with("/") {
             let cut = std.text.rfind(r.path, "/") ?? 0
@@ -86,11 +87,17 @@ pub fn regular_file(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn missing_file(c: Config, r: Request, path: str, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     log_line("[WARNING] >>> attempted to access non-existent path: $path")
-    if c.custom_404.is_empty() { return message(404, "404 not found") }
+    let .Some(disk) = custom_page_path(c) else { return message(404, "404 not found") }
     let status = if c.custom_404_code == 0 { 404 } else { c.custom_404_code }
-    let disk = std.sys.Fs.resolve(c.custom_404) ?? return message(404, "404 not found")
     let info = std.sys.Fs.stat(disk) ?? return message(404, "404 not found")
-    disk_file(c, r, disk, info, status, mut opened)
+    disk_file(c, r, disk, c.custom_404, info, status, mut opened)
+}
+
+priv fn lookup_error(c: Config, r: Request, path: str, kind: std.sys.IoKind, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if kind is .NotFound { return missing_file(c, r, path, mut opened) }
+    log_line("[WARNING] >>> unable to stat directory ${std.text.fmt_quoted(r.path)}: ${kind.message()}")
+    message(500, "unable to stat directory -- see application logs for more information")
 }
 
 priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
@@ -98,11 +105,12 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     let .Some(relative) = safe_relative(r.path[c.prefix.len()..r.path.len()].clone()) else { return message(404, "404 not found") }
     let root = std.sys.Fs.resolve(c.path) ?? return message(404, "404 not found")
     let path = std.path.join(root, relative)
-    let disk = std.sys.Fs.resolve(path) ?? return missing_file(c, r, path, mut opened)
+    let disk = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
+    }
     if !within_root(root, disk) { return message(404, "404 not found") }
     let info = std.sys.Fs.stat(disk) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return missing_file(c, r, path, mut opened),
-        std.sys.IoError { .. } => return message(500, "unable to stat directory -- see application logs for more information"),
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
     }
     if info.kind is .Dir {
         if !r.path.ends_with("/") { return redirect_to(r, 301, "${r.path}/", false) }
@@ -111,14 +119,14 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
             let index = std.sys.Fs.resolve(std.path.join(disk, name)) ?? continue
             let stat = std.sys.Fs.stat(index) ?? continue
             if within_root(root, index) && stat.kind is .File {
-                return disk_file(c, r, index, stat, 0, mut opened)
+                return disk_file(c, r, index, std.path.join(path, name), stat, 0, mut opened)
             }
         }
         if c.disable_directory_listing { return message(404, "404 not found") }
     } else if !(info.kind is .File) {
         return message(404, "404 not found")
-    } else if !is_markdown_page(c, disk) {
-        return disk_file(c, r, disk, info, 0, mut opened)
+    } else if !is_markdown_page(c, path) {
+        return disk_file(c, r, disk, path, info, 0, mut opened)
     }
     let page = render_page(c, r.path, disk, query_value(r.query, "output"), info.kind is .File)
     if page.status >= 400 { log_line("[WARNING] >>> ${std.text.fmt_quoted(page.body)}") }
@@ -130,12 +138,13 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
 priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if resolve_redirect(rules, r.path, r.query) is .Some(to) {
-        log_line("REDIR \"${r.path}${log_query(r.query)}\" -> ${std.text.fmt_quoted(log_destination(to.location))} (status: ${to.status})")
+        let destination = if to.captures_token { "REDACTED" } else { log_destination(to.location) }
+        log_line("REDIR \"${r.path}${log_query(r.query)}\" -> ${std.text.fmt_quoted(destination)} (status: ${to.status})")
         return redirect_to(r, to.status, to.location, true)
     }
     let indexes: Vec<str> = ["index.html", "index.htm"]
     for name in indexes {
-        if r.path.ends_with(name) { return redirect_to(r, 301, r.path[0..r.path.len() - name.len()].clone(), false) }
+        if r.path.ends_with("/$name") { return redirect_to(r, 301, r.path[0..r.path.len() - name.len()].clone(), false) }
     }
     if r.path == "${c.prefix}_/health" { return message(200, "OK") }
     let assets = assets_base(c)

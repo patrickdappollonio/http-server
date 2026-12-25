@@ -38,7 +38,7 @@ priv fn buffer_compressed(fd: std.os.Fd, limit: u64, mut reply: Reply)
     reply.size = reply.bytes.len()
 }
 
-priv fn disk_file(c: Config, r: Request, disk: str, expected: std.sys.Stat, status: u64, mut opened: Vec<std.os.Fd>) -> Reply
+priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: std.sys.Stat, status: u64, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Random } {
     if !(expected.kind is .File) { return message(404, "404 not found") }
     let fd = std.sys.Fs.open(disk, .ReadNonBlockNoFollow) ?? return message(404, "404 not found")
@@ -46,13 +46,13 @@ priv fn disk_file(c: Config, r: Request, disk: str, expected: std.sys.Stat, stat
     let handle = opened.view_linear()
     let stat = std.sys.Fs.stat_fd(handle[0]) ?? return http_error(500, "unable to stat file")
     if !(stat.kind is .File) || expected.file_id() != stat.file_id() { return message(404, "404 not found") }
-    if status == 0 && (std.sys.Fs.resolve(disk) ?? "") != disk { return message(404, "404 not found") }
+    if (std.sys.Fs.resolve(disk) ?? "") != disk { return message(404, "404 not found") }
     let sample = std.bytes.Bytes.new()
     read_section(handle[0], 0, std.num.min(stat.len, 512), mut sample) ?? return http_error(500, "unable to read file")
-    let name = std.path.file_name(disk) ?? ""
+    let name = std.path.file_name(requested) ?? ""
     let reply = file_plan(r, media_type(name, sample.view_of()), stat.len, stat.modified)
     if status != 0 { reply.status = status }
-    if force_download(c, disk, name) {
+    if force_download(c, disk, requested, name) {
         reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(name)}\r\n")
     }
     if c.disable_etag || reply.sections.is_empty() || reply.status < 200 || reply.status >= 300 { return reply }

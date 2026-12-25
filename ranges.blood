@@ -51,6 +51,10 @@ priv fn parse_ranges(s: str, size: u64) -> Result<Vec<Section>, str> {
                 end = std.num.min(size, last + 1)
             }
         }
+        if start == end {
+            skipped = true
+            continue
+        }
         let length = end - start
         if length > size - total { return .Ok([]) }
         total += length
@@ -66,9 +70,7 @@ priv fn date_seconds(text: str) -> i64 {
 }
 
 priv fn content_range(section: Section, size: u64) -> str {
-    let last = section.start + section.length
-    let stop = if last == 0 { "-1" } else { "${last - 1}" }
-    "bytes ${section.start}-$stop/$size"
+    "bytes ${section.start}-${section.start + section.length - 1}/$size"
 }
 
 priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp) -> Reply

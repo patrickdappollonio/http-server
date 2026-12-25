@@ -12,6 +12,7 @@ priv linear struct Client {
     sections: Vec<Section> = []
     current: u64 = 0
     offset: u64 = 0
+    gzip: bool = false
     chunked: bool = false
     started: u64 = 0
     summary: str = ""
@@ -38,11 +39,11 @@ priv fn send_next(mut client: Client) -> bool needs { std.sys.Net, std.sys.Fs } 
         let size = std.num.min(section.length - client.offset, FILE_CHUNK)
         if size > 0 {
             let files = client.files.view_linear()
-            if client.chunked {
+            if client.gzip {
                 let member = gzip_member(files[0], section.start + client.offset, size)?
-                client.tx.push_str("${std.text.fmt_hex_u64(member.len(), 0)}\r\n")
+                if client.chunked { client.tx.push_str("${std.text.fmt_hex_u64(member.len(), 0)}\r\n") }
                 client.tx.push_bytes(member)
-                client.tx.push_str("\r\n")
+                if client.chunked { client.tx.push_str("\r\n") }
                 client.size += member.len()
             } else {
                 read_section(files[0], section.start + client.offset, size, mut client.tx)?
@@ -97,9 +98,10 @@ priv fn prepare_request(c: Config, rules: Vec<Rule>, mut client: Client)
             client.scan = 0
         },
     }
-    write_reply(reply, std.sys.Clock.wall(), r.method == "HEAD", client.close, mut client.tx)
-    client.chunked = reply.gzip && !reply.sections.is_empty()
-    client.size = if client.chunked { reply.bytes.len() } else if r.method == "HEAD" && reply.file { 0 } else { reply.size }
+    client.gzip = reply.gzip && !reply.sections.is_empty()
+    if client.gzip && r.proto == "HTTP/1.0" { client.close = true }
+    client.chunked = write_reply(reply, std.sys.Clock.wall(), r, client.close, mut client.tx)
+    client.size = if client.gzip { reply.bytes.len() } else if r.method == "HEAD" && reply.file { 0 } else { reply.size }
     client.current = 0
     if reply.status != 204 && reply.status != 304 { client.sections = move reply.sections }
 }
