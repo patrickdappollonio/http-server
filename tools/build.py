@@ -52,7 +52,9 @@ def archive(target, version):
         env = {**os.environ, "BLOOD_CPU": "generic"}
         if target.startswith("darwin_"):
             env["MACOSX_DEPLOYMENT_TARGET"] = "14.4"
-        subprocess.run(["blood", "build", "--target", TARGETS[target], "-o", binary.name],
+        # Mach-O x86_64 rejects Blood's trap offsets across separate object files.
+        lto = ["--lto", "full"] if target == "darwin_x86_64" else []
+        subprocess.run(["blood", "build", "--target", TARGETS[target], *lto, "-o", binary.name],
                        cwd=work, env=env, check=True)
         files = [Path("LICENSE"), Path("README.md"), binary]
         notices = Path("THIRD_PARTY_NOTICES.md")
