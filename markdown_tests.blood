@@ -24,6 +24,9 @@ test "GFM tables, task lists and raw markup" {
 test "Mermaid uses the configured assets path once per document" {
     let html = markdown_html("```mermaid\na --> b\n```\n\n~~~mermaid\nc\n~~~", "/test/assets/")
     assert html == "<pre class=\"mermaid\">a --&gt; b\n</pre><pre class=\"mermaid\">c\n</pre><script src=\"/test/assets/mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>"
+    let note = markdown_html("First[^a]\n\n[^a]: Details\n\n    ~~~mermaid\n    graph LR\n    A --> B\n    ~~~", "/test/assets/")
+    assert note.contains("</sup></p>\n<script src=\"/test/assets/mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script><div class=\"footnotes\"")
+    assert note.contains("<pre class=\"mermaid\">graph LR\nA --&gt; B\n</pre>&#160;")
 }
 
 test "admonitions preserve nested Markdown and escape the label" {
@@ -39,17 +42,27 @@ test "definition lists and footnotes preserve reference order and backlinks" {
     assert html.contains("<li id=\"fn:1\">\n<p>two&#160;")
     assert html.contains("href=\"#fnref1:1\"")
     assert !html.contains("unused")
+    let note = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n[id]: https://example.com", "/")
+    assert note.contains("<p>See <a href=\"https://example.com\">link</a>.&#160;")
+    let local = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n    [id]: https://example.com", "/")
+    assert local.contains("<p>See <a href=\"https://example.com\">link</a>.")
 }
 
 test "explicit links allow single-label hosts and bare links require domain names" {
     let html = markdown_html("http://localhost:8000 <http://localhost> https://x.test/a.", "/")
     assert html == "<p>http://localhost:8000 <a href=\"http://localhost\">http://localhost</a> <a href=\"https://x.test/a\">https://x.test/a</a>.</p>\n"
+    let fragments = markdown_html("https://example.org#one www.example.org#section.", "/")
+    assert fragments == "<p><a href=\"https://example.org#one\">https://example.org#one</a> <a href=\"http://www.example.org#section\">www.example.org#section</a>.</p>\n"
 }
 
 test "loose task lists and definitions retain paragraph wrappers" {
     let html = markdown_html("Term\n\n: definition\n\n    *more*\n\n- [ ] first\n\n- [x] second", "/")
     assert html.starts_with("<dl>\n<dt>Term</dt>\n<dd>\n<p>definition</p>\n<p><em>more</em></p>\n</dd>\n</dl>\n")
     assert html.contains("<li>\n<p><input checked=\"\" disabled=\"\" type=\"checkbox\"> second</p>\n</li>")
+    let nested = markdown_html("Term\n: First\n\n    - Item A\n    - Item B\n\nAnother\n: Definition", "/")
+    assert nested == "<dl>\n<dt>Term</dt>\n<dd>First\n<ul>\n<li>Item A</li>\n<li>Item B</li>\n</ul>\n</dd>\n<dt>Another</dt>\n<dd>Definition</dd>\n</dl>\n"
+    let linked = markdown_html("Term\n: First\n\n    - [link][id]\n\n[id]: https://example.com", "/")
+    assert linked.contains("<li><a href=\"https://example.com\">link</a></li>")
 }
 
 test "escaped footnotes and fenced definitions stay literal" {

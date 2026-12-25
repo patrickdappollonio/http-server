@@ -5,22 +5,26 @@ priv struct MdDocument {
     priv ids: Map<str, u64> = Map.new()
     priv mermaid: bool = false
     priv definitions: bool = false
+    priv definition_depth: u64 = 0
     priv description: Option<md.Fit> = .None
     priv notes: MdFootnotes = MdFootnotes {}
 }
 
 pub fn markdown_html(source: str, assets: str) -> str {
     let doc = MdDocument {}
-    if source.contains("[^") && source.contains("]:") {
+    let stream = md.EventStream.new(.Gfm)
+    let notes = if source.contains("[^") && source.contains("]:") {
         let main_text = md_collect_notes(mut doc.notes, source)
-        md_blocks(mut doc, main_text)
+        md_blocks(mut doc, mut stream, main_text, 0)
+        md_render_notes(mut doc, mut stream, mut main_text)
     } else {
-        md_blocks(mut doc, source)
+        md_blocks(mut doc, mut stream, source, 0)
+        []
     }
     if doc.mermaid {
         doc.out.push("<script src=\"${md_escape(assets)}mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>")
     }
-    md_endnotes(mut doc)
+    md_endnotes(mut doc, notes)
     doc.out
 }
 
@@ -160,8 +164,17 @@ priv fn md_close_definitions(mut doc: MdDocument) {
     }
 }
 
-priv fn md_blocks(mut doc: MdDocument, source: str) {
-    md.parse_events(source, .Gfm) { batch, mut parser =>
+priv fn md_blocks(mut doc: MdDocument, mut stream: md.EventStream, source: str, start: u64) {
+    let body = source[start..source.len()]
+    if body.contains("]:") {
+        let point = stream.begin_index()
+        stream.feed(body) { _, mut _ => {} }
+        stream.rewind(move point)
+    }
+    stream.feed(body) { batch, mut parser =>
+        md_batch(mut doc, mut parser, batch, source)
+    }
+    stream.finish() { batch, mut parser =>
         md_batch(mut doc, mut parser, batch, source)
     }
     md_close_definitions(mut doc)
@@ -174,10 +187,10 @@ priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, s
     for i in 0..events.len {
         let next = i + 1
         let follows = next < events.len && !(events[next] is .EndItem | .EndList { .. })
-        if doc.description.is_some() && events[i] is .Code { text, .. } {
+        if doc.description.is_some() && doc.definition_depth < 64 && events[i] is .Code { text, .. } {
             let start = batch.sources[i].start
             if start < source.len() && source.byte(start) is ' ' | '\t' {
-                md_description_paragraphs(mut doc, mut parser, text.slice(batch.text))
+                md_description_blocks(mut doc, mut parser, md_verbatim(batch, text, source, true))
                 continue
             }
         }

@@ -68,7 +68,8 @@ priv fn md_auto_length(text: [u8], kind: md.AutoKind) -> u64 {
         if sep == text.len { return text.len }
         sep + 3
     }
-    let end = std.bytes.find_byte3(text, start, text.len, '/', ':', '?')
+    let end = start
+    while end < text.len && !(text[end] is '/' | ':' | '?' | '#') { end += 1 }
     let dot = std.bytes.rfind_byte(text[start..end], '.') ?? { return 0 }
     let suffix = start + dot + 1
     let pos = suffix

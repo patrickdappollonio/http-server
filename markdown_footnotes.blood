@@ -100,17 +100,23 @@ priv fn md_text(mut doc: MdDocument, mut state: MdInline, source: [u8], alt: boo
     doc.out.push(md_escape(text[start..text.len()].clone()))
 }
 
-priv fn md_endnotes(mut doc: MdDocument) {
-    if doc.notes.order.is_empty() { return }
+priv fn md_render_notes(mut doc: MdDocument, mut stream: md.EventStream, mut source: str) -> Vec<str> {
     let main = std.mem.take(mut doc.out)
     let rendered: Vec<str> = []
     while rendered.len() < doc.notes.order.len() {
         let key = doc.notes.order[rendered.len()].clone()
         let body = doc.notes.bodies.lookup(key) ?? ""
-        md_blocks(mut doc, body)
+        let start = source.len()
+        source.push(body)
+        md_blocks(mut doc, mut stream, source, start)
         rendered.push(std.mem.take(mut doc.out))
     }
     doc.out = move main
+    rendered
+}
+
+priv fn md_endnotes(mut doc: MdDocument, rendered: Vec<str>) {
+    if rendered.is_empty() { return }
     doc.out.push("<div class=\"footnotes\" role=\"doc-endnotes\">\n<hr>\n<ol>\n")
     for i in 0..rendered.len() {
         let n = i + 1

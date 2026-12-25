@@ -27,15 +27,18 @@ priv fn md_admonition(mut out: str, batch: md.Batch, i: u64, source: str) -> boo
     true
 }
 
-priv fn md_description_paragraphs(mut doc: MdDocument, mut parser: md.Inlines, text: [u8]) {
+priv fn md_description_blocks(mut doc: MdDocument, mut parser: md.Inlines, body: str) {
     if doc.description is .Some(.Tight) { doc.out.push("\n") }
-    doc.description = .Some(.Loose)
-    let body = std.text.from_utf8_lossy(text).trim()
-    for part in body.split("\n\n") {
-        doc.out.push("<p>")
-        md_inline(mut doc, mut parser, part)
-        doc.out.push("</p>\n")
+    doc.description = .None
+    doc.definitions = false
+    doc.definition_depth += 1
+    md.parse_events(body, .Gfm) { batch, mut _ =>
+        md_batch(mut doc, mut parser, batch, body)
     }
+    doc.definition_depth -= 1
+    md_close_definitions(mut doc)
+    doc.definitions = true
+    doc.description = .Some(.Loose)
 }
 
 priv fn md_close_description(mut doc: MdDocument) {
