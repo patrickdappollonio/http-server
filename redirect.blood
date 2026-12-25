@@ -1,0 +1,215 @@
+namespace fileserver
+
+pub struct Rule {
+    segments: Vec<str>,
+    query: Map<str, str>,
+    target: str,
+    status: u64,
+    keep_query: bool,
+}
+
+pub struct Destination {
+    pub status: u64,
+    pub location: str,
+}
+
+pub fn load_rules(c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
+    if c.disable_redirects { return .Ok([]) }
+    let path = std.path.normalize(std.path.join(c.path, "_redirections"))
+    let quoted = std.text.fmt_quoted(path)
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok([]),
+        std.sys.IoError { kind, .. } => {
+            let action = if kind is .IsDir { "read" } else { "open" }
+            let reason = std.text.ascii_lower_str(kind.message())
+            return .Err("unable to read redirections file at $quoted: $action $path: $reason")
+        },
+    }
+    match parse_redirects(std.text.from_utf8_lossy(bytes)) {
+        .Ok(rules) => .Ok(rules),
+        .Err(error) => .Err("redirection error on file $quoted: $error"),
+    }
+}
+
+priv fn redirect_segments(path: str) -> Vec<str> {
+    if !path.contains("\\") { return path.split("/") }
+    let segments: Vec<str> = []
+    let part = ""
+    let escaped = false
+    let at: u64 = 0
+    while at < path.len() {
+        let ch = std.text.decode_char(path, at)
+        at += ch.len
+        if !escaped && ch.c == '\\' {
+            escaped = true
+        } else if !escaped && ch.c == '/' {
+            segments.push(std.mem.take(mut part))
+        } else {
+            escaped = false
+            std.text.push_char(mut part, ch.c)
+        }
+    }
+    segments.push(part)
+    segments
+}
+
+priv fn redirect_unescape(s: str) -> str {
+    s.replace("\\:", "\0").replace("\\\\", "\\")
+}
+
+priv fn redirect_pattern(path: str, number: u64) -> Result<Vec<str>, str> {
+    let segments = redirect_segments(redirect_unescape(path))
+    for i in 0..segments.len() {
+        let part = segments[i]
+        if i + 1 != segments.len() {
+            if part == "*" {
+                return .Err("invalid use of wildcard on line $number: \"*\" can only be used at the end of a path")
+            }
+            if part == ":splat" {
+                return .Err("invalid use of \":splat\" on line $number: \":splat\" can only be used at the end of a path")
+            }
+        }
+        let start: u64 = if part.starts_with(":") { 1 } else { 0 }
+        if part[start..part.len()].contains(":") {
+            let name = part.replace("\0", ":")
+            return .Err("invalid use of \":\" in segment \"$name\" on line $number: \":\" can only be used at the beginning of a path section")
+        }
+    }
+    .Ok(segments)
+}
+
+priv fn redirect_split(s: str, sep: str) -> std.text.Pair {
+    std.text.split_once(s, sep) ?? std.text.Pair { before: s.clone(), after: "" }
+}
+
+priv fn redirect_fields(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let ch = std.text.decode_char(line, at)
+        if std.text.is_whitespace(ch.c) {
+            if at > start { fields.push(line[start..at].clone()) }
+            start = at + ch.len
+        }
+        at += ch.len
+    }
+    if at > start { fields.push(line[start..at].clone()) }
+    fields
+}
+
+priv fn parse_redirects(content: str) -> Result<Vec<Rule>, str> {
+    let rules: Vec<Rule> = []
+    let number: u64 = 0
+    for raw in content.split("\n") {
+        number += 1
+        let line = redirect_split(policy_trim(raw), "#").before
+        if line.is_empty() { continue }
+        let parts = redirect_fields(line)
+        if parts.len() != 3 {
+            let quoted = std.text.fmt_quoted(line)
+            return .Err("invalid redirect rule on line $number: $quoted")
+        }
+        let status: u64 = match std.text.ascii_lower_str(parts[2]) {
+            "permanent" => 301,
+            "temporary" => 302,
+            _ => {
+                let quoted = std.text.fmt_quoted(parts[2])
+                return .Err("invalid status code on line $number: unsupported redirection status: $quoted")
+            },
+        }
+        let from = parts[0]
+        let keep_query = from.ends_with("?!")
+        let end = if keep_query { from.len() - 2 } else { from.len() }
+        let pattern = redirect_split(from[0..end].clone(), "?")
+        let segments = redirect_pattern(pattern.before, number)?
+        let query: Map<str, str> = Map.new()
+        for field in pattern.after.split("&") {
+            if field.is_empty() { continue }
+            let pair = redirect_split(field, "=")
+            query.insert(redirect_unescape(pair.before), redirect_unescape(pair.after))
+        }
+        rules.push(Rule { segments, query, target: parts[1].clone(), status, keep_query })
+    }
+    .Ok(rules)
+}
+
+priv fn redirect_match(rule: Rule, parts: Vec<str>, fields: Vec<RedirectField>) -> Option<Map<str, str>> {
+    let params: Map<str, str> = Map.new()
+    if parts.len() < rule.segments.len() { return .None }
+    for i in 0..rule.segments.len() {
+        let pattern = rule.segments[i]
+        let value = parts[i]
+        if pattern == "*" || pattern == ":splat" {
+            if i + 1 != rule.segments.len() { return .None }
+            params.insert("splat", std.text.join(parts.slice(i, parts.len()), "/"))
+            break
+        }
+        if parts.len() != rule.segments.len() && i + 1 == rule.segments.len() { return .None }
+        if pattern.starts_with(":") {
+            if value.is_empty() { return .None }
+            params.insert(pattern[1..pattern.len()].clone().replace("\0", ":"), value.clone())
+        } else if pattern.replace("\0", ":") != value { return .None }
+    }
+    for key in rule.query.keys_view() {
+        let name = key.replace("\0", ":")
+        let pattern = rule.query.get(key) ?? return .None
+        let field = fields.find { f => f.valid && f.key == name } ?? return .None
+        if pattern.starts_with(":") {
+            params.insert(pattern[1..pattern.len()].clone().replace("\0", ":"), field.value.clone())
+        } else if pattern.replace("\0", ":") != field.value { return .None }
+    }
+    .Some(params)
+}
+
+priv fn redirect_expand(template: str, params: Map<str, str>) -> str {
+    if params.is_empty() { return template.clone() }
+    let out = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    while at < template.len() {
+        let b = template.byte(at)
+        if b == '*' && params.lookup("splat") is .Some(splat) {
+            out.push(template[start..at])
+            out.push(splat)
+            at += 1
+            start = at
+        } else if b == ':' {
+            let rest = template[at + 1..template.len()]
+            let best = ""
+            for key in params.keys_view() {
+                if key.len() > best.len() && rest.starts_with(key) { best = key.clone() }
+            }
+            if !best.is_empty() {
+                out.push(template[start..at])
+                out.push(params.get(best) ?? "")
+                at += best.len()
+                start = at + 1
+            }
+            at += 1
+        } else {
+            at += 1
+        }
+    }
+    out.push(template[start..template.len()])
+    out
+}
+
+pub fn resolve_redirect(rules: Vec<Rule>, path: str, query: str) -> Option<Destination> {
+    if rules.is_empty() { return .None }
+    let parts = redirect_segments(path)
+    let fields = redirect_query(query)
+    for rule in rules {
+        let .Some(params) = redirect_match(rule, parts, fields) else { continue }
+        let target = redirect_expand(rule.target, params)
+        if rule.keep_query { target = redirect_merge(rule, target, fields) }
+        target = target.replace("\r", "%0D").replace("\n", "%0A").replace("\\", "%5C").replace("\0", "%00")
+        if rule.target.starts_with("/") && !rule.target.starts_with("//") && target.starts_with("//") {
+            let at: u64 = 1
+            while at < target.len() && target.byte(at) == '/' { at += 1 }
+            target = target[at - 1..target.len()].clone()
+        }
+        return .Some(Destination { status: rule.status, location: target })
+    }
+    .None
+}
