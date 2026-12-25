@@ -61,12 +61,19 @@ python3 -B tests/parity.py --strict-release /path/to/candidate /path/to/v2.10.3/
 python3 -B tests/parity.py --strict-release --candidate-version 2.10.3 /path/to/v2.10.3/http-server
 ```
 
-The Go logger sometimes exits before printing its version. The suite accepts
-that for the reference and requires the declared version line from candidates.
-A live comparison of byte-identical executables with equal version labels
-automatically runs the original checks and allows either copy to omit that
-line. Offline, this exception requires `--strict-release`, the release stamp
-and the SHA-256 of the exact Linux amd64 release executable.
+Development builds must print their declared version for both `--version` and
+`-v`, even when comparing two copies of the same build. A missing or incorrect
+version on a live reference stops the run and identifies the failing flag.
+
+The Go logger sometimes exits before printing its version. The suite allows
+empty version output only for the published Linux amd64 executable labeled
+`2.10.3`. It checks the SHA-256 of the extracted binary against
+`LINUX_AMD64_RELEASE_SHA256` in `parity.py`. This exception applies to a live
+reference or a release being recorded. For a candidate it requires either
+a second verified release as the live reference or an offline run with
+`--strict-release`. Comparing two verified releases automatically selects the
+208 original checks. Other live comparisons run the supplemental checks by
+default.
 
 Record the original checks from a trusted release into a separate file.
 The runner refuses to overwrite `parity_baseline.json`.

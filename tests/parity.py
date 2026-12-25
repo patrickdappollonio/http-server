@@ -1,7 +1,6 @@
 import argparse
 import base64
 import difflib
-import filecmp
 import gzip
 import hashlib
 import http.client
@@ -56,16 +55,19 @@ def run_cli(binary, root, name, flags, version, allow_unprinted_version):
         capture_output=True, timeout=PROCESS_TIMEOUT,
     )
     stdout = normalize_log(result.stdout, root)
-    if name in {"version", "short-version"}:
-        expected = f"http-server version {version}\n".encode()
-        # The Go logger can exit before forwarding the version line.
-        if stdout == expected or (allow_unprinted_version and not stdout):
-            stdout = b"http-server version {build-version}\n"
-    return {
+    observation = {
         "exit": result.returncode,
         "stdout": stdout,
         "stderr": normalize_log(result.stderr, root),
     }
+    if name in {"version", "short-version"}:
+        expected = f"http-server version {version}\n".encode()
+        # The Go logger can exit before forwarding the version line.
+        if stdout == expected or (allow_unprinted_version and not stdout):
+            observation["stdout"] = b"http-server version {build-version}\n"
+        else:
+            observation["error"] = f"{flags[0]} expected {expected!r}, got {stdout!r}"
+    return observation
 
 
 def free_port():
@@ -458,12 +460,9 @@ def compare(expected, actual, expected_raw, actual_raw, corrections):
     return int(mismatches > 0)
 
 
-def same_reference(args):
-    if args.reference:
-        return (args.candidate_version == args.reference_version
-                and filecmp.cmp(args.reference, args.candidate, shallow=False))
-    return (args.strict_release and args.candidate_version == RELEASE_VERSION
-            and hashlib.sha256(args.candidate.read_bytes()).hexdigest() == LINUX_AMD64_RELEASE_SHA256)
+def is_release(binary, version):
+    return (version == RELEASE_VERSION
+            and hashlib.sha256(binary.read_bytes()).hexdigest() == LINUX_AMD64_RELEASE_SHA256)
 
 
 def main():
@@ -487,10 +486,12 @@ def main():
                for version in (args.candidate_version, args.reference_version)):
         parser.error("version labels must be valid single path components")
     try:
-        self_comparison = same_reference(args)
+        verified_reference = args.reference is not None and is_release(args.reference, args.reference_version)
+        release_check = verified_reference if args.reference else args.strict_release or bool(args.record)
+        verified_candidate = release_check and is_release(args.candidate, args.candidate_version)
     except OSError as error:
         parser.error(str(error))
-    extended = not (args.strict_release or args.record or self_comparison)
+    extended = not (args.strict_release or args.record or verified_candidate)
     if extended:
         groups.update(EXTRA_SCENARIOS)
     selected = set(args.only) if args.only else groups
@@ -503,7 +504,7 @@ def main():
             root = Path(work)
             fixture(root)
             expected_raw = observe(args.reference.resolve(), root, selected, args.reference_version,
-                                   allow_unprinted_version=True)
+                                   allow_unprinted_version=verified_reference)
         failures = [name for name, observation in expected_raw.items() if "error" in observation]
         if failures:
             for name in failures:
@@ -533,7 +534,7 @@ def main():
             expected.update({name: value for name, value in supplemental_expectations(release).items()
                              if name.split("/", 1)[0] in selected})
         actual_raw = observe(args.candidate.resolve(), root, selected, args.candidate_version,
-                             allow_unprinted_version=bool(args.record) or self_comparison, extended=extended)
+                             allow_unprinted_version=verified_candidate, extended=extended)
         actual = compact(actual_raw)
         if args.record:
             failures = [name for name, observation in actual.items() if "error" in observation]
