@@ -24,14 +24,15 @@ priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
         while index < skip.len() && skip[index].end <= offset { index += 1 }
         let protected = index < skip.len() && skip[index].start <= offset
         offset += lines[i].len() + 1
-        let line = lines[i].trim()
+        let line = std.text.trim_start(lines[i])
         let current = i
         i += 1
         if protected || !line.starts_with("[^") { continue }
         let close = line.find("]:") ?? { continue }
         if close <= 2 || (line.find("]") ?? line.len()) != close { continue }
         let key = line[2..close].clone()
-        let body = line[close + 2..line.len()].trim()
+        let body = line[close + 2..line.len()].clone()
+        if i < lines.len() { body.push("\n") }
         lines[current] = ""
         let blank = false
         while i < lines.len() {
@@ -41,8 +42,8 @@ priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
             if continuation {
                 if blank { body.push("\n") }
                 let prefix: u64 = if lines[i].starts_with("\t") { 1 } else { 4 }
-                body.push("\n")
                 body.push(lines[i][prefix..lines[i].len()])
+                if i + 1 < lines.len() { body.push("\n") }
                 blank = false
             } else {
                 blank = true
@@ -100,35 +101,38 @@ priv fn md_text(mut doc: MdDocument, mut state: MdInline, source: [u8], alt: boo
     doc.out.push(md_escape(text[start..text.len()].clone()))
 }
 
-priv fn md_render_notes(mut doc: MdDocument, mut stream: md.EventStream, mut source: str) -> Vec<str> {
+priv struct MdRenderedNote {
+    priv html: str
+    priv paragraph: bool
+}
+
+priv fn md_render_notes(mut doc: MdDocument, mut stream: md.EventStream, mut source: str) -> Vec<MdRenderedNote> {
     let main = std.mem.take(mut doc.out)
-    let rendered: Vec<str> = []
+    let rendered: Vec<MdRenderedNote> = []
     while rendered.len() < doc.notes.order.len() {
         let key = doc.notes.order[rendered.len()].clone()
         let body = doc.notes.bodies.lookup(key) ?? ""
         let start = source.len()
         source.push(body)
-        md_blocks(mut doc, mut stream, source, start)
-        rendered.push(std.mem.take(mut doc.out))
+        let paragraph = md_blocks(mut doc, mut stream, source, start)
+        rendered.push(MdRenderedNote { html: std.mem.take(mut doc.out), paragraph })
     }
     doc.out = move main
     rendered
 }
 
-priv fn md_endnotes(mut doc: MdDocument, rendered: Vec<str>) {
+priv fn md_endnotes(mut doc: MdDocument, rendered: Vec<MdRenderedNote>) {
     if rendered.is_empty() { return }
     doc.out.push("<div class=\"footnotes\" role=\"doc-endnotes\">\n<hr>\n<ol>\n")
     for i in 0..rendered.len() {
         let n = i + 1
         doc.out.push("<li id=\"fn:$n\">\n")
-        let paragraph = rendered[i].ends_with("</p>\n")
-        let stop = if paragraph { rendered[i].len() - 5 } else { rendered[i].len() }
-        doc.out.push(rendered[i][0..stop])
+        doc.out.push(rendered[i].html)
         for j in 0..doc.notes.counts[i] {
             let id = md_ref_id(n, j)
             doc.out.push("&#160;<a href=\"#$id\" class=\"footnote-backref\" role=\"doc-backlink\">&#x21a9;&#xfe0e;</a>")
         }
-        if paragraph { doc.out.push("</p>\n") }
+        if rendered[i].paragraph { doc.out.push("</p>\n") }
         doc.out.push("</li>\n")
     }
     doc.out.push("</ol>\n</div>\n")
