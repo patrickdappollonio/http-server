@@ -1,0 +1,124 @@
+namespace fileserver
+
+priv fn entity_tag(bytes: [u8]) -> str {
+    "\"${std.enc.hex_str(std.crypto.sha1(bytes))}\""
+}
+
+priv struct Reply {
+    status: u64 = 200
+    kind: str = "text/plain; charset=utf-8"
+    headers: str = ""
+    bytes: Vec<u8> = []
+    size: u64 = 0
+    sections: Vec<Section> = []
+    gzip: bool = false
+    file: bool = false
+    omit_length: bool = false
+}
+
+priv fn message(status: u64, body: str) -> Reply {
+    Reply { status, bytes: std.bytes.of_str(body), size: body.len() }
+}
+
+priv fn http_error(status: u64, body: str) -> Reply {
+    let reply = message(status, "$body\n")
+    reply.headers.push("X-Content-Type-Options: nosniff\r\n")
+    reply
+}
+
+priv fn wants_gzip(encoding: str) -> bool {
+    for raw in encoding.split(",") {
+        let params = raw.split(";")
+        if !params.is_empty() && params[0].trim().eq_ignore_ascii_case("gzip") {
+            for param in params {
+                let text = param.trim()
+                if text.starts_with("q=") {
+                    let q = std.num.parse_f64(text[2..text.len()]) ?? 0.0
+                    return q > 0.0
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn compressible(kind: str) -> bool {
+    if kind.starts_with("video/") || kind.starts_with("audio/") || kind.starts_with("image/jp") { return false }
+    let exclusions: Vec<str> = ["compress", "zip", "snappy", "lzma", "xz", "zstd", "brotli", "stuffit"]
+    for word in exclusions {
+        if kind.contains(word) { return false }
+    }
+    true
+}
+
+priv fn should_compress(c: Config, r: Request, reply: Reply) -> bool {
+    c.gzip && reply.size >= 1024 && reply.status != 206 && !reply.headers.contains("Content-Range:") &&
+        (!reply.bytes.is_empty() || !reply.sections.is_empty()) && compressible(reply.kind) && wants_gzip(r.encoding)
+}
+
+priv fn apply_headers(c: Config, r: Request, mut reply: Reply) {
+    if c.cors {
+        reply.headers.push("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD\r\nAccess-Control-Allow-Headers: Content-Type\r\n")
+    }
+    if c.gzip {
+        reply.headers.push("Vary: Accept-Encoding\r\n")
+        if reply.gzip || should_compress(c, r, reply) {
+            reply.headers.push("Content-Encoding: gzip\r\n")
+            if !reply.gzip && !reply.bytes.is_empty() {
+                reply.bytes = std.compress.gzip.compress(reply.bytes)
+                reply.size = reply.bytes.len()
+            }
+            reply.gzip = true
+        }
+    }
+    if !reply.gzip && reply.file { reply.headers.push("Accept-Ranges: bytes\r\n") }
+    if !c.disable_etag && reply.status >= 200 && reply.status < 300
+        && reply.sections.is_empty() && !reply.bytes.is_empty() && reply.size <= c.etag_max_size {
+        let tag = entity_tag(reply.bytes)
+        reply.headers.push("Etag: $tag\r\n")
+        if r.if_none_match == tag {
+            reply.status = 304
+            reply.kind = ""
+            reply.bytes = []
+            reply.size = 0
+        }
+    }
+}
+
+priv fn http_date(time: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(time), "%a, %d %b %Y %T GMT")
+}
+
+priv fn write_reply(reply: Reply, now: std.time.Timestamp, r: Request, close: bool, mut tx: std.bytes.Bytes) -> bool {
+    let head = r.method == "HEAD"
+    let legacy = r.proto == "HTTP/1.0"
+    tx.push_str("${r.proto} ${reply.status} ${status_text(reply.status)}\r\n")
+    tx.push_str(reply.headers)
+    tx.push_str("Date: ${http_date(now)}\r\n")
+    if close { tx.push_str("Connection: close\r\n") }
+    else if legacy { tx.push_str("Connection: keep-alive\r\n") }
+    if !reply.kind.is_empty() && reply.status != 304 && reply.status != 204 {
+        tx.push_str("Content-Type: ${reply.kind}\r\n")
+    }
+    let streaming = reply.gzip && !reply.sections.is_empty()
+    let large = (!reply.file || reply.gzip) && reply.size > 2048
+    let chunked = !head && !legacy && (streaming || large)
+    if reply.status != 304 && reply.status != 204 && !reply.omit_length {
+        if chunked {
+            tx.push_str("Transfer-Encoding: chunked\r\n")
+        } else if !streaming && !(head && large) {
+            tx.push_str("Content-Length: ${reply.size}\r\n")
+        }
+    }
+    tx.push_str("\r\n")
+    if !head && reply.status != 304 && reply.status != 204 && !reply.bytes.is_empty() {
+        if chunked { tx.push_str("${std.text.fmt_hex_u64(reply.bytes.len(), 0)}\r\n") }
+        tx.push_bytes(reply.bytes)
+        if chunked {
+            tx.push_str("\r\n")
+            if reply.sections.is_empty() { tx.push_str("0\r\n\r\n") }
+        }
+    }
+    chunked
+}
