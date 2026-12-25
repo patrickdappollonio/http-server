@@ -1,0 +1,50 @@
+namespace fileserver
+
+priv fn config_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(stat.kind)
+}
+
+priv fn config_settings() -> Map<str, str> needs { std.sys.Fs } {
+    let extensions: Vec<str> = [".json", ".toml", ".yaml", ".yml", ".properties", ".props", ".prop", ".hcl", ".tfvars", ".dotenv", ".env", ".ini", ""]
+    for suffix in extensions {
+        let file = ".http-server$suffix"
+        let .Some(kind) = config_kind(file) else { continue }
+        if kind == .Dir { continue }
+        let contents = std.sys.Fs.read_text(file) ?? return Map.new()
+        return config_yaml(contents)
+    }
+    Map.new()
+}
+
+priv fn config_yaml(contents: str) -> Map<str, str> {
+    let settings = Map.new<str, str>()
+    let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
+    let doc = yaml.parse_all_with(contents, options) ?? return settings
+    let .Some(root) = doc.root_id() else { return settings }
+    if doc.kind(root) != .Map { return settings }
+    let child = doc.first_child(root)
+    while child is .Some(key) {
+        let .Some(node) = doc.next_child(root, key) else { break }
+        child = doc.next_child(root, node)
+        let .Some(id) = doc.resolve(node) else { continue }
+        if doc.is_null(id) { continue }
+        let name = std.text.ascii_lower_str(doc.as_str(key) ?? continue)
+        settings.insert(name, config_value(doc, id))
+    }
+    settings
+}
+
+priv fn config_value(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    if doc.as_bool(id) is .Some(b) { return "$b" }
+    let value = doc.as_str(id) ?? ""
+    if doc.scalar_style(id) == .Plain && option_integer(value) is .Ok(n) { return "$n" }
+    if doc.as_i64(id) is .Some(n) { return "$n" }
+    if doc.as_f64(id) is .Some(f) {
+        if std.f64.trunc(f) == f { return std.text.fmt_f64_fixed(f, 0) }
+        return "$f"
+    }
+    value
+}

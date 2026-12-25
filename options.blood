@@ -1,0 +1,195 @@
+namespace fileserver
+
+pub const VERSION: str = "development"
+
+pub struct Config {
+    pub port: u64 = 5000,
+    pub path: str = "./",
+    pub prefix: str = "/",
+    pub cors: bool = false,
+    pub username: str = "",
+    pub password: str = "",
+    pub title: str = "",
+    pub hide_links: bool = false,
+    pub disable_cache_buster: bool = false,
+    pub disable_markdown: bool = false,
+    pub markdown_before_dir: bool = false,
+    pub jwt_key: str = "",
+    pub ensure_unexpired_jwt: bool = false,
+    pub banner: str = "",
+    pub disable_etag: bool = false,
+    pub etag_max_size: u64 = 5242880,
+    pub etag_size_label: str = "5M",
+    pub gzip: bool = false,
+    pub disable_redirects: bool = false,
+    pub has_redirections: bool = false,
+    pub disable_directory_listing: bool = false,
+    pub custom_404: str = "",
+    pub custom_404_code: u64 = 0,
+    pub hide_files_in_markdown: bool = false,
+    pub custom_css_file: str = "",
+    pub render_all_markdown: bool = false,
+    pub force_download_extensions: Vec<str> = [],
+}
+
+priv struct Flag {
+    name: str,
+    short: str = "",
+    kind: str = "",
+    alias: str = "",
+    description: str,
+}
+
+priv fn option_flags() -> Vec<Flag> {
+    [
+        Flag { name: "banner", kind: "string", description: "markdown text to be rendered at the top of the directory listing page" },
+        Flag { name: "cors", description: "enable CORS support by setting the \"Access-Control-Allow-Origin\" header to \"*\"" },
+        Flag { name: "custom-404", kind: "string", description: "custom \"page not found\" to serve" },
+        Flag { name: "custom-404-code", kind: "int", description: "custom status code for pages not found" },
+        Flag { name: "custom-css-file", kind: "string", description: "path within the served files to a custom CSS file" },
+        Flag { name: "disable-cache-buster", description: "disable the cache buster for assets from the directory listing feature" },
+        Flag { name: "disable-directory-listing", description: "disable the directory listing feature and return 404s for directories without index" },
+        Flag { name: "disable-etag", description: "disable etag header generation" },
+        Flag { name: "disable-markdown", description: "disable the markdown rendering feature" },
+        Flag { name: "disable-redirects", description: "disable redirection file handling" },
+        Flag { name: "ensure-unexpired-jwt", description: "enable time validation for JWT claims \"exp\" and \"nbf\"" },
+        Flag { name: "etag-max-size", kind: "string", description: "maximum size for etag header generation, where bigger size = more memory usage (default \"5M\")" },
+        Flag { name: "force-download-extensions", kind: "strings", description: "file extensions that should be downloaded instead of displayed in browser" },
+        Flag { name: "gzip", description: "enable gzip compression for supported content-types" },
+        Flag { name: "help", short: "h", description: "help for http-server" },
+        Flag { name: "hide-files-in-markdown", description: "hide file and directory listing in markdown rendering" },
+        Flag { name: "hide-links", description: "hide the links to this project's source code visible in the header and footer" },
+        Flag { name: "jwt-key", kind: "string", description: "signing key for JWT authentication" },
+        Flag { name: "markdown-before-dir", description: "render markdown content before the directory listing" },
+        Flag { name: "password", kind: "string", alias: "HTTP_PASS", description: "password for basic authentication" },
+        Flag { name: "path", short: "d", kind: "string", description: "path to the directory you want to serve (default \"./\")" },
+        Flag { name: "pathprefix", kind: "string", alias: "FILE_SERVER_PATH_PREFIX", description: "path prefix for the URL where the server will listen on (default \"/\")" },
+        Flag { name: "port", short: "p", kind: "int", description: "port to configure the server to listen on (default 5000)" },
+        Flag { name: "render-all-markdown", description: "if enabled, all Markdown files will be rendered using the same rendering as the directory listing READMEs" },
+        Flag { name: "title", kind: "string", alias: "FILE_SERVER_PAGE_TITLE", description: "title of the directory listing page" },
+        Flag { name: "username", kind: "string", alias: "HTTP_USER", description: "username for basic authentication" },
+        Flag { name: "version", short: "v", description: "version for http-server" },
+    ]
+}
+
+priv struct ParsedOptions {
+    config: Config = Config {},
+    port: i64 = 5000,
+    code: i64 = 0,
+    help: bool = false,
+    version: bool = false,
+    changed: Set<str> = Set.new(),
+}
+
+priv fn option_label(flag: Flag) -> str {
+    if flag.short.is_empty() { "--${flag.name}" } else { "-${flag.short}, --${flag.name}" }
+}
+
+priv fn option_help(flags: Vec<Flag>) -> str {
+    let text = "A simple HTTP server and a directory listing tool.\n\nUsage:\n  http-server [flags]\n\nFlags:\n"
+    for flag in flags {
+        let row = if flag.short.is_empty() { "      " } else { "  " }
+        row.push(option_label(flag))
+        if !flag.kind.is_empty() {
+            row.push(" ")
+            row.push(flag.kind)
+        }
+        while row.len() < 44 { row.push(" ") }
+        text.push(row)
+        text.push(flag.description)
+        text.push("\n")
+    }
+    text
+}
+
+priv fn option_flag(flags: Vec<Flag>, name: str, short: bool) -> Option<Flag> {
+    for flag in flags {
+        if (if short { flag.short } else { flag.name }) == name {
+            return .Some(flag.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_options(mut opts: ParsedOptions, flags: Vec<Flag>, args: Vec<str>) -> Result<(), str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" { break }
+        if !arg.starts_with("-") || arg == "-" { continue }
+        let short = !arg.starts_with("--")
+        let at: u64 = if short { 1 } else { 2 }
+        if !short && (arg.byte(at) == '-' || arg.byte(at) == '=') {
+            return .Err("bad flag syntax: $arg")
+        }
+        while at < arg.len() {
+            let tail = arg[at..arg.len()].clone()
+            if short && tail.starts_with("test.") { break }
+            let end = if short { std.text.decode_char(tail, 0).len } else { tail.find("=") ?? tail.len() }
+            let name = if short { std.text.from_scalar(tail.byte(0).to_u32()) } else { tail[0..end].clone() }
+            let .Some(flag) = option_flag(flags, name, short) else {
+                if short { return .Err("unknown shorthand flag: '$name' in -$tail") }
+                return .Err("unknown flag: --$name")
+            }
+            let rest = tail[end..tail.len()].clone()
+            at = arg.len()
+            let value = if rest.starts_with("=") && (!short || rest.len() > 1) {
+                rest[1..rest.len()].clone()
+            } else if flag.kind.is_empty() {
+                at -= rest.len()
+                "true"
+            } else if !rest.is_empty() {
+                rest
+            } else if i < args.len() {
+                i += 1
+                args[i - 1].clone()
+            } else {
+                let label = if short { "'$name' in -$tail" } else { "--$name" }
+                return .Err("flag needs an argument: $label")
+            }
+            if apply_option(mut opts, flag, value) is .Err(message) {
+                let quoted = std.text.fmt_quoted(value)
+                let label = option_label(flag)
+                return .Err("invalid argument $quoted for \"$label\" flag: $message")
+            }
+            let _ = opts.changed.insert(flag.name.clone())
+        }
+    }
+    .Ok(())
+}
+
+priv fn option_env(flag: Flag) -> Option<str> needs { std.sys.Env } {
+    let key = std.text.ascii_upper_str(flag.name.replace("-", "_"))
+    let names: Vec<str> = [key.clone(), "FILE_SERVER_$key", flag.alias.clone()]
+    for name in names {
+        if name.is_empty() || name == "PATH" { continue }
+        if std.sys.Env.var(name) is .Some(value) {
+            if !value.is_empty() { return .Some(value) }
+        }
+    }
+    .None
+}
+
+pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let flags = option_flags()
+    let opts = ParsedOptions {}
+    parse_options(mut opts, flags, std.os.args())?
+    if opts.help || opts.version {
+        let output = if opts.help { option_help(flags) } else { "http-server version $VERSION\n" }
+        std.sys.Stdio.write_out(output) catch {
+            std.sys.IoError { .. } => return .Err("unable to write command output"),
+        }
+        return .Ok(.None)
+    }
+    let settings = config_settings()
+    for flag in flags {
+        if opts.changed.contains(flag.name) || flag.name == "help" || flag.name == "version" { continue }
+        let value = option_env(flag) ?? (settings.get(flag.name) ?? continue)
+        let _ = apply_option(mut opts, flag, value)
+    }
+    if validate_options(mut opts) is .Err(message) {
+        return .Err("unable to validate configuration: $message")
+    }
+    .Ok(.Some(opts.config))
+}
