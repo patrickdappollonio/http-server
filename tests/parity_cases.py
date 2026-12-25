@@ -351,6 +351,11 @@ SCENARIOS = {
     "default-path": Scenario([Request("working-directory", "/hello.txt")], flags=(), cwd="site"),
 }
 
+REJECTED_CONFIGS = {
+    "bad-config": ".http-server.yaml: malformed YAML",
+    "toml-config": ".http-server.toml: expected a YAML mapping",
+}
+
 CLI_CASES = {
     "help": ("--help",),
     "short-help": ("-h",),

@@ -19,7 +19,7 @@ The candidate build stamp defaults to `development` and the reference to
 
 The default run checks 235 results. It starts with the 208 observations from
 the Linux amd64 v2.10.3 release (`89b4b3c74832e370ee88963ccedf4b9bd3365819`)
-or a live reference. For each of 33 intentional changes it checks that the
+or a live reference. For each of 37 intentional changes it checks that the
 reference agrees with the immutable release snapshot, requires the corrected
 result, and prints the matching case name. Reverting a fix fails the run.
 
@@ -32,6 +32,7 @@ result, and prints the matching case name. Reverting a fix fails the run.
 | Content type | Send one charset for sniffed text. |
 | CLI help and startup | Describe the required `exp` and `iat` claims in timed JWT mode. Disabling listings still allows direct Markdown rendering. |
 | CLI errors | Report upper bounds correctly and omit passwords and JWT keys from validation errors. |
+| Configuration | Exit with status 1 before listening for malformed YAML or a nonmapping document. The server reads the `.toml` fixture as YAML, where it parses as a scalar. |
 
 The listing sizes, SHA-256 digests and ETags in `parity_cases.py` come from the
 release serving the same fixture with `_redirections` moved outside the site.

@@ -16,10 +16,20 @@ priv fn config_settings() -> Result<Map<str, ConfigSetting>, str> needs { std.sy
     let extensions: Vec<str> = [".json", ".toml", ".yaml", ".yml", ".properties", ".props", ".prop", ".hcl", ".tfvars", ".dotenv", ".env", ".ini", ""]
     for suffix in extensions {
         let file = ".http-server$suffix"
-        let .Some(kind) = config_kind(file) else { continue }
+        let stat = std.sys.Fs.lstat(file) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => return .Err("unable to inspect configuration file $file"),
+        }
+        let kind = if stat.kind == .Symlink {
+            config_kind(file) ?? return .Err("unable to resolve configuration file $file")
+        } else { stat.kind }
         if kind == .Dir { continue }
-        let contents = std.sys.Fs.read_text(file) ?? return .Ok(Map.new())
-        return config_yaml(contents)
+        if kind != .File { return .Err("expected a regular configuration file $file") }
+        let contents = std.sys.Fs.read_text(file) ?? return .Err("unable to read configuration file $file")
+        return match config_yaml(contents) {
+            .Ok(settings) => .Ok(settings),
+            .Err(reason) => .Err("invalid configuration file $file: $reason"),
+        }
     }
     .Ok(Map.new())
 }
@@ -67,11 +77,13 @@ priv fn config_nodes(doc: yaml.Doc, root: yaml.NodeId) -> Result<Map<str, yaml.N
             continue
         }
         if doc.kind(source) != .Map { return .Err("expected a mapping or sequence in YAML merge") }
+        let keys = Set.new<str>()
         while child is .Some(key) {
             let .Some(node) = doc.next_child(source, key) else { break }
             child = doc.next_child(source, node)
-            let .Some(key_id) = doc.resolve(key) else { continue }
-            let name = std.text.ascii_lower_str(doc.as_str(key_id) ?? continue)
+            let .Some(key_id) = doc.resolve(key) else { return .Err("invalid YAML key alias") }
+            let name = std.text.ascii_lower_str(doc.as_str(key_id) ?? return .Err("expected scalar setting names"))
+            if !keys.insert(name.clone()) { return .Err("duplicate setting") }
             let .Some(id) = doc.resolve(node) else { return .Err("invalid YAML alias in server configuration") }
             if name == "<<" && config_merge_key(doc, key_id) {
                 pending.push(.Source(id))
@@ -87,14 +99,22 @@ priv fn config_yaml(contents: str) -> Result<Map<str, ConfigSetting>, str> {
     let settings = Map.new<str, ConfigSetting>()
     let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
     let doc = yaml.parse_with(contents, options) catch {
-        yaml.Error { kind: .MultipleDocuments, offset, .. } => yaml.parse_with(contents[0..offset].clone(), options) ?? return .Ok(settings),
-        yaml.Error { .. } => return .Ok(settings),
+        yaml.Error { kind: .MultipleDocuments, offset, .. } => {
+            yaml.parse_with(contents[0..offset].clone(), options) ?? return .Err("malformed YAML")
+        },
+        yaml.Error { kind: .DuplicateKey, .. } => return .Err("duplicate setting"),
+        yaml.Error { .. } => return .Err("malformed YAML"),
     }
     let .Some(root) = doc.root_id() else { return .Ok(settings) }
-    if doc.kind(root) != .Map { return .Ok(settings) }
+    if doc.kind(root) != .Map { return .Err("expected a YAML mapping") }
     let nodes = config_nodes(doc, root)?
     for name in nodes.keys_view() {
         let id = nodes.get(name) ?? continue
+        if name == "username" || name == "password" || name == "jwt-key" {
+            if doc.is_null(id) || (doc.as_str(id) ?? "").is_empty() {
+                return .Err("expected a nonempty scalar for $name")
+            }
+        }
         if doc.is_null(id) { continue }
         if name == "force-download-extensions" && doc.kind(id) == .Seq {
             let extensions: Vec<str> = []

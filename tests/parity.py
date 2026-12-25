@@ -17,7 +17,7 @@ from pathlib import Path
 
 from parity_cases import (
     ASSETS, CLI_CASES, CORRECTED_BODIES, EXTRA_CLI, EXTRA_SCENARIOS, HTTP_FILE_TIME,
-    REDIRECTS, SAFETY, SCENARIOS, STREAM_FILE, fixture, safety_fixture,
+    REDIRECTS, REJECTED_CONFIGS, SAFETY, SCENARIOS, STREAM_FILE, fixture, safety_fixture,
 )
 
 BASELINE = Path(__file__).with_name("parity_baseline.json")
@@ -219,7 +219,7 @@ def stream_checks(port):
 REQUEST_ERRORS = (OSError, ValueError, EOFError, zlib.error, http.client.HTTPException)
 
 
-def run_scenario(binary, root, scenario, version):
+def run_scenario(binary, root, scenario, version, reject_config=False):
     observations = {}
     port = free_port()
     flags = scenario.flags
@@ -247,7 +247,12 @@ def run_scenario(binary, root, scenario, version):
                     observations.update(stream_checks(port))
                 except REQUEST_ERRORS as error:
                     observations["stream"] = {"error": str(error)}
-        except (OSError, RuntimeError) as error:
+        except RuntimeError as error:
+            if reject_config and process.returncode == 1:
+                observations = {probe.name: {"listening": False} for probe in scenario.requests}
+            else:
+                launch_error = str(error)
+        except OSError as error:
             launch_error = str(error)
         finally:
             try:
@@ -298,7 +303,8 @@ def observe(binary, root, selected, version, allow_unprinted_version=False, exte
         if name not in selected:
             continue
         try:
-            observations = run_scenario(binary, root, scenario, version)
+            observations = run_scenario(binary, root, scenario, version,
+                                        reject_config=extended and name in REJECTED_CONFIGS)
         except OSError as error:
             observations = {"startup": {"error": str(error)}}
         cases.update({f"{name}/{probe}": value for probe, value in observations.items()})
@@ -323,6 +329,12 @@ def compact(observations):
 
 def corrected_expectations(release, root):
     corrected = deepcopy(release)
+    for name, error in REJECTED_CONFIGS.items():
+        corrected[f"{name}/startup"] = {
+            "exit": 1, "stdout": "", "stderr": f"Error: invalid configuration file {error}\n",
+        }
+        for probe in SCENARIOS[name].requests:
+            corrected[f"{name}/{probe.name}"] = {"listening": False}
     for name, (length, sha256, tag) in CORRECTED_BODIES.items():
         response = corrected[name]
         response["body"] = {"bytes": length, "sha256": sha256}

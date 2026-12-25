@@ -78,25 +78,56 @@ test "explicit CLI values override environment aliases and YAML" {
     }
 }
 
-test "first config file wins and invalid YAML is ignored" {
+test "first config file wins and invalid settings stop startup" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.Env.TestControl.push_arg("-dsite")
+        std.sys.Fs.symlink("settings", ".http-server.yaml")?
+        assert configure().err() == .Some("unable to resolve configuration file .http-server.yaml")
+        std.sys.write_text("settings", "port: 1111")?
+        let .Ok(.Some(linked)) = configure() else {
+            assert false
+            return
+        }
+        assert linked.port == 1111
         std.sys.write_text(".http-server.json", "{\"port\":4321,\"disable-etag\":true}")?
-        std.sys.write_text(".http-server.yaml", "port: 1111")?
         let .Ok(.Some(c)) = configure() else {
             assert false
             return
         }
         assert c.port == 4321 && c.disable_etag
-        std.sys.write_text(".http-server.json", "port: 0\nbroken: [")?
-        let .Ok(.Some(defaults)) = configure() else {
-            assert false
-            return
+        for contents in [
+            "username: reader\npassword: hidden\nbroken: [",
+            "jwt-key: hidden\njwt-key: replacement",
+            "username: reader\nPassword: hidden\npassword: replacement",
+            "jwt-key: *hidden",
+            "null",
+            "hidden",
+            "- jwt-key: hidden",
+            "jwt-key: null",
+            "username: ''\npassword: hidden",
+            "username: reader\npassword: [hidden]",
+            "username: {name: hidden}\npassword: hidden",
+            "key: &key {secret: hidden}\njwt-key: *key",
+            "base: &base {password: [hidden]}\n<<: *base",
+        ] {
+            std.sys.write_text(".http-server.json", contents)?
+            let error = configure().err() ?? ""
+            assert error.starts_with("invalid configuration file .http-server.json: ")
+            assert !error.contains("hidden") && !error.contains("replacement")
         }
-        assert defaults.port == 5000
-        assert defaults.timezone == ":local"
-        assert defaults.etag_max_size == 5242880
+        std.sys.Fs.write(".http-server.json", [255])?
+        assert configure().err() == .Some("unable to read configuration file .http-server.json")
+        for contents in ["", "  \n # no settings\n", "{}"] {
+            std.sys.write_text(".http-server.json", contents)?
+            let .Ok(.Some(defaults)) = configure() else {
+                assert false
+                return
+            }
+            assert defaults.port == 5000
+            assert defaults.timezone == ":local"
+            assert defaults.etag_max_size == 5242880
+        }
         std.sys.write_text(".http-server.json", "port: 8e2\nusername: 0123\npassword: '0123'\n---\nport: 0")?
         let .Ok(.Some(first)) = configure() else {
             assert false
