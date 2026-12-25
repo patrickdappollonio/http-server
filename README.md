@@ -6,7 +6,7 @@
 <img src="internal/server/assets/file-server.svg" width="160" align="right" /> `http-server` serves static files from a directory. The standalone binary includes the browser assets for its directory listing.
 
 * **CORS.** Set `Access-Control-Allow-Origin` to `*` for file and directory responses with `--cors`.
-* **Authentication.** Protect served content with a username and password or an HS256 JWT. Timed JWT mode requires `exp` and `iat`. [Authentication details](docs/authentication.md)
+* **Authentication.** Protect served content with a username and password or an HS256 JWT. The server checks `exp` and `nbf` when present. With `--ensure-unexpired-jwt`, it also requires `exp` and `iat` and rejects future issue times. [Authentication details](docs/authentication.md)
 * **Directory listings.** Browse directories without an HTML index and request HTML, JSON, a terminal table, or a plain list. [Directory listing details](docs/directory-listing.md)
 * **Markdown.** Render README and Markdown index files in listings and on direct requests. Use `--render-all-markdown` to render other `.md` and `.markdown` files. [Markdown rendering details](docs/directory-listing.md#markdown-support)
 * **Bundled assets.** Directory listing styles, fonts, scripts, and Mermaid diagrams can load without internet access.
@@ -15,6 +15,10 @@
 The app is available both as a standalone binary and as a Docker container image.
 
 For an example site built with `http-server`, check the demo page: [`https://patrickdappollonio.github.io/http-server-testing-page/`](https://patrickdappollonio.github.io/http-server-testing-page/). The [repository for the demo page](https://github.com/patrickdappollonio/http-server-testing-page) contains the folder being served.
+
+### Standalone binaries
+
+The release workflow builds six 64-bit binaries, one each for x86-64 and ARM64 on Linux, macOS, and Windows. The macOS binaries built with Blood 0.0.23 require macOS 14.4 or later. There is no 32-bit ARM build.
 
 ### Docker image
 
@@ -91,7 +95,7 @@ Flags:
       --disable-etag                        disable etag header generation
       --disable-markdown                    disable the markdown rendering feature
       --disable-redirects                   disable redirection file handling
-      --ensure-unexpired-jwt                enable time validation for JWT claims "exp" and "nbf"
+      --ensure-unexpired-jwt                require JWT claims "exp" and "iat" and reject future issue times
       --etag-max-size string                maximum size for etag header generation, where bigger size = more memory usage (default "5M")
       --force-download-extensions strings   file extensions that should be downloaded instead of displayed in browser
       --gzip                                enable gzip compression for supported content-types

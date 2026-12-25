@@ -356,6 +356,17 @@ def corrected_expectations(release, root):
     for name in ("config/cors-and-download-from-config", "flag-precedence/boolean-flag-wins"):
         corrected[name]["headers"]["content-disposition"] = ['attachment; filename="hello.txt"']
 
+    for name in ("cli/help", "cli/short-help"):
+        corrected[name]["stdout"] = {
+            "bytes": 2749, "sha256": "dddb5c548e30144951d978cb212552eacdec49857773beac93c184bf8f65df84",
+        }
+    listing = corrected["disable-listing/startup"]
+    listing["stdout"] = listing["stdout"].replace("Directory listing disabled (including markdown rendering)",
+                                                  "Directory listing disabled")
+    timed = corrected["timed-jwt/startup"]
+    timed["stdout"] = timed["stdout"].replace('JWT claims "exp" and "nbf" will be validated',
+                                              'JWT claims "exp" and "iat" required')
+
     for name, limit in (("high-port", "65535"), ("invalid-title", "100 characters"),
                         ("invalid-banner", "1000 characters")):
         flag, value = CLI_CASES[name][0].split("=")
@@ -523,7 +534,8 @@ def main():
         fixture(root)
         if extended:
             release = json.loads(BASELINE.read_text())
-            for name, result in corrected_expectations(release, root).items():
+            corrected = corrected_expectations(release, root)
+            for name, result in corrected.items():
                 if name.split("/", 1)[0] not in selected:
                     continue
                 if expected.get(name) != release[name]:
@@ -531,7 +543,8 @@ def main():
                     return 2
                 corrections[name] = result
             expected.update(corrections)
-            expected.update({name: value for name, value in supplemental_expectations(release).items()
+            supplemental = supplemental_expectations({**release, **corrected})
+            expected.update({name: value for name, value in supplemental.items()
                              if name.split("/", 1)[0] in selected})
         actual_raw = observe(args.candidate.resolve(), root, selected, args.candidate_version,
                              allow_unprinted_version=verified_candidate, extended=extended)

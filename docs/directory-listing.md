@@ -11,7 +11,7 @@ Directory listings use HTML by default. The `output` query parameter selects the
 * `?output=html` renders the HTML page.
 * `?output=json` returns a JSON representation of the directory contents.
 * `?output=terminal` returns a plain-text table.
-* `?output=plain-list` returns one entry per line, with a trailing slash for directories.
+* `?output=plain-list` separates names with newlines and appends a slash to directory names.
 
 To get a JSON listing, request the directory URL with `output=json`.
 
@@ -19,7 +19,7 @@ To get a JSON listing, request the directory URL with `output=json`.
 GET /example/?output=json
 ```
 
-The JSON output includes the current path, parent path, and an array of files with their metadata.
+The JSON output includes the current path, parent path, and an array of files with their metadata. The JSON and terminal examples show a directory size of `0`. The actual value comes from the filesystem and can vary. It does not measure the total size of the files inside.
 
 ```json
 {
@@ -56,7 +56,7 @@ DIR   subfolder  0     2023-04-15T09:20:30Z
 FILE  file.txt   1024  2023-04-15T10:30:45Z
 ```
 
-The plain list places directories first and appends a slash to their names.
+The plain list puts directories first. A name containing a newline spans multiple lines because the server prints names verbatim. Use `?output=json` to parse names reliably in scripts.
 
 ```
 subfolder/

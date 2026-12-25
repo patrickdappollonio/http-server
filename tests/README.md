@@ -19,7 +19,7 @@ The candidate build stamp defaults to `development` and the reference to
 
 The default run checks 235 results. It starts with the 208 observations from
 the Linux amd64 v2.10.3 release (`89b4b3c74832e370ee88963ccedf4b9bd3365819`)
-or a live reference. For each of 29 intentional changes it checks that the
+or a live reference. For each of 33 intentional changes it checks that the
 reference agrees with the immutable release snapshot, requires the corrected
 result, and prints the matching case name. Reverting a fix fails the run.
 
@@ -30,13 +30,16 @@ result, and prints the matching case name. Reverting a fix fails the run.
 | Markdown | Serve raw files with `--disable-markdown`. Render complete pages without stderr errors with `--markdown-before-dir`. |
 | Downloads | Apply extensions supplied as a YAML array, including when unrelated flags override config. |
 | Content type | Send one charset for sniffed text. |
+| CLI help and startup | Describe the required `exp` and `iat` claims in timed JWT mode. Disabling listings still allows direct Markdown rendering. |
 | CLI errors | Report upper bounds correctly and omit passwords and JWT keys from validation errors. |
 
 The listing sizes, SHA-256 digests and ETags in `parity_cases.py` come from the
 release serving the same fixture with `_redirections` moved outside the site.
 For the presentation cases, render without `--markdown-before-dir`, then move
 the complete Markdown card ahead of the file list on the directory page. The
-standalone Markdown pages have no file list to move. The remaining corrected
+standalone Markdown pages have no file list to move. The help digest comes
+from the release's `--help` output with only the `--ensure-unexpired-jwt`
+description replaced by the one in the README. The remaining corrected
 expectations use release results, exact diagnostics and fixture contents.
 
 The 27 additional candidate checks cover the lower port bound, custom CSS

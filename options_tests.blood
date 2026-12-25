@@ -8,6 +8,7 @@ test "help and version bypass invalid server settings" {
         let help = std.sys.Stdio.CaptureControl.stdout_text()?
         assert help.starts_with("A simple HTTP server and a directory listing tool.\n\nUsage:\n  http-server [flags]")
         assert help.contains("-p, --port int")
+        assert help.contains("require JWT claims \"exp\" and \"iat\" and reject future issue times")
         assert help.ends_with("version for http-server\n")
         std.sys.Stdio.CaptureControl.clear_stdout()
         std.sys.Env.TestControl.clear_args()
@@ -222,5 +223,15 @@ test "custom pages, CSS containment, ETag units and startup messages" {
         }
         assert c.etag_max_size == 12288
         assert startup(c, 0) == "SETUP:\n > Configured to use port: 5000\n > Serving path: site\n > Using custom 404 page: site/404.html\n > Using custom 404 status code: \"200 OK\"\n > ETag headers enabled for files smaller than 12 k\n > Using custom CSS file: site/link.css\n > Redirections enabled from \"site/_redirections\" (found 0 redirections)\n"
+        std.sys.Env.TestControl.push_arg("--disable-directory-listing")
+        std.sys.Env.TestControl.push_arg("--jwt-key=signing")
+        std.sys.Env.TestControl.push_arg("--ensure-unexpired-jwt")
+        let .Ok(.Some(timed)) = configure() else {
+            assert false
+            return
+        }
+        let setup = startup(timed, 0)
+        assert setup.contains(" > Directory listing disabled\n")
+        assert setup.contains(" > JWT claims \"exp\" and \"iat\" required\n")
     }
 }
