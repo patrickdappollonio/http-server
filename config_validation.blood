@@ -1,6 +1,5 @@
 namespace fileserver
 
-@overflow(wrap)
 priv fn config_size(value: str) -> Result<u64, str> {
     let s = value.trim()
     if s.is_empty() { return .Err("empty size string") }
@@ -17,8 +16,8 @@ priv fn config_size(value: str) -> Result<u64, str> {
         "G" => 1073741824,
         _ => return .Err("invalid size suffix: $unit"),
     }
-    let size = n.to_u64() * multiplier
-    .Ok(if size > std.i64.MAX.to_u64() { 0 } else { size })
+    if n.to_u64() > std.i64.MAX.to_u64() / multiplier { return .Err("value out of range") }
+    .Ok(n.to_u64() * multiplier)
 }
 
 priv fn config_prefix_valid(prefix: str) -> bool {

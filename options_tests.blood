@@ -278,6 +278,23 @@ test "custom pages, CSS containment, ETag units and startup messages" {
         std.sys.Env.TestControl.push_arg("--custom-css-file=site/link.css")
         std.sys.Env.TestControl.push_arg("--etag-max-size=12MB")
         assert configure().err() == .Some("unable to validate configuration: unable to parse ETag max size: invalid size suffix: MB")
+        let limits: Vec<(str, u64)> = [
+            ("0", 0),
+            ("9223372036854775807B", std.i64.MAX.to_u64()),
+            ("8589934591G", 9223372035781033984),
+        ]
+        for (label, bytes) in limits {
+            std.sys.Env.TestControl.push_arg("--etag-max-size=$label")
+            let .Ok(.Some(limit)) = configure() else {
+                assert false
+                return
+            }
+            assert limit.etag_max_size == bytes
+        }
+        for label in ["17179869184G", "8589934592G", "8796093022208M", "9007199254740992K"] {
+            std.sys.Env.TestControl.push_arg("--etag-max-size=$label")
+            assert configure().err() == .Some("unable to validate configuration: unable to parse ETag max size: value out of range")
+        }
         std.sys.Env.TestControl.push_arg("--etag-max-size=12 k")
         let .Ok(.Some(c)) = configure() else {
             assert false
