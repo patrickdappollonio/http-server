@@ -56,6 +56,8 @@ priv fn config_fields(c: Config, port: i64) -> Result<(), str> needs { std.sys.F
             let field = if c.username.is_empty() { "Password" } else { "Username" }
             errors.push(config_error("jwt-key", "cannot be used in conjunction with $field", c.jwt_key))
         }
+    } else if c.username.is_empty() != c.password.is_empty() {
+        errors.push("Provide both username and password for Basic authentication")
     }
     if !c.custom_css_file.is_empty() && regular_file(c, c.custom_css_file).is_none() {
         errors.push(config_error("custom-css-file", "file: ", c.custom_css_file))

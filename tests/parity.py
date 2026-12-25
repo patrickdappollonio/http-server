@@ -327,14 +327,22 @@ def compact(observations):
     } for name, observation in observations.items()}
 
 
+def rejected_config_expectations(scenarios):
+    expected = {}
+    for name, error in REJECTED_CONFIGS.items():
+        if name not in scenarios:
+            continue
+        expected[f"{name}/startup"] = {
+            "exit": 1, "stdout": "", "stderr": f"Error: {error}\n",
+        }
+        for probe in scenarios[name].requests:
+            expected[f"{name}/{probe.name}"] = {"listening": False}
+    return expected
+
+
 def corrected_expectations(release, root):
     corrected = deepcopy(release)
-    for name, error in REJECTED_CONFIGS.items():
-        corrected[f"{name}/startup"] = {
-            "exit": 1, "stdout": "", "stderr": f"Error: invalid configuration file {error}\n",
-        }
-        for probe in SCENARIOS[name].requests:
-            corrected[f"{name}/{probe.name}"] = {"listening": False}
+    corrected.update(rejected_config_expectations(SCENARIOS))
     for name, (length, sha256, tag) in CORRECTED_BODIES.items():
         response = corrected[name]
         response["body"] = {"bytes": length, "sha256": sha256}
@@ -399,6 +407,7 @@ def supplemental_expectations(release):
         "cli/" + name: {"exit": 1, "stdout": "", "stderr": f"Error: {error}\n"}
         for name, (_, error) in EXTRA_CLI.items()
     }
+    expected.update(rejected_config_expectations(EXTRA_SCENARIOS))
     for name, value in release.items():
         if name.startswith("timed-jwt/"):
             expected[name.replace("timed-jwt/", "timed-jwt-flag/")] = value

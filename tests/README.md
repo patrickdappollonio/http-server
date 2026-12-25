@@ -17,9 +17,9 @@ The candidate build stamp defaults to `development` and the reference to
 
 ## Intended behavior
 
-The default run checks 235 results. It starts with the 208 observations from
+The default run checks 238 results. It starts with the 208 observations from
 the Linux amd64 v2.10.3 release (`89b4b3c74832e370ee88963ccedf4b9bd3365819`)
-or a live reference. For each of 37 intentional changes it checks that the
+or a live reference. For each of 39 intentional changes it checks that the
 reference agrees with the immutable release snapshot, requires the corrected
 result, and prints the matching case name. Reverting a fix fails the run.
 
@@ -32,6 +32,7 @@ result, and prints the matching case name. Reverting a fix fails the run.
 | Content type | Send one charset for sniffed text. |
 | CLI help and startup | Describe the required `exp` and `iat` claims in timed JWT mode. Disabling listings still allows direct Markdown rendering. |
 | CLI errors | Report upper bounds correctly and omit passwords and JWT keys from validation errors. |
+| Basic authentication | Exit with status 1 before listening when only a username is configured. |
 | Configuration | Exit with status 1 before listening for malformed YAML or a nonmapping document. The server reads the `.toml` fixture as YAML, where it parses as a scalar. |
 
 The listing sizes, SHA-256 digests and ETags in `parity_cases.py` come from the
@@ -43,9 +44,11 @@ from the release's `--help` output with only the `--ensure-unexpired-jwt`
 description replaced by the one in the README. The remaining corrected
 expectations use release results, exact diagnostics and fixture contents.
 
-The 27 additional candidate checks cover the lower port bound, custom CSS
-containment, malformed rules, and the `--ensure-unexpired-jwt` flag against the
-same cases as the environment setting. The `safety` group checks private files,
+The 30 additional candidate checks cover the lower port bound, custom CSS
+containment, malformed rules, password-only Basic authentication and invalid
+`ensure-unexpired-jwt` values in the environment and configuration file. They
+also test the `--ensure-unexpired-jwt` flag against the same cases as the
+environment setting. The `safety` group checks private files,
 symlinks, traversal, redirect escaping and token redaction in request and
 redirect logs. It also downloads a 5.5 MB file with and without gzip and checks
 that a health request succeeds on the same connection.

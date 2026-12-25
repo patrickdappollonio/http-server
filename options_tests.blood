@@ -3,6 +3,8 @@ namespace fileserver
 test "help and version bypass invalid server settings" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Env.TestControl.set("PORT", "0")
+        std.sys.Env.TestControl.set("HTTP_PASS", "hidden")
+        std.sys.Env.TestControl.set("ENSURE_UNEXPIRED_JWT", "invalid")
         std.sys.Env.TestControl.push_arg("-vh")
         assert configure() is .Ok(.None)
         let help = std.sys.Stdio.CaptureControl.stdout_text()?
@@ -75,6 +77,24 @@ test "explicit CLI values override environment aliases and YAML" {
             return
         }
         assert scalar.force_download_extensions == ["jpg", "a,b"]
+        std.sys.Env.TestControl.unset("HTTP_USER")
+        std.sys.write_text(".http-server.yaml", "username: reader\nensure-unexpired-jwt: invalid\n")?
+        std.sys.Env.TestControl.set("ENSURE_UNEXPIRED_JWT", "true")
+        let .Ok(.Some(mixed)) = configure() else {
+            assert false
+            return
+        }
+        assert mixed.username == "reader" && mixed.password == "pass"
+        assert mixed.ensure_unexpired_jwt
+        std.sys.Env.TestControl.set("ENSURE_UNEXPIRED_JWT", "invalid")
+        std.sys.Env.TestControl.push_arg("--ensure-unexpired-jwt=false")
+        let .Ok(.Some(overridden)) = configure() else {
+            assert false
+            return
+        }
+        assert !overridden.ensure_unexpired_jwt
+        std.sys.Env.TestControl.push_arg("--password=")
+        assert configure().err() == .Some("unable to validate configuration: provide both username and password for Basic authentication")
     }
 }
 
@@ -156,9 +176,20 @@ test "first config file wins and invalid settings stop startup" {
         assert jwt.jwt_key == "signing" && jwt.force_download_extensions == ["txt", "pdf"]
         std.sys.write_text(".http-server.json", "base: &base {<<: *base, username: alice}\n<<: *base\n")?
         assert configure().is_err()
+        std.sys.write_text(".http-server.json", "password: hidden")?
+        assert configure().err() == .Some("unable to validate configuration: provide both username and password for Basic authentication")
+        std.sys.write_text(".http-server.json", "jwt-key: hidden\nensure-unexpired-jwt: private")?
+        let invalid_bool = "invalid value for setting \"ensure-unexpired-jwt\": expected a boolean"
+        assert configure().err() == .Some(invalid_bool.clone())
         std.sys.write_text(".http-server.json", "")?
+        std.sys.Env.TestControl.set("FILE_SERVER_ENSURE_UNEXPIRED_JWT", "private")
+        assert configure().err() == .Some(invalid_bool)
+        std.sys.Env.TestControl.unset("FILE_SERVER_ENSURE_UNEXPIRED_JWT")
+        std.sys.Env.TestControl.set("FORCE_DOWNLOAD_EXTENSIONS", "private\"")
+        assert configure().err() == .Some("invalid value for setting \"force-download-extensions\": expected a CSV list")
+        std.sys.Env.TestControl.unset("FORCE_DOWNLOAD_EXTENSIONS")
         std.sys.Env.TestControl.set("PORT", "bogus")
-        assert configure().err() == .Some("unable to validate configuration: parameter \"port\" is invalid: required:  (current value: \"0\")")
+        assert configure().err() == .Some("invalid value for setting \"port\": expected an integer")
     }
 }
 
@@ -168,7 +199,7 @@ test "flag syntax and validation errors describe inclusive limits and omit secre
         assert configure().err() == .Some("unknown shorthand flag: 'Ã' in -é")
         std.sys.Env.TestControl.clear_args()
         std.sys.Env.TestControl.set("CUSTOM_404_CODE", "9223372036854775808")
-        assert configure().err() == .Some("unable to validate configuration: unable to set custom 404 status code if no custom page was set")
+        assert configure().err() == .Some("invalid value for setting \"custom-404-code\": expected an integer")
         std.sys.Env.TestControl.unset("CUSTOM_404_CODE")
         std.sys.Env.TestControl.push_arg("--cors=yes")
         assert configure().err() == .Some("invalid argument \"yes\" for \"--cors\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax")

@@ -98,6 +98,7 @@ a-->b
         "json-config/.http-server.json": json.dumps({"path": "../site", "title": "JSON configuration"}),
         "toml-config/.http-server.toml": 'path = "../site"\ntitle = "TOML configuration"\n',
         "bad-config/.http-server.yaml": "title: [unterminated\n",
+        "bad-jwt-setting/.http-server.yaml": f"jwt-key: {JWT_KEY}\nensure-unexpired-jwt: private\n",
         "bad-redirects/_redirections": "/old /new unsupported\n",
     }
     for name, contents in files.items():
@@ -351,9 +352,15 @@ SCENARIOS = {
     "default-path": Scenario([Request("working-directory", "/hello.txt")], flags=(), cwd="site"),
 }
 
+INCOMPLETE_BASIC = "unable to validate configuration: provide both username and password for Basic authentication"
+INVALID_JWT_SETTING = 'invalid value for setting "ensure-unexpired-jwt": expected a boolean'
 REJECTED_CONFIGS = {
-    "bad-config": ".http-server.yaml: malformed YAML",
-    "toml-config": ".http-server.toml: expected a YAML mapping",
+    "bad-config": "invalid configuration file .http-server.yaml: malformed YAML",
+    "toml-config": "invalid configuration file .http-server.toml: expected a YAML mapping",
+    "basic-partial": INCOMPLETE_BASIC,
+    "basic-password-only": INCOMPLETE_BASIC,
+    "bad-jwt-setting": INVALID_JWT_SETTING,
+    "bad-jwt-env": INVALID_JWT_SETTING,
 }
 
 CLI_CASES = {
@@ -483,6 +490,9 @@ SAFETY = Scenario([
 
 EXTRA_SCENARIOS = {
     "safety": SAFETY,
+    "basic-password-only": Scenario([], env={"HTTP_PASS": "parity-pass"}),
+    "bad-jwt-setting": Scenario([], flags=(), cwd="bad-jwt-setting"),
+    "bad-jwt-env": Scenario([], env={"JWT_KEY": JWT_KEY, "ENSURE_UNEXPIRED_JWT": "private"}),
     "timed-jwt-flag": Scenario(SCENARIOS["timed-jwt"].requests,
                                flags=("-d", "site", "--jwt-key", JWT_KEY, "--ensure-unexpired-jwt")),
 }
