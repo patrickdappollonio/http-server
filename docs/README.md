@@ -1,6 +1,6 @@
 # `http-server` documentation
 
-This is the documentation for `http-server`, a simple, no-dependencies command-line http server.
+These guides cover serving files and configuring `http-server`. The [project README](../README.md#build-and-test-from-source) includes build instructions.
 
 * [Static file server documentation](static-file-server.md)
 * [CORS support](cors-requests.md)
