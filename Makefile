@@ -6,6 +6,7 @@ build prepare test check lint:
 ci:
 	python3 -B tools/build.py ci
 	python3 -B tests/parity.py ./http-server
+	python3 -B tests/lifecycle.py ./http-server
 
 archive:
 	python3 -B tools/build.py archive "$$TARGET" "$$VERSION"
