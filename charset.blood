@@ -14,12 +14,24 @@ priv fn charset_consider(mut best: CharsetMatch, name: str, score: u64) {
 }
 
 priv fn detect_charset(sample: [u8]) -> str {
-    if (try std.bytes.validate_utf8(sample)).is_ok() { return "utf-8" }
+    let best = CharsetMatch {}
+    if std.bytes.is_valid_utf8(sample) {
+        if sample.len() >= 16 && sample.len() % 4 == 0 && sample[1] == 0 {
+            let little = sample[0] != 0
+            if charset_ascii_utf32(sample, little) {
+                return if little { "UTF-32LE" } else { "UTF-32BE" }
+            }
+        }
+        if std.bytes.rfind_byte(sample, 0x1b).is_some() && std.bytes.is_ascii(sample) {
+            charset_escapes(sample, mut best)
+            if !best.name.is_empty() { return best.name }
+        }
+        return "utf-8"
+    }
     if std.bytes.starts_with(sample, b"\xfe\xff") { return "UTF-16BE" }
     if std.bytes.starts_with(sample, b"\xff\xfe") && !std.bytes.starts_with(sample, b"\xff\xfe\x00\x00") {
         return "UTF-16LE"
     }
-    let best = CharsetMatch {}
     charset_consider(mut best, "UTF-8", charset_utf8_score(sample))
     charset_consider(mut best, "UTF-32BE", charset_utf32_score(sample, false))
     charset_consider(mut best, "UTF-32LE", charset_utf32_score(sample, true))
@@ -33,6 +45,16 @@ priv fn charset_unicode_score(bom: bool, valid: u64, invalid: u64) -> u64 {
     if invalid == 0 && (bom || valid > 3) { return 100 }
     if invalid == 0 && valid > 0 || bom && valid > invalid * 10 { return 80 }
     0
+}
+
+priv fn charset_ascii_utf32(sample: [u8], little: bool) -> bool {
+    let reader = std.bytes.Reader.new(sample)
+    while reader.remaining() >= 4 {
+        let word = if little { reader.u32_le() } else { reader.u32_be() }
+        let .Some(c) = word else { return false }
+        if (c < 0x20 || c > 0x7e) && c != 9 && c != 10 && c != 13 { return false }
+    }
+    true
 }
 
 priv fn charset_utf32_score(sample: [u8], little: bool) -> u64 {
