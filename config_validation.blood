@@ -65,7 +65,8 @@ priv fn config_fields(c: Config, port: i64) -> Result<(), str> needs { std.sys.F
     if errors.is_empty() { return .Ok(()) }
     if errors.len() == 1 {
         let message = errors[0]
-        return .Err("p${message[1..message.len()]}")
+        let initial = std.text.ascii_lower_str(message[0..1].clone())
+        return .Err("$initial${message[1..message.len()]}")
     }
     let messages = std.text.join(errors, "\n  - ")
     .Err("multiple errors occurred:\n  - $messages")

@@ -89,11 +89,7 @@ priv fn apply_option(mut opts: ParsedOptions, flag: Flag, value: str) -> Result<
     if flag.kind == "int" {
         let n = match option_integer(value) {
             .Ok(parsed) => parsed,
-            .Err(reason) => {
-                let fallback: i64 = if reason == "invalid syntax" { 0 } else if value.starts_with("-") { std.i64.MIN } else { std.i64.MAX }
-                if flag.name == "port" { opts.port = fallback } else { opts.code = fallback }
-                return .Err("strconv.ParseInt: parsing ${std.text.fmt_quoted(value)}: $reason")
-            },
+            .Err(reason) => return .Err("strconv.ParseInt: parsing ${std.text.fmt_quoted(value)}: $reason"),
         }
         if flag.name == "port" { opts.port = n } else { opts.code = n }
         return .Ok(())
