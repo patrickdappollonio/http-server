@@ -1,0 +1,89 @@
+namespace fileserver
+
+test "redirections file is optional and reports invalid rules with source lines" {
+    provide { std.sys.MemFs } {
+        let c = Config { path: "site" }
+        std.sys.Fs.make_dir_all(c.path)?
+        let .Ok(missing) = load_rules(c) else {
+            assert false
+            return
+        }
+        assert missing.is_empty()
+        std.sys.write_text("site/_redirections", "# comments\n\n/old /new unsupported\n")?
+        let .Ok(disabled) = load_rules(Config { path: "site", disable_redirects: true }) else {
+            assert false
+            return
+        }
+        assert disabled.is_empty()
+        assert load_rules(c) is .Err("redirection error on file \"site/_redirections\": invalid status code on line 3: unsupported redirection status: \"unsupported\"")
+        std.sys.write_text("site/_redirections", "# comments\n/old /new PERMANENT # comment\n/old /other temporary\n")?
+        let .Ok(rules) = load_rules(c) else {
+            assert false
+            return
+        }
+        assert rules.len() == 2
+        assert resolve_redirect(rules, "/old", "q=1") is .Some(Destination { status: 301, location: "/new" })
+        assert resolve_redirect(rules, "/other", "") is .None
+    }
+}
+
+test "invalid redirects report malformed patterns and fields" {
+    let invalid: Vec<str> = ["this is an invalid rule", "/old", "/old /new", "/old /new temporary extra", "/old /new 301", "/:splat/more /new temporary", "/old/*/more /new temporary", "/foo:id /new temporary"]
+    for line in invalid { assert parse_redirects(line).is_err() }
+    assert parse_redirects("# hi\n /old /new # inline") is .Err("invalid redirect rule on line 2: \"/old /new \"")
+    assert parse_redirects("/foo:id /new temporary") is .Err("invalid use of \":\" in segment \"foo:id\" on line 1: \":\" can only be used at the beginning of a path section")
+}
+
+test "redirects match segments and the first query value and preserve ordered extras" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("/x/:id/:ids /:ids/:id temporary", "/x/short/long", "", "/long/short"),
+        ("/x/:id/:other /:id/:other temporary", "/x/:other/name", "", "/:other/name"),
+        ("/x?key=:id /:id temporary", "/x", "key=a%0d%0ab", "/a%0D%0Ab"),
+        ("/x/\\:id /articles temporary", "/x/:id", "", "/articles"),
+        ("/x?key=\\:id /articles temporary", "/x", "key=:id", "/articles"),
+        ("/articles/*?! https://example.com/blog/* temporary", "/articles/123/456", "id=456&name=foo", "https://example.com/blog/123/456?id=456&name=foo"),
+        ("/old /new temporary\n/old2?! /new2 temporary", "/old2", "name=foo", "/new2?name=foo"),
+        ("/posts/:id/comments/:comment /posts?id=:id&comment=:comment temporary", "/posts/123/comments/456", "skip=yes", "/posts?id=123&comment=456"),
+        ("/posts/:id?! /posts?id=:id temporary", "/posts/123", "id=456", "/posts?id=123"),
+        ("/posts?id=:id /posts/:id temporary", "/posts", "id=123&name=foo", "/posts/123"),
+        ("/posts/* /posts temporary", "/posts/123", "", "/posts"),
+        ("/posts/:splat /posts temporary", "/posts/123/456", "", "/posts"),
+        ("/posts/*?! /posts temporary", "/posts/123", "name=foo", "/posts?name=foo"),
+        ("/old /new temporary", "/old", "name=foo", "/new"),
+        ("/?! /api temporary", "/", "name=foo", "/api?name=foo"),
+        ("/posts/:id/:comment?! /posts?id=:id&comment=:comment temporary", "/posts/123/456", "name=foo&id=bad&comment=x", "/posts?id=123&comment=456&name=foo"),
+        ("/posts?id=:id?! /posts/:id temporary", "/posts", "id=123&id=456&name=foo", "/posts/123?name=foo"),
+        ("/posts/* /articles/:splat temporary", "/posts/1/2", "", "/articles/1/2"),
+        ("/posts/:splat?! /articles/* temporary", "/posts/1/2", "name&foo=bar&&", "/articles/1/2?name=&foo=bar"),
+        ("/posts?! /articles temporary", "/posts", "&&&", "/articles"),
+        ("/posts/:id?! https://example.com/blog/:id temporary", "/posts/123", "id=456&name=foo", "https://example.com/blog/123?name=foo"),
+        ("/:id/foo\\:bar /posts/:id temporary", "/123/foo:bar", "", "/posts/123"),
+        ("/:id?name=foo\\:bar /posts/:id temporary", "/123", "name=foo%3Abar", "/posts/123"),
+        ("/pick/:id?key=:value?! /target/:id?selected=:value temporary", "/pick/a b", "key=two+words&selected=no&q=a%2Bb&q=*&bad=%zz", "/target/a%20b?selected=two+words&q=a%2Bb&q=%2A&bad=%25zz"),
+        ("/old/* /* temporary", "/old///other.example", "", "/other.example"),
+        ("/old?next=:url /:url temporary", "/old", "next=%5Cother.example", "/%5Cother.example"),
+        ("/old/* //other.example/* temporary", "/old/123", "", "//other.example/123"),
+    ]
+    for (line, path, query, expected) in cases {
+        let .Ok(rules) = parse_redirects(line) else {
+            assert false
+            return
+        }
+        let .Some(dest) = resolve_redirect(rules, path, query) else {
+            assert false
+            return
+        }
+        assert dest.status == 302
+        assert dest.location == expected
+    }
+    let .Ok(rules) = parse_redirects("/docs/:name /:name permanent\n/posts?id=:id /:id temporary\n/posts/* /articles temporary\n/x/\\:id /articles temporary\n/x?key=\\:id /articles temporary") else {
+        assert false
+        return
+    }
+    assert resolve_redirect(rules, "/x/123", "").is_none()
+    assert resolve_redirect(rules, "/x", "key=123").is_none()
+    assert resolve_redirect(rules, "/docs/", "").is_none()
+    assert resolve_redirect(rules, "/posts", "").is_none()
+    assert resolve_redirect(rules, "/posts", "id=1;more").is_none()
+    assert resolve_redirect(rules, "/posts", "id=%zz").is_none()
+}
