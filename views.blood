@@ -1,0 +1,128 @@
+namespace fileserver
+
+pub struct Page {
+    pub status: u64,
+    pub content_type: str,
+    pub body: str,
+}
+
+priv struct ListingEntry {
+    name: str,
+    sort_key: str,
+    size: u64,
+    directory: bool,
+    modified: std.time.Timestamp,
+}
+
+priv fn listing_text(status: u64, move body: str) -> Page {
+    Page { status, content_type: "text/plain; charset=utf-8", body }
+}
+
+priv fn listing_index(name: str) -> bool {
+    name == "README.md" || name == "README.markdown" || name == "readme.md" ||
+        name == "readme.markdown" || name == "index.md" || name == "index.markdown"
+}
+
+pub fn is_markdown_page(c: Config, disk: str) -> bool {
+    if c.disable_markdown { return false }
+    let name = std.path.file_name(disk) ?? ""
+    if !c.render_all_markdown { return listing_index(name) }
+    let lower = std.text.lower(name)
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+priv fn listing_parent(prefix: str, url: str) -> str {
+    if prefix == url { return "" }
+    let parent = std.path.parent(std.path.normalize(url)) ?? "/"
+    if parent.ends_with("/") { parent } else { "$parent/" }
+}
+
+priv fn listing_path(url: str, entry: ListingEntry) -> str {
+    let path = std.path.normalize(std.path.join(url, entry.name))
+    if entry.directory { "$path/" } else { path }
+}
+
+priv fn listing_zone(tz: str) -> time.TimeZone needs { std.sys.Fs } {
+    if tz.is_empty() || tz == "UTC" { return time.TimeZone.utc() }
+    let name = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
+    if name == "local" || name.starts_with("/") {
+        let file = if name == "local" { "/etc/localtime" } else { name }
+        let path = std.sys.Fs.resolve(file) ?? { return time.TimeZone.utc() }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, time.MAX_TZIF_BYTES) ?? { return time.TimeZone.utc() }
+        return time.TimeZone.parse(data.view_of()) ?? time.TimeZone.utc()
+    }
+    time.load_system(name) ?? time.TimeZone.utc()
+}
+
+priv fn listing_files(c: Config, disk: str) -> Result<Vec<ListingEntry>, Page> needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list(disk)
+    if entries is .Err(err) {
+        if err.kind is .NotFound { return .Err(listing_text(404, "404 not found")) }
+        let operation = if err.kind is .Denied { "open" } else { "read" }
+        return .Err(listing_text(500, "unable to $operation directory -- see application logs for more information"))
+    }
+    let files: Vec<ListingEntry> = []
+    for entry in entries.ok() ?? [] {
+        if filtered(entry.name) { continue }
+        let path = std.path.join(disk, entry.name)
+        let meta = std.sys.Fs.stat(path) ?? {
+            return .Err(listing_text(500, "unable to stat file ${std.text.fmt_quoted(entry.name)} -- see application logs for more information"))
+        }
+        if meta.kind is .Other { continue }
+        if meta.kind is .Symlink && served_path(c, path).is_none() { continue }
+        files.push(ListingEntry {
+            name: entry.name.clone(),
+            sort_key: std.text.lower(entry.name),
+            directory: meta.kind is .Dir,
+            size: meta.len,
+            modified: meta.modified,
+        })
+    }
+    files.sort_by { a, b =>
+        if a.directory != b.directory { b.directory.cmp(a.directory) }
+        else { a.sort_key.cmp(b.sort_key) }
+    }
+    .Ok(files)
+}
+
+pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page needs { std.sys.Fs } {
+    let files: Vec<ListingEntry> = []
+    let markdown_file = ""
+    let parent = listing_parent(c.prefix, url)
+    if single {
+        markdown_file = disk.clone()
+    } else {
+        files = match listing_files(c, disk) {
+            .Ok(list) => list,
+            .Err(page) => return page,
+        }
+        if !output.is_empty() && output != "html" {
+            return listing_output(c, url, parent, files, output)
+        }
+        if !c.disable_markdown {
+            for file in files {
+                if !file.directory && listing_index(file.name) {
+                    if regular_file(c, std.path.join(disk, file.name)) is .Some(resolved) {
+                        markdown_file = resolved
+                    }
+                }
+            }
+        }
+    }
+    let assets = assets_base(c)
+    let markdown = ""
+    if !markdown_file.is_empty() {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(markdown_file, std.u64.MAX) ?? {
+            return listing_text(500, "unable to generate markdown for current directory -- see application logs for more information")
+        }
+        markdown = markdown_html(bytes.into_str_lossy(), assets)
+    }
+    let body = listing_header(c, assets)
+    if c.markdown_before_dir { listing_card(mut body, markdown) }
+    if !single && !c.hide_files_in_markdown {
+        listing_table(mut body, url, parent, files, listing_zone(c.timezone))
+    }
+    if !c.markdown_before_dir { listing_card(mut body, markdown) }
+    body.push(listing_footer(c, assets))
+    Page { status: 200, content_type: "text/html; charset=utf-8", body }
+}

@@ -1,0 +1,143 @@
+namespace fileserver
+
+priv fn listing_size(bytes: u64) -> str {
+    if bytes < 10 { return "${bytes}B" }
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+    let i: u64 = 0
+    let unit: u64 = 1
+    while bytes / unit >= 1024 {
+        unit *= 1024
+        i += 1
+    }
+    let decimal = bytes / unit < 10
+    let scale: u64 = if decimal { 10 } else { 1 }
+    let fraction = (bytes % unit) * scale
+    let rounded = (bytes / unit) * scale + fraction / unit
+    let twice = 2 * (fraction % unit)
+    if twice > unit || (twice == unit && rounded % 2 == 1) { rounded += 1 }
+    if decimal { "${rounded / 10}.${rounded % 10} ${units[i]}" } else { "$rounded ${units[i]}" }
+}
+
+priv fn listing_date(zone: time.TimeZone, t: std.time.Timestamp, pretty: bool) -> str {
+    let info = zone.offset_at_timestamp(t)
+    let offset = info.offset_secs.to_i64()
+    let dt = std.time.at_offset(t, offset)
+    if pretty {
+        let month = std.time.format_civil(dt, "%b")
+        let hour = dt.time.hour.to_u64()
+        let clock = (hour + 11) % 12 + 1
+        let minute = std.time.format_civil(dt, "%M")
+        let period = if hour < 12 { "am" } else { "pm" }
+        return "$month ${dt.date.day.to_u64()}, ${dt.date.year} $clock:$minute$period ${info.abbrev}"
+    }
+    let stamp = std.time.format_civil(dt, "%FT%T")
+    if offset == 0 { return "${stamp}Z" }
+    stamp.push(if offset < 0 { "-" } else { "+" })
+    let seconds = if offset < 0 { (-offset).to_u64() } else { offset.to_u64() }
+    std.text.push_u64_pad_start(mut stamp, seconds / 3600, 2, std.text.Char('0'))
+    stamp.push(":")
+    std.text.push_u64_pad_start(mut stamp, seconds / 60 % 60, 2, std.text.Char('0'))
+    stamp
+}
+
+@derive(std.Json)
+priv struct ListingJsonEntry {
+    name: str,
+    size: u64,
+    is_directory: bool,
+    mod_time: str,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct ListingJson {
+    current_path: str,
+    parent_path: str,
+    files: Vec<ListingJsonEntry>,
+}
+
+priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) -> Page {
+    let response = ListingJson { current_path: url.clone(), parent_path: parent.clone(), files: [] }
+    for file in files {
+        response.files.push(ListingJsonEntry {
+            name: file.name.clone(),
+            size: file.size,
+            is_directory: file.directory,
+            mod_time: listing_date(zone, file.modified, false),
+            path: listing_path(url, file),
+        })
+    }
+    let json = std.json.encode(response)
+        .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+    json.push("\n")
+    Page { status: 200, content_type: "application/json", body: json }
+}
+
+priv fn listing_columns(raw: str) -> str {
+    let widths: Vec<u64> = []
+    let active: Vec<u64> = []
+    let groups: Vec<u64> = []
+    let col: u64 = 0
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == 11 {
+            if col == active.len() {
+                active.push(widths.len())
+                widths.push(0)
+            }
+            let group = active[col]
+            let width = raw[start..i].char_count() + 2
+            if width > widths[group] { widths[group] = width }
+            groups.push(group)
+            col += 1
+        } else if b == '\n' || b == 12 {
+            active.truncate(if b == 12 { 0 } else { col })
+            col = 0
+        } else { continue }
+        start = i + 1
+    }
+    let out = ""
+    start = 0
+    let field: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == 11 {
+            std.text.push_pad_end(mut out, raw[start..i], widths[groups[field]], std.text.Char(' '))
+            field += 1
+        } else if b == '\n' || b == 12 {
+            out.push(raw[start..i])
+            out.push("\n")
+        } else { continue }
+        start = i + 1
+    }
+    out
+}
+
+priv fn listing_terminal(url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) -> str {
+    let raw = "Current directory: $url\n"
+    if !parent.is_empty() { raw.push("Parent directory: $parent\n") }
+    raw.push("\nType\tName\tSize\tModified\n----\t----\t----\t--------\n")
+    for file in files {
+        let kind = if file.directory { "DIR" } else { "FILE" }
+        raw.push("$kind\t${file.name}\t${file.size}\t${listing_date(zone, file.modified, false)}\n")
+    }
+    listing_columns(raw)
+}
+
+priv fn listing_output(c: Config, url: str, parent: str, files: Vec<ListingEntry>, output: str) -> Page needs { std.sys.Fs } {
+    match output {
+        "json" => listing_json(url, parent, files, listing_zone(c.timezone)),
+        "terminal" => listing_text(200, listing_terminal(url, parent, files, listing_zone(c.timezone))),
+        "plain-list" => {
+            let body = ""
+            for file in files {
+                body.push(file.name)
+                body.push(if file.directory { "/\n" } else { "\n" })
+            }
+            listing_text(200, move body)
+        },
+        _ => listing_text(400, "unsupported output format: ${std.text.fmt_quoted(output)} (supported formats: json, terminal, plain-list)"),
+    }
+}
