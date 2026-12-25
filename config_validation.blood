@@ -69,7 +69,25 @@ priv fn config_fields(c: Config, port: i64) -> Result<(), str> needs { std.sys.F
     .Err("multiple errors occurred:\n  - $messages")
 }
 
-priv fn config_custom_page(path: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn custom_page_path(c: Config) -> Option<str> needs { std.sys.Fs } {
+    if c.custom_404.is_empty() { return .None }
+    let cwd = std.sys.Fs.resolve(".") ?? return .None
+    let file = std.path.normalize(std.path.join(cwd, c.custom_404))
+    let disk = std.sys.Fs.resolve(c.custom_404) ?? return .None
+    for path in [file.clone(), disk.clone()] {
+        for part in path.replace("\\", "/").split("/") {
+            if filtered(part) { return .None }
+        }
+    }
+    let base = std.path.normalize(std.path.join(cwd, c.path))
+    if file != disk || std.path.is_under_in(std.path.host_flavor(), file, base) {
+        return regular_file(c, disk)
+    }
+    if config_kind(disk) == .Some(.File) { .Some(move disk) } else { .None }
+}
+
+priv fn config_custom_page(c: Config) -> Result<(), str> needs { std.sys.Fs } {
+    let path = c.custom_404
     let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { kind, .. } => {
             let quoted = std.text.fmt_quoted(path)
@@ -83,6 +101,9 @@ priv fn config_custom_page(path: str) -> Result<(), str> needs { std.sys.Fs } {
             return .Err("unable to process custom 404 page at $quoted: stat $path: $reason")
         },
     }
+    if custom_page_path(c).is_none() {
+        return .Err("unable to process custom 404 page at ${std.text.fmt_quoted(path)}: expected a regular, unprotected file")
+    }
     .Ok(())
 }
 
@@ -91,8 +112,8 @@ priv fn validate_options(mut opts: ParsedOptions) -> Result<(), str> needs { std
     if code != 0 && opts.config.custom_404.is_empty() {
         return .Err("unable to set custom 404 status code if no custom page was set")
     }
-    if !opts.config.custom_404.is_empty() { config_custom_page(opts.config.custom_404)? }
-    if code < 0 || (code != 0 && status_text(code.to_u64()).is_empty()) {
+    if !opts.config.custom_404.is_empty() { config_custom_page(opts.config)? }
+    if code != 0 && (code < 200 || status_text(code.to_u64()).is_empty()) {
         return .Err("unsupported custom not found status code: $code")
     }
     opts.config.custom_404_code = code.to_u64()

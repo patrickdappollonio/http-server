@@ -161,6 +161,21 @@ test "custom pages, CSS containment, ETag units and startup messages" {
         std.sys.Env.TestControl.push_arg("site")
         std.sys.Env.TestControl.push_arg("--custom-404-code=200")
         assert configure().err() == .Some("unable to validate configuration: unable to set custom 404 status code if no custom page was set")
+        std.sys.Env.TestControl.push_arg("--custom-404=missing")
+        assert configure().err() == .Some("unable to validate configuration: custom not found file \"missing\" does not exist")
+        std.sys.write_text("outside.html", "")?
+        std.sys.write_text("site/.http-server.yaml", "")?
+        std.sys.Fs.symlink("../outside.html", "site/escape")?
+        std.sys.Fs.symlink(".http-server.yaml", "site/config")?
+        for path in ["site", "site/_redirections", "site/.http-server.yaml", "site/escape", "site/config"] {
+            std.sys.Env.TestControl.push_arg("--custom-404=$path")
+            assert configure().is_err()
+        }
+        std.sys.Env.TestControl.push_arg("--custom-404=outside.html")
+        assert configure().is_ok()
+        std.sys.Env.TestControl.push_arg("--custom-404-code=103")
+        assert configure().err() == .Some("unable to validate configuration: unsupported custom not found status code: 103")
+        std.sys.Env.TestControl.push_arg("--custom-404-code=200")
         std.sys.Env.TestControl.push_arg("--custom-404=site/404.html")
         std.sys.Env.TestControl.push_arg("--custom-css-file=elsewhere.css")
         assert (configure().err() ?? "").contains("outside the server's path")
