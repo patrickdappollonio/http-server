@@ -65,6 +65,17 @@ def verify_archives(directory):
             raise ValueError(f"{archive}: checksum did not match the published release")
 
 
+def verify_payloads(downloads, artifacts):
+    source = Path(__file__).resolve().parents[1]
+    for target in build.TARGETS:
+        name = build.archive_name(target)
+        with tempfile.TemporaryDirectory() as tmp:
+            tested = build.extract_archive(artifacts / name, Path(tmp) / "tested", target, source)
+            published = build.extract_archive(downloads / name, Path(tmp) / "published", target, source)
+            if checksum(published) != checksum(tested):
+                raise ValueError(f"{name}: executable differs from the tested archive")
+
+
 def release_state(tag):
     return query(["gh", "release", "view", tag, "--json", "isDraft"], "release not found")
 
@@ -84,6 +95,7 @@ def publish_release(tag, artifacts):
     with tempfile.TemporaryDirectory(prefix="release-assets-") as tmp:
         run(["gh", "release", "download", tag, "--dir", tmp, *patterns])
         verify_archives(Path(tmp))
+        verify_payloads(Path(tmp), artifacts)
     if draft:
         run(["gh", "release", "edit", tag, "--draft=false"])
         if release_state(tag) != {"isDraft": False}:

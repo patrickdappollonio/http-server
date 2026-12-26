@@ -1,10 +1,12 @@
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
@@ -66,11 +68,11 @@ class ArchiveTests(unittest.TestCase):
             path.write_bytes((ROOT / name).read_bytes())
         (self.root / "options.blood").write_text('pub const VERSION: str = "development"\n')
 
-    def write_archive(self, target):
+    def write_archive(self, target, payload=b"compiled binary"):
         def compile_binary(args, *, cwd, **kwargs):
             self.assertIn('"2.10.4"', (cwd / "options.blood").read_text())
             binary = cwd / args[-1]
-            binary.write_bytes(b"compiled binary")
+            binary.write_bytes(payload)
             binary.chmod(0o755)
 
         prior = Path.cwd()
@@ -133,6 +135,82 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "development"):
                 smoke_archive.check_version(self.root / "http-server", "2.10.4")
 
+    def test_publish_verifies_draft_assets_before_editing(self):
+        from tools import release
+
+        artifacts = self.root / "dist"
+        for target in build.TARGETS:
+            self.write_archive(target)
+        commands = []
+
+        def run(args, **kwargs):
+            commands.append(args[2])
+            if args[2] == "download":
+                destination = Path(args[args.index("--dir") + 1])
+                shutil.copytree(artifacts, destination, dirs_exist_ok=True)
+                if corrupt:
+                    (destination / release.ARCHIVES[0]).write_bytes(b"wrong")
+
+        with patch.object(release, "run", side_effect=run):
+            corrupt = True
+            with patch.object(release, "release_state", return_value={"isDraft": True}):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    release.publish_release("v2.10.4", artifacts)
+                self.assertEqual(commands, ["upload", "download"])
+            commands.clear()
+            corrupt = False
+            with patch.object(release, "release_state", side_effect=[{"isDraft": True}, {"isDraft": False}]):
+                release.publish_release("v2.10.4", artifacts)
+                self.assertEqual(commands, ["upload", "download", "edit"])
+
+    def test_retry_promotes_only_the_tested_payloads(self):
+        from tools import release
+
+        tested = self.root / "tested"
+        tested.mkdir()
+        for target in build.TARGETS:
+            archive = self.write_archive(target)
+            shutil.copyfile(archive, tested / archive.name)
+
+        def download(args):
+            self.assertEqual(args[:4], ["gh", "release", "download", "v2.10.4"])
+            destination = Path(args[args.index("--dir") + 1])
+            shutil.copytree(self.root / "dist", destination, dirs_exist_ok=True)
+            (destination / release.CHECKSUMS).write_text("".join(
+                f"{release.checksum(destination / name)}  {name}\n" for name in release.ARCHIVES
+            ))
+
+        with patch.object(release, "run", side_effect=download), patch.object(
+            release, "release_state", return_value={"isDraft": False}
+        ), patch.object(release, "stage_images", return_value="staged"), patch.object(
+            release, "promote_images"
+        ) as promote:
+            args = ("image", "2.10.4", "v2.10.4", "stage", "commit", tested)
+            os.utime(self.root / "README.md", (1600000000, 1600000000))
+            for target in ("linux_arm64", "windows_arm64"):
+                rebuilt = self.write_archive(target)
+                self.assertNotEqual(rebuilt.read_bytes(), (tested / rebuilt.name).read_bytes())
+            release.publish(*args)
+            promote.assert_called_once()
+            promote.reset_mock()
+
+            for target in ("linux_arm64", "windows_arm64"):
+                with self.subTest(target=target):
+                    archive = self.write_archive(target, b"wrong version")
+                    with self.assertRaisesRegex(ValueError, "executable"):
+                        release.publish(*args)
+                    notice = self.root / "LICENSE"
+                    notice.write_bytes(b"changed")
+                    self.write_archive(target)
+                    shutil.copyfile(ROOT / "LICENSE", notice)
+                    with self.assertRaisesRegex(ValueError, "LICENSE"):
+                        release.publish(*args)
+                    archive.write_bytes(b"invalid")
+                    with self.assertRaises((tarfile.ReadError, zipfile.BadZipFile)):
+                        release.publish(*args)
+                    promote.assert_not_called()
+                    shutil.copyfile(tested / archive.name, archive)
+
 
 class ReleaseTests(unittest.TestCase):
     def test_release_verification_detects_a_missing_or_changed_archive(self):
@@ -152,37 +230,6 @@ class ReleaseTests(unittest.TestCase):
                     release.verify_archives(root)
                 archive.write_bytes(payload)
                 release.verify_archives(root)
-
-    def test_publish_verifies_draft_assets_before_editing_and_reuses_good_public_assets(self):
-        from tools import release
-
-        with tempfile.TemporaryDirectory() as tmp:
-            artifacts = Path(tmp)
-            (artifacts / "example.zip").write_bytes(b"archive")
-            commands = []
-
-            def run(args, **kwargs):
-                commands.append(args[2])
-                if args[2] == "download":
-                    destination = Path(args[args.index("--dir") + 1])
-                    (destination / "example.zip").write_bytes(payload)
-                    (destination / "checksums.txt").write_bytes((artifacts / "checksums.txt").read_bytes())
-
-            with patch.object(release, "ARCHIVES", ("example.zip",)), patch.object(release, "run", side_effect=run):
-                payload = b"wrong"
-                with patch.object(release, "release_state", return_value={"isDraft": True}):
-                    with self.assertRaisesRegex(ValueError, "checksum"):
-                        release.publish_release("v2.10.4", artifacts)
-                    self.assertEqual(commands, ["upload", "download"])
-                commands.clear()
-                payload = b"archive"
-                with patch.object(release, "release_state", side_effect=[{"isDraft": True}, {"isDraft": False}]):
-                    release.publish_release("v2.10.4", artifacts)
-                    self.assertEqual(commands, ["upload", "download", "edit"])
-                commands.clear()
-                with patch.object(release, "release_state", return_value={"isDraft": False}):
-                    release.publish_release("v2.10.4", artifacts)
-                    self.assertEqual(commands, ["download"])
 
     def test_image_aliases_each_compare_against_their_current_version(self):
         from tools import release
