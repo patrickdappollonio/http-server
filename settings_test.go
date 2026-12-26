@@ -909,6 +909,63 @@ func settingsNameJourneys(t *testing.T, bin string) {
 			want:    []string{file, "pasword", "password"},
 			absent:  []string{"hunter2-fake"},
 		},
+		{
+			name:    "a misspelled setting without a value",
+			content: "username: bobfake\npasword:\n",
+			want:    []string{file, "line 2", "\"pasword\"", "\"password\""},
+			absent:  []string{"bobfake"},
+		},
+		{
+			name:    "a setting that does not exist without a value",
+			content: "title: fine\nunheard-of: ~\n",
+			want:    []string{file, "unknown setting", "line 2"},
+		},
+		{
+			name:    "a misspelled setting with an empty mapping",
+			content: "pasword: {}\n",
+			want:    []string{file, "line 1", "\"pasword\"", "\"password\""},
+		},
+		{
+			name:    "a name with a dot",
+			content: "title.text: fine\n",
+			want:    []string{file, "line 1", "\"title.text\""},
+		},
+		{
+			name:    "a secret setting with a dot",
+			content: "title: fine\npassword.x: hunter2-fake\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a missing space after each colon",
+			content: "{username:bobfake, password:hunter2-fake}\n",
+			want:    []string{file, "line 1", "\"username\"", "\"password\"", "colon and a space"},
+			absent:  []string{"bobfake", "hunter2-fake"},
+		},
+		{
+			name:    "a missing space after one colon",
+			content: "{username: bobfake,\npassword:hunter2-fake}\n",
+			want:    []string{file, "line 2", "\"password\"", "colon and a space"},
+			absent:  []string{"bobfake", "hunter2-fake"},
+		},
+		{
+			name:    "a missing colon",
+			content: "{username: bobfake, password, correct-fake}\n",
+			want:    []string{file, "unknown setting", "line 1"},
+			absent:  []string{"bobfake", "correct-fake"},
+		},
+		{
+			name:    "an equals sign instead of a colon",
+			content: "title: fine\npassword=hunter2-fake:\n",
+			want:    []string{file, "line 2", "\"password\"", "colon and a space"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a value run into the name of a secret setting",
+			content: "title: fine\npasswordhunter-fake: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter-fake"},
+		},
 	}
 
 	for _, tt := range unknown {
