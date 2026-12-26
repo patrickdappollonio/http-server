@@ -316,6 +316,7 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a flag and its value in one argument", []string{"--password hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
 		{"a value run into the flag", []string{"--passwordhunter-fake"}, []string{"unknown flag"}},
 		{"a value run into a misspelled flag", []string{"--paswordhunter-fake"}, []string{"unknown flag"}},
+		{"a value run into a shortened flag", []string{"--passwdhunter-fake"}, []string{"unknown flag"}},
 		{"a value that is not a number", []string{"--port=hunter2-fake"}, []string{"\"--port\"", "whole number"}},
 		{"a value that is not true or false", []string{"--gzip=hunter2-fake"}, []string{"\"--gzip\"", "true or false"}},
 		{"a value that is not a list", []string{"--force-download-extensions", "hunter2-fake\""}, []string{"\"--force-download-extensions\""}},
