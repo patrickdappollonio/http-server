@@ -159,6 +159,12 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?key=",
 		},
 		{
+			name:         "captured value used as the whole destination drops the token even for a path on this site",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/account&key=" + token + "&token=" + token,
+			wantLocation: "/account?key=",
+		},
+		{
 			name:         "captured backslashes stay on the site and keep the token",
 			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
 			target:       "/s/%5C%5Cother.example?key=" + token + "&token=" + token,
@@ -332,6 +338,10 @@ func TestRuleSendingTokenOffSiteStopsStartup(t *testing.T) {
 		{
 			name:  "captured for this site",
 			rules: "/go?token=:t /new?token=:t temporary",
+		},
+		{
+			name:  "captured for this site by a rule with a backslash after its slash",
+			rules: `/go?token=:t /\files.example/x?token=:t temporary`,
 		},
 		{
 			name:  "fixed token value matched for another site",
