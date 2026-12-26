@@ -56,7 +56,7 @@ func run() error {
 
 		// Bind viper settings against the root command
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			return bindCobraAndViper(cmd)
+			return bindCobraAndViper(cmd, &srv)
 		},
 
 		// Execute the server
@@ -176,7 +176,7 @@ var bindingAliases = map[string][]string{
 }
 
 // binds the cobra command flags against the viper configuration
-func bindCobraAndViper(rootCommand *cobra.Command) error {
+func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	v := viper.New()
 
 	// Attempt to read settings from a config file from multiple
