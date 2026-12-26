@@ -45,8 +45,14 @@ test "access filters the filesystem spelling and hard links to private entries" 
         std.os.link("$root/.http-server-test", "$root/README.md")?
         let c = Config { path: root.clone() }
         assert server_get(c, "/README.md").status == 404
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("README.md", "$root/alias.txt")?
+            std.sys.Fs.symlink("missing", "$root/dangling.txt")?
+        }
         let page = server_get(c, "/")
-        assert page.status == 200 && !(std.text.from_utf8(page.bytes) ?? "").contains("README.md")
+        let body = std.text.from_utf8_lossy(page.bytes)
+        assert page.status == 200 && !body.contains("README.md")
+        assert !body.contains("alias.txt") && !body.contains("dangling.txt")
         if std.sys.Fs.exists("$root/.HTTP-SERVER-TEST")? {
             assert server_get(c, "/.HTTP-SERVER-TEST").status == 404
         } else {
@@ -205,6 +211,11 @@ test "access logs file and Markdown permission failures only on the server" {
                 assert !std.text.from_utf8_lossy(reply.bytes).contains(file)
                 let log = std.sys.Stdio.CaptureControl.stdout_text()?
                 assert log.contains("open") && log.contains(name) && log.contains("Permission denied")
+                if name == "blocked.txt" {
+                    std.sys.Fs.symlink(name, disk_join(root, "ordinary-link.txt"))?
+                    let listing = server_get(c, "/")
+                    assert listing.status == 200 && std.text.from_utf8_lossy(listing.bytes).contains("ordinary-link.txt")
+                }
                 if name == "README.md" {
                     std.sys.Stdio.CaptureControl.clear_stdout()
                     assert server_get(c, "/").status == 500
@@ -231,5 +242,110 @@ test "access requires a regular settings descriptor matching the inspected file"
         std.sys.Fs.make_dir_all("folder")?
         let directory = std.sys.Fs.open("folder", .ReadNonBlock)?
         assert (try read_private(mut c, "settings", move directory, .None)).is_err()
+    }
+}
+
+test "access skips only the selected stylesheet configured by basename" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("sub")?
+            std.sys.write_text("theme.css", "selected")?
+            std.sys.write_text("sub/theme.css", "different")?
+            let options = ParsedOptions {}
+            let args: Vec<str> = ["--custom-css-file=theme.css", "--force-download-extensions=css"]
+            assert parse_options(mut options, option_flags(), args).is_ok()
+            let selected = server_get(options.config, "/theme.css")
+            assert selected.status == 200 && !selected.headers.contains("attachment")
+            let other = server_get(options.config, "/sub/theme.css")
+            assert other.status == 200 && other.headers.contains("attachment")
+        }
+    }
+}
+
+test "access reports an inaccessible parent of a configured error page" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("custom-page")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        let folder = disk_join(root, "errors")
+        let file = disk_join(folder, "404.html")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(file, "missing")?
+        let c = Config { path: root.clone(), custom_404: file.clone(), custom_404_code: 200 }
+        assert server_get(c, "/missing").status == 200
+        let handle = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move handle)
+        std.os.fchmod(handle.raw_fd(), 0)?
+        defer std.os.fchmod(handle.raw_fd(), 448) ?? ()
+        if (try std.sys.Fs.stat(file)).is_ok() { return }
+        provide { std.sys.Stdio.Capture } {
+            let reply = server_get(c, "/missing")
+            assert reply.status == 500 && !std.text.from_utf8_lossy(reply.bytes).contains(folder)
+            let log = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert log.contains("custom page") && log.contains(std.text.fmt_quoted(file)) && log.contains("Permission denied")
+        }
+    }
+}
+
+priv layer DisappearingEntry: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        std.sys.Fs.remove(disk_join(dir, "gone.txt"))?
+        entries
+    }
+    ..
+}
+
+test "access logs a vanished listing entry without declaring the directory missing" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all("site")?
+            std.sys.write_text("site/gone.txt", "fixture")?
+            provide { DisappearingEntry } {
+                let reply = server_get(Config { path: "site" }, "/")
+                assert reply.status == 500 && !std.text.from_utf8_lossy(reply.bytes).contains("gone.txt")
+                let log = std.sys.Stdio.CaptureControl.stdout_text()?
+                assert log.contains("read directory") && log.contains("gone.txt") && log.contains("No such file")
+            }
+        }
+    }
+}
+
+priv layer ReplacedListing: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if disk_name(path) == "README.md" {
+            let parent = std.path.parent(path) ?? fail std.sys.io(.Invalid, path)
+            if std.sys.Fs.exists("$parent-new")? {
+                std.sys.Fs.rename(parent, "$parent-old")?
+                std.sys.Fs.rename("$parent-new", parent)?
+            }
+        }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "access rejects a replacement directory during symlinked README resolution" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("listing-switch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        for name in ["posts", "posts-new"] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            std.sys.write_text("$root/$name/content.txt", "$name content")?
+            std.sys.Fs.symlink("content.txt", "$root/$name/README.md")?
+        }
+        let c = Config { path: root.clone() }
+        let original = server_get(c, "/posts/")
+        assert std.text.from_utf8_lossy(original.bytes).contains("posts content")
+        provide { ReplacedListing, std.sys.Stdio.Capture } {
+            let reply = server_get(c, "/posts/")
+            assert std.sys.Fs.exists("$root/posts-old")?
+            assert !std.text.from_utf8_lossy(reply.bytes).contains("posts-new content")
+            assert reply.status == 500
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("posts")
+        }
     }
 }

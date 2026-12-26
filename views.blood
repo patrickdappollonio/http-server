@@ -63,6 +63,10 @@ priv fn listing_zone(tz: str) -> time.TimeZone needs { std.sys.Fs } {
 
 priv fn page_failure(operation: str, path: str, kind: std.sys.IoKind) -> Page {
     if kind is .NotFound { return listing_text(404, "404 not found") }
+    page_io_failure(operation, path, kind)
+}
+
+priv fn page_io_failure(operation: str, path: str, kind: std.sys.IoKind) -> Page {
     let page = listing_text(500, "unable to $operation -- see application logs for more information")
     page.diagnostic = access_diagnostic(operation, path, kind)
     page
@@ -73,27 +77,17 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
     let dir = open_checked(c, root, disk, stat) catch {
         std.sys.IoError { kind, .. } => return .Err(page_failure("open directory", disk, kind)),
     }
-    let entries = read_entries(move dir, disk) catch {
-        std.sys.IoError { kind, path } => return .Err(page_failure("read directory", path, kind)),
+    let entries = read_entries(c, root, move dir, disk) catch {
+        std.sys.IoError { kind, path } => return .Err(page_io_failure("read directory", path, kind)),
     }
     let files: Vec<ListingEntry> = []
     for entry in entries {
         let path = disk_join(disk, entry.name)
         let meta = entry.stat
         if meta.kind is .Other { continue }
-        let source = PageSource { path: path.clone(), stat: meta }
-        if meta.kind is .Symlink {
-            let .Some(resolved) = served_path(c, path) else { continue }
-            let target = std.sys.Fs.stat(resolved) catch {
-                std.sys.IoError { kind, .. } => return .Err(page_failure("stat file", path, kind)),
-            }
-            let fd = open_checked(c, root, resolved, target) catch {
-                std.sys.IoError { kind: .NotFound, .. } => continue,
-                std.sys.IoError { kind, .. } => return .Err(page_failure("open file", path, kind)),
-            }
-            std.sys.close_quiet(move fd)
-            source = PageSource { path: resolved, stat: target }
-        }
+        let source = if meta.kind is .Symlink {
+            entry.target.clone() ?? continue
+        } else { PageSource { path: path.clone(), stat: meta } }
         let hidden = private_input(c, source.stat) catch {
             std.sys.IoError { kind, .. } => return .Err(page_failure("check file", path, kind)),
         }
@@ -110,6 +104,10 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
             modified: meta.modified,
         })
     }
+    let current = std.sys.Fs.stat(disk) catch {
+        std.sys.IoError { kind, .. } => return .Err(page_io_failure("check directory", disk, kind)),
+    }
+    if current.file_id() != stat.file_id() { return .Err(page_io_failure("check directory", disk, .Invalid)) }
     files.sort_by { a, b =>
         if a.directory != b.directory { b.directory.cmp(a.directory) }
         else { a.sort_key.cmp(b.sort_key) }
