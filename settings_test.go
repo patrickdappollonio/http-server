@@ -281,6 +281,7 @@ func TestSettings(t *testing.T) {
 	t.Run("file", func(t *testing.T) { settingsFileJourneys(t, bin) })
 	t.Run("values", func(t *testing.T) { settingsValueJourneys(t, bin) })
 	t.Run("names", func(t *testing.T) { settingsNameJourneys(t, bin) })
+	t.Run("list", func(t *testing.T) { settingsListJourneys(t, bin) })
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -297,6 +298,117 @@ func settingsToken(t *testing.T) string {
 	}
 
 	return token
+}
+
+// settingsListJourneys covers the extensions to download rather than display,
+// written as a list in the settings file and as comma separated text anywhere.
+func settingsListJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	site := map[string]string{
+		"photo.jpg":  "fake photo",
+		"app.min.js": "fake script",
+		"notes.pdf":  "fake notes",
+	}
+
+	with := func(files map[string]string) map[string]string {
+		all := map[string]string{}
+		for k, v := range site {
+			all[k] = v
+		}
+
+		for k, v := range files {
+			all[k] = v
+		}
+
+		return all
+	}
+
+	downloads := func(t *testing.T, s *settingsServer, path string) bool {
+		t.Helper()
+
+		got := s.get(t, path, "", "", "")
+		if got.Status != http.StatusOK {
+			t.Fatalf("expected status 200 for %s, got %d", path, got.Status)
+		}
+
+		return strings.HasPrefix(got.Header.Get("Content-Disposition"), "attachment")
+	}
+
+	// expect checks which of the three files are offered as downloads
+	expect := func(t *testing.T, s *settingsServer, jpg, js, pdf bool) {
+		t.Helper()
+		s.serving(t)
+
+		for path, want := range map[string]bool{"/photo.jpg": jpg, "/app.min.js": js, "/notes.pdf": pdf} {
+			if got := downloads(t, s, path); got != want {
+				t.Errorf("expected %s to be a download: %v, got %v", path, want, got)
+			}
+		}
+	}
+
+	t.Run("a list in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions:\n  - jpg\n  - min.js\n"})}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("a one line list in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: [pdf, .jpg]\n"})}.start(t, bin)
+
+		expect(t, s, true, false, true)
+	})
+
+	t.Run("a list holding a mapping stops startup naming the setting", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "force-download-extensions: [{leaky: value}]\n"}}.start(t, bin)
+		out := s.refused(t)
+
+		settingsExpectContains(t, out, file, "force-download-extensions")
+		settingsExpectAbsent(t, out, "leaky")
+	})
+
+	// The comma forms have always worked
+	t.Run("comma separated text in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: jpg,min.js\n"})}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the command line", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Args: []string{"--force-download-extensions", "jpg,min.js"}}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("the command line flag repeated", func(t *testing.T) {
+		s := settingsRun{
+			Files: with(nil),
+			Args:  []string{"--force-download-extensions", "jpg", "--force-download-extensions", "min.js"},
+		}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the environment", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,min.js"}}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the prefixed environment variable", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Env: []string{"FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS=pdf,min.js"}}.start(t, bin)
+
+		expect(t, s, false, true, true)
+	})
+
+	t.Run("the command line wins over a list in the settings file", func(t *testing.T) {
+		s := settingsRun{
+			Files: with(map[string]string{file: "force-download-extensions: [jpg]\n"}),
+			Args:  []string{"--force-download-extensions", "pdf"},
+		}.start(t, bin)
+
+		expect(t, s, false, false, true)
+	})
 }
 
 // settingsNameJourneys covers setting names the program does not know, values
