@@ -136,3 +136,21 @@ test "up links escape URL delimiters and file icons prefer exact names and prefi
         assert page.body.contains("fab fa-python\"></i> Pipfile.lock")
     }
 }
+
+test "oversized Markdown tables fail only the affected page" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        std.sys.Fs.make_dir_all("site")?
+        let source = "|"
+        for _ in 0..512 { source.push("h|") }
+        source.push("\n|")
+        for _ in 0..512 { source.push("---|") }
+        source.push("\n")
+        for _ in 0..4096 { source.push("|x|\n") }
+        std.sys.write_text("site/README.md", source)?
+        std.sys.write_text("site/index.md", "Small page.")?
+        let c = Config { path: "site" }
+        assert render_page(c, "/", "site", "", false).status == 500
+        assert render_page(c, "/README.md", "site/README.md", "", true).status == 500
+        assert render_page(c, "/index.md", "site/index.md", "", true).status == 200
+    }
+}

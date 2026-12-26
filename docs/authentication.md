@@ -7,13 +7,13 @@
 
 ### Basic authentication
 
-Set both `--username` and `--password` to require HTTP Basic authentication. You can mix sources, for example by setting `username` in `.http-server.yaml` and `FILE_SERVER_PASSWORD` in the environment. Command-line flags take precedence over environment variables, which take precedence over the file. If only one credential has a value after applying these overrides, the server exits before listening.
+Set both `--username` and `--password` to require HTTP Basic authentication. You can mix sources, for example by setting `username` in `.http-server.yaml` and `FILE_SERVER_PASSWORD` in the environment. Command-line flags take precedence over environment variables, which take precedence over the file. Leave both credentials unset or empty to disable Basic authentication. If only one credential has a value after applying these overrides, the server exits before listening.
 
 Basic authentication sends credentials in a form that anyone who can read the HTTP traffic can recover. Use HTTPS to protect them in transit.
 
 ### JWT authentication
 
-Set `--jwt-key` to the shared signing key for HS256 JSON Web Tokens. Send the token in the `Authorization: Bearer <token>` header or in the `token` query parameter. The server uses the header value first when both are supplied.
+Set `--jwt-key` to the shared signing key for HS256 JSON Web Tokens. Send the token in the `Authorization: Bearer <token>` header or in the `token` query parameter. The server uses the header value first when both are supplied. Leave the key unset or empty to disable JWT authentication.
 
 The server verifies the signature and checks the `exp` and `nbf` claims when supplied. With `--ensure-unexpired-jwt`, a token must also include numeric `exp` (expiration) and `iat` (issued at) claims. The expiration must be in the future and the issue time must be at or before the current time. The optional `nbf` (not before) claim delays when the token becomes valid. These values are seconds since the Unix epoch.
 

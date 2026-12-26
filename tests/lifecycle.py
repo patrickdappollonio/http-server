@@ -1,5 +1,6 @@
 import argparse
 import http.client
+import os
 import random
 import socket
 import subprocess
@@ -76,6 +77,7 @@ def check_sigterm_drain(process, port, body):
         if process.poll() is not None:
             raise RuntimeError(f"server exited with status {process.returncode} while the download was paused")
 
+        process.terminate()
         offset = PREFIX_SIZE
         while offset < len(body):
             client.settimeout(seconds_left(deadline))
@@ -107,8 +109,22 @@ def run(binary, root):
         try:
             try:
                 wait_for_server(process, port)
+                if socket.has_ipv6:
+                    with socket.socket(socket.AF_INET6) as probe:
+                        try:
+                            probe.bind(("::1", 0))
+                        except OSError:
+                            pass
+                        else:
+                            connection = http.client.HTTPConnection("::1", port, timeout=NETWORK_TIMEOUT)
+                            try:
+                                connection.request("GET", "/_/health")
+                                assert connection.getresponse().read() == b"OK"
+                            finally:
+                                connection.close()
                 check_other_clients(port, body)
-                check_sigterm_drain(process, port, body)
+                if os.name != "nt":
+                    check_sigterm_drain(process, port, body)
             finally:
                 stop_server(process)
         except (OSError, RuntimeError, http.client.HTTPException, subprocess.TimeoutExpired) as error:

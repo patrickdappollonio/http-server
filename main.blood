@@ -1,7 +1,13 @@
 namespace fileserver
 
+priv fn server_error(port: u64, action: str, kind: std.sys.IoKind) -> str {
+    if action == "bind" { return "unable to start server: listen tcp :$port: bind: ${std.text.lower(kind.message())}" }
+    "unable to $action: ${kind.message()}"
+}
+
 priv fn launch() -> Result<(), str>
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+        std.sys.Random, std.sys.Threads, std.sys.Process, std.os.Libc } {
     let config = match configure() {
         .Ok(.Some(c)) => c,
         .Ok(.None) => return .Ok(()),
@@ -11,19 +17,44 @@ priv fn launch() -> Result<(), str>
         .Err(error) => return .Err("unable to load redirections file: $error"),
         .Ok(items) => items,
     }
-    log_line(startup(config, rules.len()))
-    if config.gzip {
-        std.sys.Stdio.eprintln("${log_timestamp()} Gzip enabled for all requests")
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { kind, .. } => return .Err(server_error(config.port, "watch signals", kind)),
     }
-    log_line("Starting server...")
-    serve(config, rules) catch {
-        std.sys.IoError { kind, .. } => return .Err("unable to start server: listen tcp :${config.port}: bind: ${std.text.lower(kind.message())}"),
+    defer std.sys.Signals.close(move signals) ?? ()
+    let queue = std.sync.Channel.new<LogEntry>(256)
+    let log = Log { sink: queue.sink(), dropped: std.sync.Shared.new_atomic<u64>(0) }
+    let writer = Writer { queue, dropped: log.dropped.share() }
+    let thread = match std.sys.Thread.spawn(move writer, std.sys.Thread.Options {}, { move input => write_logs(move input) }) {
+        .Ok(thread) => thread,
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, error: cause } = move error
+            close_writer(move arg)
+            release_log(move log)
+            return .Err(server_error(config.port, "start log writer", cause.kind))
+        },
+    }
+    let deadline: u64 = 0
+    defer {
+        release_log(move log)
+        if deadline == 0 { deadline = std.sys.Clock.now() + DRAIN_NS }
+        await_thread(move thread, deadline)
+    }
+    provide { QueuedOutput(log.sink, log.dropped) } {
+        log_line(startup(config, rules.len()))
+        if config.gzip { std.sys.Stdio.eprintln("${log_timestamp()} Gzip enabled for all requests") }
+        log_line("Starting server...")
+    }
+    let unfinished = serve(config, rules, log, signals, mut deadline) catch {
+        std.sys.IoError { kind, path } => return .Err(server_error(config.port, path, kind)),
+    }
+    if unfinished == 0 {
+        provide { QueuedOutput(log.sink, log.dropped) } { log_line("Server closed. Bye!") }
     }
     .Ok(())
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
         if launch() is .Err(error) {
             std.sys.Stdio.eprintln("Error: $error")
             return 1

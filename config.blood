@@ -7,21 +7,24 @@ priv fn config_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } 
     .Some(stat.kind)
 }
 
-priv enum ConfigSetting {
-    Scalar(str),
-    Extensions(Vec<str>),
+priv struct ConfigFile {
+    path: str,
+    doc: yaml.Doc,
+    nodes: Map<str, yaml.NodeId>,
 }
 
-priv fn config_settings(mut c: Config) -> Result<Map<str, ConfigSetting>, str> needs { std.sys.Fs } {
+priv fn config_settings(mut c: Config) -> Result<Option<ConfigFile>, str> needs { std.sys.Fs } {
     let extensions: Vec<str> = [".json", ".toml", ".yaml", ".yml", ".properties", ".props", ".prop", ".hcl", ".tfvars", ".dotenv", ".env", ".ini", ""]
     for suffix in extensions {
         let file = ".http-server$suffix"
         let stat = std.sys.Fs.lstat(file) catch {
             std.sys.IoError { kind: .NotFound, .. } => continue,
-            std.sys.IoError { .. } => return .Err("unable to inspect configuration file $file"),
+            std.sys.IoError { kind, .. } => return .Err("unable to inspect configuration file $file: $kind"),
         }
         let target = if stat.kind == .Symlink {
-            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? return .Err("unable to resolve configuration file $file")
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) catch {
+                std.sys.IoError { kind, .. } => return .Err("unable to resolve configuration file $file: $kind"),
+            }
         } else { stat }
         if target.kind == .Dir { continue }
         if target.kind != .File { return .Err("expected a regular configuration file $file") }
@@ -29,15 +32,17 @@ priv fn config_settings(mut c: Config) -> Result<Map<str, ConfigSetting>, str> n
             let fd = std.sys.Fs.open(file, .ReadNonBlock)?
             read_private(mut c, file, move fd, target.file_id())?
         } catch {
-            std.sys.IoError { kind, .. } => return .Err("unable to read configuration file $file: ${kind.message()}"),
+            std.sys.IoError { kind, .. } => return .Err("unable to read configuration file $file: $kind"),
         }
-        let contents = std.text.from_utf8(bytes) ?? return .Err("unable to read configuration file $file")
-        return match config_yaml(contents) {
-            .Ok(settings) => .Ok(settings),
+        let contents = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => return .Err("unable to read configuration file $file: invalid UTF-8"),
+        }
+        return match config_yaml(file, contents) {
+            .Ok(settings) => .Ok(.Some(settings)),
             .Err(reason) => .Err("invalid configuration file $file: $reason"),
         }
     }
-    .Ok(Map.new())
+    .Ok(.None)
 }
 
 @derive(Copy)
@@ -89,7 +94,9 @@ priv fn config_nodes(doc: yaml.Doc, root: yaml.NodeId) -> Result<Map<str, yaml.N
             child = doc.next_child(source, node)
             let .Some(key_id) = doc.resolve(key) else { return .Err("invalid YAML key alias") }
             let name = std.text.ascii_lower_str(doc.as_str(key_id) ?? return .Err("expected scalar setting names"))
-            if !keys.insert(name.clone()) { return .Err("duplicate setting") }
+            if !keys.insert(name.clone()) {
+                return .Err("duplicate setting at mapping entry ${keys.len() + 1}")
+            }
             let .Some(id) = doc.resolve(node) else { return .Err("invalid YAML alias in server configuration") }
             if name == "<<" && config_merge_key(doc, key_id) {
                 pending.push(.Source(id))
@@ -101,51 +108,84 @@ priv fn config_nodes(doc: yaml.Doc, root: yaml.NodeId) -> Result<Map<str, yaml.N
     .Ok(move nodes)
 }
 
-priv fn config_yaml(contents: str) -> Result<Map<str, ConfigSetting>, str> {
-    let settings = Map.new<str, ConfigSetting>()
+priv fn config_yaml(file: str, contents: str) -> Result<ConfigFile, str> {
     let options = yaml.Options { allow_duplicate_keys: false, validate_aliases: true }
-    let doc = yaml.parse_with(contents, options) catch {
-        yaml.Error { kind: .MultipleDocuments, offset, .. } => {
-            yaml.parse_with(contents[0..offset].clone(), options) ?? return .Err("malformed YAML")
+    let doc = yaml.parse_all_with(contents, options) catch {
+        yaml.Error { kind, line, col, .. } => {
+            let reason = if kind == .DuplicateKey { "duplicate setting" } else { "malformed YAML ($kind)" }
+            return .Err("$reason at line $line, column $col")
         },
-        yaml.Error { kind: .DuplicateKey, .. } => return .Err("duplicate setting"),
-        yaml.Error { .. } => return .Err("malformed YAML"),
     }
-    let .Some(root) = doc.root_id() else { return .Ok(settings) }
-    if doc.kind(root) != .Map { return .Err("expected a YAML mapping") }
-    let nodes = config_nodes(doc, root)?
-    for name in nodes.keys_view() {
-        let id = nodes.get(name) ?? continue
-        if name == "username" || name == "password" || name == "jwt-key" {
-            if doc.is_null(id) || (doc.as_str(id) ?? "").is_empty() {
-                return .Err("expected a nonempty scalar for $name")
-            }
-        }
-        if doc.is_null(id) { continue }
-        if name == "force-download-extensions" && doc.kind(id) == .Seq {
-            let extensions: Vec<str> = []
-            let next = doc.first_child(id)
-            while next is .Some(item) {
-                next = doc.next_child(id, item)
-                let .Some(target) = doc.resolve(item) else { continue }
-                if !doc.is_null(target) && doc.as_str(target) is .Some(ext) { extensions.push(ext) }
-            }
-            settings.insert(name.clone(), .Extensions(extensions))
-        } else {
-            settings.insert(name.clone(), .Scalar(config_value(doc, id)))
-        }
-    }
-    .Ok(move settings)
+    let nodes = if doc.root_id() is .Some(root) {
+        if doc.kind(root) != .Map { return .Err("expected a YAML mapping") }
+        config_nodes(doc, root)?
+    } else { Map.new<str, yaml.NodeId>() }
+    .Ok(ConfigFile { path: file.clone(), doc: move doc, nodes: move nodes })
 }
 
-priv fn config_value(doc: yaml.Doc, id: yaml.NodeId) -> str {
-    if doc.as_bool(id) is .Some(b) { return "$b" }
-    let value = doc.as_str(id) ?? ""
-    if doc.scalar_style(id) == .Plain && option_integer(value) is .Ok(n) { return "$n" }
-    if doc.as_i64(id) is .Some(n) { return "$n" }
-    if doc.as_f64(id) is .Some(f) {
-        if std.f64.trunc(f) == f { return std.text.fmt_f64_fixed(f, 0) }
-        return "$f"
+priv fn config_tag(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let .Some(tag) = doc.tag(id) else { return "" }
+    std.text.from_utf8_slice(tag) ?? ""
+}
+
+priv fn config_extensions(doc: yaml.Doc, id: yaml.NodeId) -> Result<Vec<str>, str> {
+    let extensions: Vec<str> = []
+    let next = doc.first_child(id)
+    let expected = "a sequence of strings"
+    let sequence_tag = config_tag(doc, id)
+    if !sequence_tag.is_empty() && sequence_tag != "!" && sequence_tag != "tag:yaml.org,2002:seq" {
+        return .Err(expected)
     }
-    value
+    while next is .Some(item) {
+        next = doc.next_child(id, item)
+        let target = doc.resolve(item) ?? return .Err(expected)
+        let ext = doc.as_str(target) ?? return .Err(expected)
+        let tag = config_tag(doc, target)
+        if tag.is_empty() {
+            if doc.is_null(target) || doc.as_bool(target).is_some() || doc.as_f64(target).is_some() {
+                return .Err(expected)
+            }
+            if doc.scalar_style(target) == .Plain {
+                let n = option_integer(ext)
+                if n.is_ok() || n.err() == .Some("value out of range") { return .Err(expected) }
+            }
+        } else if tag != "tag:yaml.org,2002:str" && tag != "!" {
+            return .Err(expected)
+        }
+        extensions.push(ext)
+    }
+    .Ok(move extensions)
+}
+
+priv fn config_value(doc: yaml.Doc, id: yaml.NodeId, kind: str) -> Option<str> {
+    if doc.is_null(id) { return .None }
+    let value = doc.as_str(id) ?? return .None
+    let tag = config_tag(doc, id)
+    if !tag.is_empty() {
+        let accepted = match tag {
+            "!" | "tag:yaml.org,2002:str" => kind == "string" || kind == "strings",
+            "tag:yaml.org,2002:bool" => kind.is_empty() || kind == "string",
+            "tag:yaml.org,2002:int" => kind == "int" || kind == "string",
+            "tag:yaml.org,2002:float" => kind == "string",
+            "tag:yaml.org,2002:binary" => {
+                if kind != "string" { return .None }
+                let encoded = value.replace("\n", "").replace("\r", "")
+                let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? return .None
+                return .Some(std.text.from_utf8(bytes) ?? return .None)
+            },
+            _ => false,
+        }
+        if !accepted { return .None }
+    }
+    if doc.as_bool(id) is .Some(b) { return .Some("$b") }
+    if doc.scalar_style(id) == .Plain && (tag.is_empty() || tag == "tag:yaml.org,2002:int") {
+        if option_integer(value) is .Ok(n) { return .Some("$n") }
+    }
+    if doc.as_i64(id) is .Some(n) { return .Some("$n") }
+    if doc.as_f64(id) is .Some(f) {
+        if std.f64.trunc(f) == f { return .Some(std.text.fmt_f64_fixed(f, 0)) }
+        return .Some("$f")
+    }
+    if !tag.is_empty() && tag != "!" && tag != "tag:yaml.org,2002:str" { return .None }
+    .Some(value)
 }

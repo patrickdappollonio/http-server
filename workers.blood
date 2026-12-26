@@ -1,0 +1,210 @@
+namespace fileserver
+
+priv const WORKERS: u64 = 4
+priv const MAX_JOBS: u64 = 128
+
+priv linear struct Transfer {
+    files: Vec<std.os.Fd>
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    body_start: u64 = 0
+    body_end: u64 = 0
+    size: u64 = 0
+    close: bool = false
+    sections: Vec<Section> = []
+    current: u64 = 0
+    offset: u64 = 0
+    gzip: bool = false
+    chunked: bool = false
+    started: u64 = 0
+    summary: str = ""
+    failed: bool = false
+}
+
+priv fn transfer() -> Transfer {
+    Transfer { files: Vec.new_linear<std.os.Fd>(), tx: std.bytes.Bytes.new() }
+}
+
+priv fn finish_transfer(move response: Transfer) needs { std.sys.Fs } {
+    let Transfer { files, .. } = move response
+    close_files(move files)
+}
+
+priv fn close_files(move files: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for file in move files { std.sys.Fs.close(move file) ?? () }
+}
+
+priv fn prepare_reply(mut response: Transfer, r: Request, move reply: Reply) needs { std.sys.Clock } {
+    response.gzip = reply.gzip && !reply.sections.is_empty()
+    if response.gzip && r.proto == "HTTP/1.0" { response.close = true }
+    response.chunked = write_reply(reply, std.sys.Clock.wall(), r, response.close, mut response.tx)
+    if r.method == "HEAD" || reply.status == 204 || reply.status == 304 { return }
+    if !reply.bytes.is_empty() {
+        let suffix: u64 = if !response.chunked { 0 } else if reply.sections.is_empty() { 7 } else { 2 }
+        response.body_end = response.tx.len() - suffix
+        response.body_start = response.body_end - reply.bytes.len()
+    }
+    response.sections = move reply.sections
+}
+
+priv fn prepare_section(mut response: Transfer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let section = response.sections[response.current]
+    let data = std.bytes.Bytes.new()
+    if response.offset == 0 { data.push_str(section.prefix) }
+    let size = std.num.min(section.length - response.offset, FILE_CHUNK)
+    response.body_start = 0
+    if size > 0 {
+        let files = response.files.view_linear()
+        let start = section.start + response.offset
+        if response.gzip {
+            let member = gzip_member(files[0], start, size)?
+            if response.chunked {
+                data.push_str("${std.text.fmt_hex_u64(member.len(), 0)}\r\n")
+                response.body_start = data.len()
+            }
+            data.push_bytes(member)
+        } else {
+            read_section(files[0], start, size, mut data)?
+        }
+        response.offset += size
+    }
+    if response.offset == section.length {
+        response.current += 1
+        response.offset = 0
+    }
+    response.body_end = data.len()
+    if response.chunked {
+        data.push_str("\r\n")
+        if response.current == response.sections.len() { data.push_str("0\r\n\r\n") }
+    }
+    response.tx = move data
+}
+
+priv fn prepare_response(c: Config, rules: Vec<Rule>, r: Request, mut response: Transfer)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let reply = route(c, rules, r, mut response.files)
+    if reply.status == 500 { log_line("[ERROR] prepare response: HTTP 500 before sending headers") }
+    response.summary = "${r.method} \"${r.path}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
+    prepare_reply(mut response, r, move reply)
+}
+
+priv linear struct Job {
+    token: u64
+    request: Option<Request>
+    response: Transfer
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn discard_job(move job: Job) needs { std.sys.Fs } {
+    let Job { response, cancelled, .. } = move job
+    std.sync.Shared.release_atomic(move cancelled)
+    finish_transfer(move response)
+}
+
+priv layer CancellableReads(cancelled: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if (cancelled.with { flag => flag.load(.Relaxed) }) { fail std.sys.io_of(std.os.ECANCELED, "") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv linear struct Worker {
+    config: Config
+    rules: Vec<Rule>
+    jobs: std.sync.Receiver<Job>
+    results: std.sync.Sink<Job>
+    wake: std.sys.Waker
+    log: Log
+}
+
+priv fn release_worker(move worker: Worker) {
+    let Worker { jobs, results, wake, log, .. } = move worker
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+    std.sys.Waker.release(move wake)
+    release_log(move log)
+}
+
+priv fn worker_loop(move worker: Worker) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    defer release_worker(move worker)
+    provide { QueuedOutput(worker.log.sink, worker.log.dropped) } {
+        loop {
+            let job = worker.jobs.recv() ?? break
+            if !(job.cancelled.with { flag => flag.load(.Relaxed) }) {
+                provide { CancellableReads(job.cancelled) } {
+                    if job.request is .Some(r) {
+                        prepare_response(worker.config, worker.rules, r, mut job.response)
+                        job.request = .None
+                    } else {
+                        prepare_section(mut job.response) catch {
+                            std.sys.IoError { kind, .. } => {
+                                log_line("[ERROR] read file: ${kind.message()} after ${job.response.size} bytes")
+                                job.response.failed = true
+                            },
+                        }
+                    }
+                }
+            }
+            if job.response.failed || job.response.current >= job.response.sections.len() {
+                close_files(std.mem.replace(mut job.response.files, Vec.new_linear<std.os.Fd>()))
+            }
+            match worker.results.send(move job) {
+                .Ok(()) => worker.wake.wake(),
+                .Err(.Closed { item }) => { discard_job(move item); break },
+                .Err(.Full { item }) => { discard_job(move item); break },
+            }
+        }
+    }
+}
+
+priv fn start_workers(c: Config, rules: Vec<Rule>, log: Log, wake: std.sys.Waker,
+    jobs: std.sync.Channel<Job>, results: std.sync.Channel<Job>, mut workers: Vec<std.sys.Thread<()>>)
+    needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    for _ in 0..WORKERS {
+        let worker = Worker {
+            config: c.clone(), rules: rules.clone(), jobs: jobs.with_receiver { input => input.share() }
+            results: results.sink(), wake: wake.share(), log: share_log(log)
+        }
+        match std.sys.Thread.spawn(move worker, std.sys.Thread.Options {}, { move input => worker_loop(move input) }) {
+            .Ok(thread) => workers.push_linear(move thread),
+            .Err(error) => {
+                let std.sys.Thread.SpawnError { arg, error: cause } = move error
+                release_worker(move arg)
+                fail operation("start worker", cause.kind)
+            },
+        }
+    }
+}
+
+priv fn serve(c: Config, rules: Vec<Rule>, log: Log, signals: std.sys.SignalWatcher, mut deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random,
+        std.sys.Process, std.sys.Threads, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail operation("open poller", kind),
+    }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let wake = poller.waker(std.sys.WAKE_TOKEN) catch {
+        std.sys.IoError { kind, .. } => fail operation("open worker notifications", kind),
+    }
+    defer std.sys.Waker.release(move wake)
+    let jobs = std.sync.Channel.new<Job>(MAX_JOBS)
+    defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+    let results = std.sync.Channel.new<Job>(MAX_JOBS)
+    defer std.sync.Channel.close_drain(move results) { move item => discard_job(move item) }
+    let workers = Vec.new_linear<std.sys.Thread<()>>()
+    defer {
+        jobs.close()
+        results.close()
+        if deadline == 0 { deadline = std.sys.Clock.now() + DRAIN_NS }
+        for thread in move workers { await_thread(move thread, deadline) }
+    }
+    start_workers(c, rules, log, wake, jobs, results, mut workers)?
+    let unfinished = provide { QueuedOutput(log.sink, log.dropped) } {
+        run_loop(c, rules, signals, jobs, results, mut poller, mut deadline)?
+    }
+    if unfinished != 0 {
+        warn_unfinished(unfinished, deadline, log)
+    }
+    unfinished
+}

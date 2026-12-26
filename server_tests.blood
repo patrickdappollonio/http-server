@@ -246,27 +246,33 @@ test "large HEAD responses omit chunked framing and bodies" {
 
 test "HTTP/1.0 headers for streamed gzip files use connection close" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, FakeSocket, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("legacy")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text("$root/big.txt", std.text.repeat("data", 70000))?
         let c = Config { path: root.clone(), gzip: true, etag_max_size: 5 }
-        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move peer)
-        let client = Client {
-            socket: move socket
-            token: std.sys.Token { raw: 1 }
-            files: Vec.new_linear<std.os.Fd>()
-            rx: std.bytes.Bytes.new()
-            tx: std.bytes.Bytes.new()
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for client in move peers { close_client(move client) }
         }
+        let client = fake_client(10)
+        defer close_client(move client)
         client.rx.push_str("GET /big.txt HTTP/1.0\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n")
-        prepare_request(c, [], mut client)
-        let headers = std.text.from_utf8_lossy(client.tx.view_of())
+        prepare_request(c, [], jobs, mut clients, mut client)
+        let job = match jobs.try_recv() {
+            .Ok(job) => job,
+            .Err(_) => fail NotFound {},
+        }
+        defer discard_job(move job)
+        let .Some(r) = job.request else { fail NotFound {} }
+        prepare_response(c, [], r, mut job.response)
+        let headers = std.text.from_utf8_lossy(job.response.tx.view_of())
         assert headers.starts_with("HTTP/1.0 200 OK") && headers.contains("Content-Encoding: gzip")
-        assert client.close && !headers.contains("Transfer-Encoding:") && !headers.contains("Content-Length:")
-        close_client(move client)
+        assert job.response.close && !headers.contains("Transfer-Encoding:") && !headers.contains("Content-Length:")
     }
 }
