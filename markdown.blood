@@ -1,16 +1,31 @@
 namespace fileserver
 
+priv const MD_TABLE_PADDING_LIMIT: u64 = 16 * 1024 * 1024
+priv const MD_TABLE_PADDING_CELL: str = "<td></td>\n"
+
+pub enum MarkdownError {
+    TableTooLarge
+}
+
+priv enum MdQuote {
+    Plain
+    Callout
+    NestedCallout
+}
+
 priv struct MdDocument {
     priv out: str = ""
     priv ids: Map<str, u64> = Map.new()
     priv mermaid: bool = false
+    priv padding_left: u64 = MD_TABLE_PADDING_LIMIT
+    priv table_too_large: bool = false
     priv definitions: bool = false
     priv definition_depth: u64 = 0
     priv description: Option<MdDescription> = .None
     priv notes: MdFootnotes = MdFootnotes {}
 }
 
-pub fn markdown_html(source: str, assets: str) -> str {
+pub fn markdown_html(source: str, assets: str) -> str fails { MarkdownError } {
     let doc = MdDocument {}
     let stream = md.EventStream.new(.Gfm)
     let notes = if source.contains("[^") && source.contains("]:") {
@@ -21,6 +36,7 @@ pub fn markdown_html(source: str, assets: str) -> str {
         let _ = md_blocks(mut doc, mut stream, source, 0)
         []
     }
+    if doc.table_too_large { fail .TableTooLarge }
     if doc.mermaid {
         doc.out.push("<script src=\"${md_escape(assets)}mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>")
     }
@@ -102,6 +118,19 @@ priv fn md_column(mut out: str, tag: str, align: md.Align) {
 }
 
 priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], columns: [md.TableColumn], start: u64) {
+    let cells: Vec<md.Span> = []
+    let row_start = start
+    while row_start < text.len {
+        let end = std.bytes.find_byte(text, row_start, text.len, '\n')
+        md.split_table_row(text[row_start..end], mut cells)
+        let missing = columns.len - std.num.min(cells.len(), columns.len)
+        if missing > doc.padding_left / MD_TABLE_PADDING_CELL.len() {
+            doc.table_too_large = true
+            return
+        }
+        doc.padding_left -= missing * MD_TABLE_PADDING_CELL.len()
+        row_start = end + 1
+    }
     doc.out.push("<table>\n<thead>\n<tr>\n")
     for column in columns {
         md_column(mut doc.out, "th", column.align)
@@ -109,25 +138,20 @@ priv fn md_table(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], column
         doc.out.push("</th>\n")
     }
     doc.out.push("</tr>\n</thead>\n")
-    let row_start = start
-    let cells: Vec<md.Span> = []
-    // The md renderer bounds synthesized cells to prevent quadratic growth on ragged tables.
-    let padding_budget = 1024 + text.len / 8
+    row_start = start
     if start < text.len { doc.out.push("<tbody>\n") }
     while row_start < text.len {
         let end = std.bytes.find_byte(text, row_start, text.len, '\n')
         let row = text[row_start..end]
         md.split_table_row(row, mut cells)
         doc.out.push("<tr>\n")
-        for i in 0..columns.len {
-            if i >= cells.len() {
-                if padding_budget == 0 { break }
-                padding_budget -= 1
-            }
+        let supplied = std.num.min(cells.len(), columns.len)
+        for i in 0..supplied {
             md_column(mut doc.out, "td", columns[i].align)
-            if i < cells.len() { md_inline(mut doc, mut parser, cells[i].slice(row), true) }
+            md_inline(mut doc, mut parser, cells[i].slice(row), true)
             doc.out.push("</td>\n")
         }
+        for _ in supplied..columns.len { doc.out.push(MD_TABLE_PADDING_CELL) }
         doc.out.push("</tr>\n")
         row_start = end + 1
     }
@@ -186,13 +210,19 @@ priv fn md_blocks(mut doc: MdDocument, mut stream: md.EventStream, source: str, 
 
 priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, source: str, note_end: u64) -> bool {
     let events = batch.events
-    let quotes: Vec<bool> = []
+    let quotes: Vec<MdQuote> = []
     let skip_marker = false
     for i in 0..events.len {
+        if doc.table_too_large { return false }
         let next = i + 1
         let follows = next < events.len && !(events[next] is .EndItem | .EndList { .. })
-        if doc.description is .Some(description) && doc.definition_depth < 64 && events[i] is .Code { .. } | .Raw { .. } {
-            if md_description_blocks(mut doc, mut parser, source, batch.sources[i], description) { continue }
+        if doc.description is .Some(description) && doc.definition_depth < 64 && events[i] is .Para { .. } | .Code { .. } | .Raw { .. } {
+            let span = batch.sources[i]
+            let start = span.start
+            if events[i] is .Para { .. } {
+                while start > 0 && !(source.byte(start - 1) is '\n' | '\r') { start -= 1 }
+            }
+            if md_description_blocks(mut doc, mut parser, source, md.Span { start, end: span.end }, description) { continue }
         }
         md_close_description(mut doc)
         if !(events[i] is .Para { .. }) { md_close_definitions(mut doc) }
@@ -216,15 +246,28 @@ priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, s
             .Quote { count } => {
                 for depth in 0..count {
                     let special = depth + 1 == count && md_admonition(mut doc.out, batch, i, source)
-                    quotes.push(special)
-                    if special { skip_marker = true }
-                    else { doc.out.push("<blockquote>\n") }
+                    if special {
+                        skip_marker = true
+                        if quotes.is_empty() {
+                            quotes.push(.Callout)
+                        } else {
+                            quotes.push(.NestedCallout)
+                            doc.out.push("<blockquote>\n")
+                        }
+                    } else {
+                        quotes.push(.Plain)
+                        doc.out.push("<blockquote>\n")
+                    }
                 }
             }
             .EndQuote { count } => {
                 for _ in 0..count {
-                    let special = quotes.pop() ?? false
-                    doc.out.push(if special { "</div>" } else { "</blockquote>\n" })
+                    let quote = quotes.pop() ?? .Plain
+                    doc.out.push(match quote {
+                        .Plain => "</blockquote>\n",
+                        .Callout => "</div>",
+                        .NestedCallout => "</blockquote>\n</div>",
+                    })
                 }
             }
             .Item { kind, position, task } => {
