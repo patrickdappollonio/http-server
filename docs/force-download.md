@@ -67,8 +67,7 @@ When a client requests a file, the server checks if the file's extension or full
 
 ## Limitations
 
-- **Markdown in directory listing**: When using the directory listing feature, Markdown files (like `README.md`) that are rendered as part of the page won't be affected by this flag, since they're processed before the file serving logic is applied.
-- **Direct markdown links**: If a user directly accesses a Markdown file and the directory listing is enabled, then Markdown files will not be force downloaded.
+- **Rendered Markdown**: Markdown files that [render as a page](directory-listing.md#markdown-support) won't be affected by this flag, in a directory listing or opened by their own address. Those are the README and index files, or every Markdown file with `--render-all-markdown`. Any other Markdown file follows this flag, and with `--disable-markdown` all of them do.
 - **Case sensitivity**: All matches are case-insensitive for consistency across different operating systems.
 
 ## Examples
