@@ -58,3 +58,13 @@ used in advertising or otherwise to promote the sale, use or other dealings in
 this Software without prior written authorization of the copyright holder.
 
 All trademarks and registered trademarks mentioned herein are the property of their respective owners.
+
+## Blood
+
+The server links Blood 0.0.23's standard library and packages. Their license,
+upstream notices, and Unicode license text are included in `licenses/blood/`.
+
+## musl
+
+The Linux server also links musl libc statically. The Linux packages include
+musl's copyright and license texts in `licenses/musl.txt`.
