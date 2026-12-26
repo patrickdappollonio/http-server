@@ -108,20 +108,27 @@ test "access checks resolved identities relative to the opened root" {
         let base = serving_root(c)?
         let path = disk_join(base, "posts")
         let file = disk_join(path, "README.md")
+        let folder = std.sys.Fs.stat(path)?
         let expected = std.sys.Fs.stat(file)?
         let fd = open_checked(c, base, file, expected)?
         defer std.sys.close_quiet(move fd)
         std.sys.Fs.rename(path, dir.join("old")?)?
         std.sys.Fs.make_dir_all(path)?
+        let url = "/posts/README.md"
+        let missing = checked_page(c, url, base, file, "", expected)
+        assert missing.status == 404 && missing.diagnostic.is_empty()
         std.sys.write_text(file, "replacement")?
-        let rejected = try {
-            let other = open_checked(c, base, file, expected)?
-            std.sys.close_quiet(move other)
-            false
-        } catch {
-            std.sys.IoError { .. } => true,
-        }
-        assert rejected
+        let page = checked_page(c, url, base, file, "", expected)
+        assert page.status == 500
+        assert page.body == "unable to open Markdown file -- see application logs for more information"
+        assert page.diagnostic.contains("open Markdown file ${std.text.fmt_quoted(file)}: Invalid argument")
+        let listing = checked_page(c, "/posts/", base, path, "", folder)
+        assert listing.status == 500 && !listing.body.contains(path)
+        assert listing.diagnostic.contains("open directory ${std.text.fmt_quoted(path)}: Invalid argument")
+        let .Some(id) = std.sys.Fs.stat(file)?.file_id() else { assert false; return }
+        c.private_inputs.push(PrivateInput { path: file.clone(), id })
+        let hidden = checked_page(c, url, base, file, "", expected)
+        assert hidden.status == 404 && hidden.diagnostic.is_empty()
         assert std.sys.Fs.read_regular_bounded_fd(fd, 32)?.to_str()? == "original"
     }
 }

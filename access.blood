@@ -180,11 +180,15 @@ priv fn open_checked(c: Config, root: str, disk: str, expected: std.sys.Stat) ->
     }
     errdefer std.sys.close_quiet(move fd)
     let stat = std.sys.Fs.stat_fd(fd)?
-    if stat.kind != expected.kind || stat.file_id() != expected.file_id() || private_input(c, stat)? {
-        fail std.sys.io(.NotFound, disk)
+    if private_input(c, stat)? { fail std.sys.io(.NotFound, disk) }
+    if stat.kind != expected.kind || stat.file_id() != expected.file_id() {
+        fail std.sys.io(.Invalid, disk)
     }
-    if std.sys.Fs.resolve(disk)? != disk || std.sys.Fs.stat(disk)?.file_id() != stat.file_id() {
-        fail std.sys.io(.NotFound, disk)
+    if std.sys.Fs.resolve(disk)? != disk { fail std.sys.io(.Invalid, disk) }
+    let current = std.sys.Fs.stat(disk)?
+    if current.file_id() != stat.file_id() {
+        if private_input(c, current)? { fail std.sys.io(.NotFound, disk) }
+        fail std.sys.io(.Invalid, disk)
     }
     fd
 }
