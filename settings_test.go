@@ -1563,17 +1563,29 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{
 			name:    "a repeated setting",
 			content: "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
-			line:    "line 3",
+			line:    "near line 3",
 		},
 		{
 			name:    "text instead of settings",
 			content: "password hunter2-fake\n",
-			line:    "line 1",
+			line:    "near line 1",
 		},
 		{
 			name:    "a list instead of settings",
 			content: "- hunter2-fake\n- bobfake\n",
-			line:    "line 1",
+			line:    "near line 1",
+		},
+		// The YAML library counts the lines of some mistakes from zero, so
+		// its number can be the line before the mistake
+		{
+			name:    "a list item on the third line, after the settings",
+			content: "title: fake\ncors: true\n- hunter2-fake\n",
+			line:    "near line 2",
+		},
+		{
+			name:    "a list left open on the second line",
+			content: "title: fake\nforce-download-extensions: [hunter2-fake\ncors: true\n",
+			line:    "near line 1",
 		},
 	}
 
@@ -1620,8 +1632,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		want    string
 	}{
 		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
-		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML at line"},
-		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML at line"},
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML near line 3"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML near line 2"},
 	}
 
 	for _, tt := range trailing {
