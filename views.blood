@@ -115,7 +115,9 @@ pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) ->
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(markdown_file, std.u64.MAX) ?? {
             return listing_text(500, "unable to generate markdown for current directory -- see application logs for more information")
         }
-        markdown = markdown_html(bytes.into_str_lossy(), assets)
+        markdown = markdown_html(bytes.into_str_lossy(), assets) ?? {
+            return listing_text(500, "markdown table output exceeds size limit -- see application logs for more information")
+        }
     }
     let body = listing_header(c, assets)
     if c.markdown_before_dir { listing_card(mut body, markdown) }
