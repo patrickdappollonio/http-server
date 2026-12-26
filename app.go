@@ -322,7 +322,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	flags := rootCommand.Flags()
 
 	known := knownSettings(flags)
-	problems := unknownSettings(contents, known, settingsFile)
+	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound
@@ -694,6 +694,33 @@ func unknownSettings(contents *yaml.Node, known []string, settingsFile string) [
 		}
 
 		problems = append(problems, errors.New(msg))
+	}
+
+	return problems
+}
+
+// repeatedSettings reports the settings written twice in the settings file in
+// different capitals. Names are read in any capitals, so one value would be lost.
+func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) []error {
+	var problems []error
+
+	spellings := map[string]string{}
+	for _, entry := range topLevelEntries(contents) {
+		written := entry.key.Value
+		name := strings.ToLower(written)
+
+		first, seen := spellings[name]
+		if !seen {
+			spellings[name] = written
+			continue
+		}
+
+		if first != written && slices.Contains(known, name) {
+			problems = append(problems, fmt.Errorf(
+				"the %q setting on line %d of the settings file %q is written more than once, in different capitals: keep only one",
+				name, entry.key.Line, settingsFile,
+			))
+		}
 	}
 
 	return problems
