@@ -150,7 +150,7 @@ func (r *admonitionHTMLRenderer) renderAdmonition(w util.BufWriter, _ []byte, no
 	n := node.(*Admonition)
 	if entering {
 		// open admonition wrapper
-		w.WriteString(`<div class="admonition admonition-` + n.AdmonitionType + `">`)
+		w.WriteString(`<div class="admonition admonition-` + escapeHTML(n.AdmonitionType) + `">`)
 		// title + icon
 		w.WriteString(`<p class="admonition-title">`)
 		w.WriteString(`<svg class="admonition-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">`)
@@ -170,13 +170,17 @@ func (r *admonitionHTMLRenderer) renderAdmonition(w util.BufWriter, _ []byte, no
 			w.WriteString(noteIconPath)
 		}
 		w.WriteString(`</svg>`)
-		w.WriteString(`<strong>` + uppercaseFirstCharacter(n.AdmonitionType) + `</strong>`)
+		w.WriteString(`<strong>` + escapeHTML(uppercaseFirstCharacter(n.AdmonitionType)) + `</strong>`)
 		w.WriteString(`</p>`)
 	} else {
 		// close admonition wrapper
 		w.WriteString(`</div>`)
 	}
 	return ast.WalkContinue, nil
+}
+
+func escapeHTML(s string) string {
+	return string(util.EscapeHTML([]byte(s)))
 }
 
 func uppercaseFirstCharacter(s string) string {

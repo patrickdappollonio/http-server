@@ -14,7 +14,6 @@ import (
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer"
-	"github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/util"
 	mermaid "go.abhg.dev/goldmark/mermaid"
 )
@@ -50,7 +49,6 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 			renderer.WithNodeRenderers(
 				util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
 			),
-			html.WithUnsafe(),
 		),
 	)
 

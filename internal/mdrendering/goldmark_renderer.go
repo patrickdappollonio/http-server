@@ -27,9 +27,8 @@ func (r *HTTPServerRendering) renderImageAlign(w util.BufWriter, source []byte, 
 	n := node.(*ast.Image)
 	w.WriteString("<img src=\"")
 
-	if r.Unsafe || !html.IsDangerousURL(n.Destination) {
-		u := util.URLEscape(n.Destination, true)
-
+	u := util.URLEscape(n.Destination, true)
+	if r.Unsafe || !html.IsDangerousURL(u) {
 		switch {
 		case bytes.HasSuffix(n.Destination, []byte(`#align-right`)):
 			w.Write(util.EscapeHTML(bytes.TrimSuffix(u, []byte(`#align-right`))))
