@@ -327,7 +327,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
-		if f.Name == usernameSetting {
+		if f.Name == usernameSetting && !usernameVariableSet(f) {
 			// The system can set USERNAME, so it doesn't make up for a mistake in the file
 			if _, _, _, err := fileSetting(v, f, settingsFile); err != nil {
 				problems = append(problems, err)
@@ -620,19 +620,21 @@ const (
 	ambientUsernameVar = "USERNAME"
 )
 
+// usernameVariableSet reports whether a variable other than USERNAME sets
+// the username, which only an operator does.
+func usernameVariableSet(username *pflag.Flag) bool {
+	return slices.ContainsFunc(settingEnvNames(username), func(name string) bool {
+		return name != ambientUsernameVar && os.Getenv(name) != ""
+	})
+}
+
 // ambientUsername reports whether the username would only come from the
 // USERNAME environment variable and no password goes with it. That is
 // the system's own variable and not a login the operator asked for, so
 // it is ignored. Every other way of setting a username is deliberate.
 func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
-	if os.Getenv(ambientUsernameVar) == "" {
+	if os.Getenv(ambientUsernameVar) == "" || usernameVariableSet(flags.Lookup(usernameSetting)) {
 		return false
-	}
-
-	for _, name := range settingEnvNames(flags.Lookup(usernameSetting)) {
-		if name != ambientUsernameVar && os.Getenv(name) != "" {
-			return false
-		}
 	}
 
 	if v.IsSet(usernameSetting) && v.GetString(usernameSetting) != "" {
