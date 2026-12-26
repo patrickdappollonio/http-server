@@ -280,6 +280,10 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
+		if f.Name == usernameSetting && ambientUsername(v, flags, settingsFile) {
+			return
+		}
+
 		value, source, found, err := lookupSetting(v, f, settingsFile)
 		if err != nil {
 			problems = append(problems, err)
@@ -320,6 +324,45 @@ func settingEnvNames(f *pflag.Flag) []string {
 	}
 
 	return names
+}
+
+const (
+	usernameSetting = "username"
+	passwordSetting = "password"
+
+	// ambientUsernameVar is set to the name of the logged in user by Windows
+	// and some Linux desktops, and also happens to be the environment
+	// variable of the username setting.
+	ambientUsernameVar = "USERNAME"
+)
+
+// ambientUsername reports whether the username would only come from the
+// USERNAME environment variable and no password goes with it. That is
+// the system's own variable and not a login the operator asked for, so
+// it is ignored. Every other way of setting a username is deliberate.
+func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
+	if os.Getenv(ambientUsernameVar) == "" {
+		return false
+	}
+
+	for _, name := range settingEnvNames(flags.Lookup(usernameSetting)) {
+		if name != ambientUsernameVar && os.Getenv(name) != "" {
+			return false
+		}
+	}
+
+	if v.IsSet(usernameSetting) && v.GetString(usernameSetting) != "" {
+		return false
+	}
+
+	password := flags.Lookup(passwordSetting)
+	if password.Changed {
+		return password.Value.String() == ""
+	}
+
+	value, _, _, _ := lookupSetting(v, password, settingsFile)
+
+	return value == ""
 }
 
 // unknownSettings reports the settings in the settings file that do not
