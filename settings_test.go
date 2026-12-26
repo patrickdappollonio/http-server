@@ -368,6 +368,28 @@ func settingsWordJourneys(t *testing.T, bin string) {
 			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want...)
 		})
 	}
+
+	// A shell asks for completions from whatever folder it is in, and they
+	// have nothing to do with the settings file there
+	completions := []struct {
+		name     string
+		args     []string
+		settings string
+		want     string
+	}{
+		{"the completion command next to a settings file", []string{"completion", "bash"}, "title: fake\n", "bash completion"},
+		{"the completion command next to a settings file that cannot be used", []string{"completion", "bash"}, "password hunter2-fake\n- fake\n", "bash completion"},
+		{"a completion request next to a settings file", []string{"__complete", "--pa"}, "title: fake\n", "--path"},
+		{"a completion request next to a settings file that cannot be used", []string{"__complete", "--pa"}, "unheard-of: fake\n", "--path"},
+	}
+
+	for _, tt := range completions {
+		t.Run(tt.name+" still ends without starting the server", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, NoPortFlag: true, Files: map[string]string{".http-server.yaml": tt.settings}}
+
+			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want)
+		})
+	}
 }
 
 // settingsFlagJourneys covers mistakes in the command line, which can hold
@@ -401,64 +423,22 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a value that is not a number", []string{"--port=hunter2-fake"}, []string{"\"--port\"", "whole number"}},
 		{"a value that is not true or false", []string{"--gzip=hunter2-fake"}, []string{"\"--gzip\"", "true or false"}},
 		{"a value that is not a list", []string{"--force-download-extensions", "hunter2-fake\""}, []string{"\"--force-download-extensions\""}},
-		{"a path prefix that swallows the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
-		{"a title that swallows the password flag", []string{"--title", "--password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
-		{"a list that swallows the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, []string{"\"--force-download-extensions\"", "\"--password\""}},
-		{"the short path flag that swallows a flag", []string{"-d", "--gzip"}, []string{"\"--path\"", "\"--gzip\""}},
-		{
-			"a password that swallows the short path flag",
-			[]string{"--username", "bobfake", "--password", "-d", "site-fake"},
-			[]string{"\"--password\"", "\"-d\"", "equals sign"},
-		},
-		{
-			"a password that swallows a short flag and its value",
-			[]string{"--username", "bobfake", "--password", "-p8080"},
-			[]string{"\"--password\"", "\"-p\""},
-		},
-		{
-			"a password that swallows the help flag",
-			[]string{"--username", "bobfake", "--password", "--help"},
-			[]string{"\"--password\"", "\"--help\""},
-		},
-		{
-			"a password that swallows the short help flag",
-			[]string{"--username", "bobfake", "--password", "-h"},
-			[]string{"\"--password\"", "\"-h\""},
-		},
-		{
-			"a password that swallows the version flag",
-			[]string{"--username", "bobfake", "--password", "--version"},
-			[]string{"\"--password\"", "\"--version\""},
-		},
-		{
-			"a password that swallows the short version flag",
-			[]string{"--username", "bobfake", "--password", "-v"},
-			[]string{"\"--password\"", "\"-v\""},
-		},
-		{
-			"a password that swallows a flag before it is given again",
-			[]string{"--username", "bobfake", "--password", "--gzip", "--password", "second-fake"},
-			[]string{"\"--password\"", "\"--gzip\""},
-		},
-		{
-			"a list that swallows a flag the second time it is given",
-			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
-			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
-		},
-		{
-			"a list with a later item that is a flag",
-			[]string{"--force-download-extensions", "jpg,--gzip"},
-			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
-		},
-		{"a title that swallows a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
-		{"a path prefix that swallows a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
-		{"a title that swallows a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
 		{"a setting without its dashes after the short path flag", []string{"-d", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
 		{"a setting without its dashes after the path flag", []string{"--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
 		{"a misspelled setting without its dashes after the path flag", []string{"--path", "pasword=hunter2-fake"}, []string{"path", "\"--password\""}},
 		{"a setting and a colon after the path flag", []string{"--path", "jwt-key: hunter2-fake"}, []string{"path", "\"--jwt-key\""}},
 		{"a setting joined to the short path flag", []string{"-dpassword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
 		{"a flag written with one dash that starts like the short path flag", []string{"-disable-etag"}, []string{"\"--disable-etag\"", "two dashes"}},
+		{
+			"a flag written with one dash that starts like the short path flag, before a folder",
+			[]string{"-disable-directory-listing", "--path", "."},
+			[]string{"\"--disable-directory-listing\"", "two dashes"},
+		},
+		{"a setting joined to the short path flag, before a folder", []string{"-dpassword=hunter2-fake", "--path", "."}, []string{"\"--password\"", "two dashes"}},
+		{"a setting without its dashes after the short path flag, before a folder", []string{"-d", "password=hunter2-fake", "-d", "."}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes joined to the path flag, before a folder", []string{"--path=password=hunter2-fake", "--path=."}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes after the path flag, after a folder", []string{"--path", ".", "--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting run into its value after the short path flag, before a folder", []string{"-d", "passwordhunter2-fake", "-d", "."}, []string{"path", "not shown"}},
 	}
 
 	for _, tt := range tests {
@@ -467,6 +447,150 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, tt.want...)
 			settingsExpectAbsent(t, out, "hunter", "\"assword", "assword=")
+		})
+	}
+
+	// A value after a space that starts with a dash may be the next flag, taken
+	// because the flag before it lost its value, so no part of it is printed.
+	login := []string{"--username", "bobfake", "--password"}
+
+	dashes := []struct {
+		name   string
+		args   []string
+		flag   string
+		absent []string
+	}{
+		{"a path prefix followed by the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, "--pathprefix", []string{"password"}},
+		{"a path prefix followed by a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, "--pathprefix", []string{"pasword"}},
+		{"a title followed by the password flag", []string{"--title", "--password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag and a colon", []string{"--title", "--password:hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag and its value in one argument", []string{"--title", "--password hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag run into its value", []string{"--title", "--passwordhunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a shortened password flag", []string{"--title", "--pass=hunter2-fake"}, "--title", []string{"pass"}},
+		{"a title followed by a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, "--title", []string{"pasword"}},
+		{"a title followed by a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a flag typed with a long dash", []string{"--title", "\u2013password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a flag typed with the longest dash", []string{"--title", "\u2014password=hunter2-fake"}, "--title", []string{"password"}},
+		{"the short path flag followed by a flag", []string{"-d", "--gzip"}, "--path", []string{"gzip"}},
+		{"a password followed by two dashes alone", append(login[:3:3], "--"), "--password", nil},
+		{"a password followed by the short path flag", append(login[:3:3], "-d", "site-fake"), "--password", []string{"\"-d\"", "site-fake"}},
+		{"a password followed by a short flag and its value", append(login[:3:3], "-p8080"), "--password", []string{"\"-p\"", "8080"}},
+		{"a password followed by the help flag", append(login[:3:3], "--help"), "--password", []string{"help"}},
+		{"a password followed by the short help flag", append(login[:3:3], "-h"), "--password", []string{"\"-h\""}},
+		{"a password followed by the version flag", append(login[:3:3], "--version"), "--password", []string{"version"}},
+		{"a password followed by the short version flag", append(login[:3:3], "-v"), "--password", []string{"\"-v\""}},
+		{
+			"a password followed by a flag before it is given again",
+			append(login[:3:3], "--gzip", "--password", "second-fake"),
+			"--password",
+			[]string{"gzip", "second-fake"},
+		},
+		{"a list followed by the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{
+			"a list followed by a flag the second time it is given",
+			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
+			"--force-download-extensions",
+			[]string{"gzip"},
+		},
+		{"a list with a flag after a comma", []string{"--force-download-extensions", "jpg,--gzip"}, "--force-download-extensions", []string{"gzip"}},
+		{"a list with a flag after a comma and a space", []string{"--force-download-extensions", "jpg, --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag after a space", []string{"--force-download-extensions", "jpg --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag after a quote", []string{"--force-download-extensions", "jpg,\"--password=hunter2-fake\""}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag typed with a long dash after a comma", []string{"--force-download-extensions", "jpg,\u2013password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a comma", []string{"--force-download-extensions=jpg,--gzip"}, "--force-download-extensions", []string{"gzip"}},
+		{"a list after an equals sign with a flag after a comma and a space", []string{"--force-download-extensions=jpg, --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a space", []string{"--force-download-extensions=jpg --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a quote", []string{"--force-download-extensions=jpg,\"--password=hunter2-fake\""}, "--force-download-extensions", []string{"password"}},
+	}
+
+	for _, tt := range dashes {
+		t.Run(tt.name+" stops startup naming only the flag it was given to", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\""+tt.flag+"\"", "equals sign")
+			settingsExpectAbsent(t, out, append([]string{"hunter"}, tt.absent...)...)
+		})
+	}
+
+	firsts := []struct {
+		name string
+		args []string
+	}{
+		{"after a space", []string{"--force-download-extensions", " --password=hunter2-fake"}},
+		{"after an equals sign and a space", []string{"--force-download-extensions= --password=hunter2-fake"}},
+		{"after a quote", []string{"--force-download-extensions", "\"--password=hunter2-fake\""}},
+	}
+
+	for _, tt := range firsts {
+		t.Run("a list whose first item is a flag "+tt.name+" stops startup without calling it a later item", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\"--force-download-extensions\"", "starts with a dash", "equals sign")
+			settingsExpectAbsent(t, out, "hunter", "password", "after the first")
+		})
+	}
+
+	// Every path in the command line is checked, also one that a later path replaces
+	folders := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the name of a setting after the short path flag, before a folder", []string{"-d", "disable-directory-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"disable-directory-listing\""}},
+		{
+			"a setting and its value after the path flag, before a folder",
+			[]string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
+			[]string{"\"--path\"", "\"disable-directory-listing: true\""},
+		},
+		{
+			"a flag joined to the path flag, before a folder",
+			[]string{"--path=--disable-directory-listing", "--path", "./site-fake"},
+			[]string{"\"--path\"", "\"--disable-directory-listing\""},
+		},
+		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"isable-listing\""}},
+		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\"", "\"./missing-fake\""}},
+		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\"", "\"./hello.txt\""}},
+	}
+
+	for _, tt := range folders {
+		t.Run(tt.name+" stops startup naming the flag and the path", func(t *testing.T) {
+			out := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/inside.txt": "inside the fake site"}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, append([]string{"not a directory"}, tt.want...)...)
+		})
+	}
+
+	// Command lines that look close to the mistakes above and are not one
+	starts := []struct {
+		name string
+		args []string
+		env  []string
+		path string
+		want string
+	}{
+		{"a true or false flag followed by another flag", []string{"--gzip", "--path", "./site-fake"}, nil, "/inside.txt", "inside the fake site"},
+		{"a good folder given twice, the last one served,", []string{"--path", "./other-fake", "-d", "./site-fake"}, nil, "/inside.txt", "inside the fake site"},
+		{
+			"a folder in the command line over a path in the environment that is not a folder",
+			[]string{"--path", "./site-fake"},
+			[]string{"FILE_SERVER_PATH=./missing-fake"},
+			"/inside.txt", "inside the fake site",
+		},
+		{"a value that starts with a dash after an equals sign", []string{"--title=-draft-"}, nil, "/", "<title>-draft-</title>"},
+	}
+
+	for _, tt := range starts {
+		t.Run(tt.name+" starts the server", func(t *testing.T) {
+			s := settingsRun{Args: tt.args, Env: tt.env, Files: map[string]string{
+				"site-fake/inside.txt": "inside the fake site",
+				"other-fake/other.txt": "inside the other fake site",
+			}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, tt.path, "", "", ""); got.Status != http.StatusOK || !strings.Contains(got.Body, tt.want) {
+				t.Errorf("GET %s = status %d and a body without %q:\n%s", tt.path, got.Status, tt.want, got.Body)
+			}
 		})
 	}
 }
@@ -636,6 +760,69 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, out, "path", "titles")
 	})
 
+	// A setting typed where a path goes can bring its secret along. Such a value
+	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
+	withheld := []struct {
+		name    string
+		run     settingsRun
+		setting string
+	}{
+		{"a path typed as a flag with a long dash", settingsRun{Args: []string{"--path=\u2013password=hunter2-fake"}}, "path"},
+		{"a path that is a setting run into its value", settingsRun{Args: []string{"-d", "passwordhunter2-fake"}}, "path"},
+		{"a path in capitals in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=Passwordhunter2-fake"}}, "path"},
+		{"a path in the settings file", settingsRun{Files: map[string]string{file: "path: JWT-hunter2-fake\n"}}, "path"},
+		{"a custom 404 page that does not exist", settingsRun{Args: []string{"--custom-404", "password=hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page that is a folder", settingsRun{
+			Args:  []string{"--custom-404", "PASS-hunter2-fake"},
+			Files: map[string]string{"PASS-hunter2-fake/": ""},
+		}, "custom-404"},
+		{"a custom 404 page inside a file", settingsRun{
+			Args:  []string{"--custom-404", "plain.txt/jwt-hunter2-fake"},
+			Files: map[string]string{"plain.txt": "fake text"},
+		}, "custom-404"},
+		{"a custom 404 page in the environment", settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page in the settings file", settingsRun{Files: map[string]string{file: "custom-404: hunter2-fake=1\n"}}, "custom-404"},
+		{"a stylesheet that does not exist", settingsRun{Args: []string{"--custom-css-file", "password=hunter2-fake"}}, "custom-css-file"},
+		{"a stylesheet outside the served folder", settingsRun{
+			Args:  []string{"--path", "site-fake", "--custom-css-file", "bypass-hunter2-fake.css"},
+			Files: map[string]string{"site-fake/": "", "bypass-hunter2-fake.css": "body {}"},
+		}, "custom-css-file"},
+		{"a served folder that leaves the stylesheet outside", settingsRun{
+			Args:  []string{"--path", "jwt=hunter2-fake", "--custom-css-file", "style.css"},
+			Files: map[string]string{"jwt=hunter2-fake/": "", "style.css": "body {}"},
+		}, "path"},
+		{"a path prefix", settingsRun{Args: []string{"--pathprefix", "password=hunter2-fake"}}, "pathprefix"},
+		{"a path prefix in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH_PREFIX=/jwt=hunter2-fake/"}}, "pathprefix"},
+		{"a path prefix in the settings file", settingsRun{Files: map[string]string{file: "pathprefix: /PassWord hunter2-fake/\n"}}, "pathprefix"},
+	}
+
+	for _, tt := range withheld {
+		t.Run(tt.name+" that may hold a secret stops startup without printing it", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\""+tt.setting+"\"", "not shown", "secret")
+			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
+	shown := []struct {
+		name  string
+		args  []string
+		value string
+	}{
+		{"a path with a space, close to the name of a setting", []string{"--path", "titles 2024"}, "titles 2024"},
+		{"a path with the name of a setting, a colon and a space", []string{"--path", "title: fake"}, "title: fake"},
+		{"a custom 404 page with a space", []string{"--custom-404", "missing page.html"}, "missing page.html"},
+		{"a stylesheet with a space", []string{"--custom-css-file", "my style.css"}, "my style.css"},
+		{"a path prefix with a space", []string{"--pathprefix", "/a b/"}, "/a b/"},
+	}
+
+	for _, tt := range shown {
+		t.Run(tt.name+" that cannot be used still shows", func(t *testing.T) {
+			settingsExpectContains(t, settingsRun{Args: tt.args}.start(t, bin).refused(t), tt.value)
+		})
+	}
+
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
 		s := settingsRun{
 			Files: map[string]string{"title=fake/page.txt": "fake page"},
@@ -741,13 +928,12 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	t.Run("a password may start with a dash", func(t *testing.T) {
-		s := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin)
-		s.serving(t)
+	// A flag that lost its own value takes the next flag as one, so the two can't be told apart
+	t.Run("a password after a space that starts with a dash stops startup without printing it", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin).refused(t)
 
-		if got := s.get(t, "/hello.txt", "bobfake", "--hunter2-fake", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 with the login, got %d", got.Status)
-		}
+		settingsExpectContains(t, out, "\"--password\"", "equals sign")
+		settingsExpectAbsent(t, out, "hunter2-fake")
 	})
 
 	// Nothing can go missing between a flag and a value joined by an equals sign
@@ -1433,17 +1619,35 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{
 			name:    "a repeated setting",
 			content: "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
-			line:    "line 3",
+			line:    "reported line 3",
 		},
 		{
 			name:    "text instead of settings",
 			content: "password hunter2-fake\n",
-			line:    "line 1",
+			line:    "reported line 1",
 		},
 		{
 			name:    "a list instead of settings",
 			content: "- hunter2-fake\n- bobfake\n",
-			line:    "line 1",
+			line:    "reported line 1",
+		},
+		// The YAML library counts the lines of some mistakes from zero, so
+		// its number can be the line before the mistake
+		{
+			name:    "a list item on the third line, after the settings",
+			content: "title: fake\ncors: true\n- hunter2-fake\n",
+			line:    "reported line 2",
+		},
+		{
+			name:    "a list left open on the second line",
+			content: "title: fake\nforce-download-extensions: [hunter2-fake\ncors: true\n",
+			line:    "reported line 1",
+		},
+		// The library gives the end of the file here, far from the mistake
+		{
+			name:    "a quote left open on the first line",
+			content: "title: \"fake\ncors: true\ngzip: true\nport: 5000\n",
+			line:    "reported line 5",
 		},
 	}
 
@@ -1453,7 +1657,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 			out := s.refused(t)
 
 			settingsExpectContains(t, out, file, tt.line)
-			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...")
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...", "near line", "after it")
 		})
 	}
 
@@ -1490,8 +1694,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		want    string
 	}{
 		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
-		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML at line"},
-		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML at line"},
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML: the parser reported line 3"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML: the parser reported line 2"},
 	}
 
 	for _, tt := range trailing {
