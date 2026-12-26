@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"unicode"
 
 	"github.com/go-playground/validator/v10"
@@ -80,6 +82,13 @@ func (v *ValidationError) Error() string {
 		return fmt.Sprintf("Parameter %q is invalid: %s", v.Field, humanMsg)
 	}
 
+	switch v.Field {
+	case "path", "pathprefix", "custom-css-file":
+		if text, ok := v.Value.(string); ok && MayHoldSecret(text) {
+			return fmt.Sprintf("Parameter %q is invalid: %s %s", v.Field, humanMsg, shown(v.Field, text))
+		}
+	}
+
 	return fmt.Sprintf(
 		"Parameter %q is invalid: %s (current value: \"%v\")",
 		v.Field, humanMsg, v.Value,
@@ -110,4 +119,22 @@ func isSecretField(name string) bool {
 	f, ok := reflect.TypeOf(Server{}).FieldByName(name)
 
 	return ok && f.Tag.Get("secret") == "true"
+}
+
+// MayHoldSecret reports whether a value given where a path goes can be a
+// mistyped setting with its secret, which keeps it out of startup messages.
+func MayHoldSecret(value string) bool {
+	lower := strings.ToLower(value)
+
+	return strings.Contains(value, "=") || strings.Contains(lower, "pass") || strings.Contains(lower, "jwt")
+}
+
+// shown returns the value of a setting that takes a path, quoted for a startup
+// message, or a note in its place when the value may hold a secret.
+func shown(setting, value string) string {
+	if MayHoldSecret(value) {
+		return fmt.Sprintf("(the %q value is not shown because it may hold a secret: it has an equals sign, \"pass\" or \"jwt\")", setting)
+	}
+
+	return strconv.Quote(value)
 }

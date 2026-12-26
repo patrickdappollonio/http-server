@@ -585,7 +585,7 @@ func pathMistake(flags *pflag.FlagSet, path string) error {
 		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", "-"+short, "--"+guess)
 	}
 
-	if guess := intendedSetting(path, known); guess != "" && strings.ContainsAny(path, settingSeparators) {
+	if guess := intendedSetting(path, known); guess != "" && strings.ContainsAny(path, settingSeparators) && server.MayHoldSecret(path) {
 		return fmt.Errorf("the path to serve is not a directory, and is not shown because it reads as the %q setting with a value: a setting is written as a flag, as in %q", guess, "--"+guess)
 	}
 
