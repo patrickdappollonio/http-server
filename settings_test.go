@@ -1601,29 +1601,35 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{
 			name:    "a repeated setting",
 			content: "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
-			line:    "near line 3",
+			line:    "reported line 3",
 		},
 		{
 			name:    "text instead of settings",
 			content: "password hunter2-fake\n",
-			line:    "near line 1",
+			line:    "reported line 1",
 		},
 		{
 			name:    "a list instead of settings",
 			content: "- hunter2-fake\n- bobfake\n",
-			line:    "near line 1",
+			line:    "reported line 1",
 		},
 		// The YAML library counts the lines of some mistakes from zero, so
 		// its number can be the line before the mistake
 		{
 			name:    "a list item on the third line, after the settings",
 			content: "title: fake\ncors: true\n- hunter2-fake\n",
-			line:    "near line 2",
+			line:    "reported line 2",
 		},
 		{
 			name:    "a list left open on the second line",
 			content: "title: fake\nforce-download-extensions: [hunter2-fake\ncors: true\n",
-			line:    "near line 1",
+			line:    "reported line 1",
+		},
+		// The library gives the end of the file here, far from the mistake
+		{
+			name:    "a quote left open on the first line",
+			content: "title: \"fake\ncors: true\ngzip: true\nport: 5000\n",
+			line:    "reported line 5",
 		},
 	}
 
@@ -1633,7 +1639,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 			out := s.refused(t)
 
 			settingsExpectContains(t, out, file, tt.line)
-			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...")
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...", "near line", "after it")
 		})
 	}
 
@@ -1670,8 +1676,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		want    string
 	}{
 		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
-		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML near line 3"},
-		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML near line 2"},
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML: the parser reported line 3"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML: the parser reported line 2"},
 	}
 
 	for _, tt := range trailing {
