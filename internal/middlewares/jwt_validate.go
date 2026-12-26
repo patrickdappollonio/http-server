@@ -29,8 +29,22 @@ const TokenParam = "token"
 // RequestTokens returns every JWT token r carries: the one in its
 // Authorization header and the value of each of its token parameters.
 func RequestTokens(r *http.Request) *Tokens {
+	candidates := []string{bearerToken(r)}
+
+	// r.URL.Query reads nothing from a query with more parameters than its limit.
+	for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
+		if !IsTokenParam(pair) {
+			continue
+		}
+
+		_, value, _ := strings.Cut(pair, "=")
+		if value, err := url.QueryUnescape(value); err == nil {
+			candidates = append(candidates, value)
+		}
+	}
+
 	tokens := &Tokens{}
-	for _, token := range append([]string{bearerToken(r)}, r.URL.Query()[TokenParam]...) {
+	for _, token := range candidates {
 		if token = strings.TrimSpace(token); token != "" {
 			tokens.values = append(tokens.values, token)
 		}
