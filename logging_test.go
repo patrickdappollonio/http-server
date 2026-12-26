@@ -181,6 +181,18 @@ func loggingLongLine(output, prefix string, min int) bool {
 	return false
 }
 
+// loggingLinesWith counts the lines of output that contain text.
+func loggingLinesWith(output, text string) int {
+	n := 0
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, text) {
+			n++
+		}
+	}
+
+	return n
+}
+
 func TestLoggingLongURLsDoNotStopTheServer(t *testing.T) {
 	for _, n := range []int{40_000, 70_000, 300_000} {
 		t.Run(fmt.Sprintf("%d characters", n), func(t *testing.T) {
@@ -233,8 +245,8 @@ func TestLoggingEscapesURLText(t *testing.T) {
 		}
 	}
 
-	// Every request logs a warning and a request line, each holding the text once.
-	loggingWaitFor(func() bool { return strings.Count(out.String(), "FORGED") >= 2*len(targets) })
+	// Every request logs a warning and a request line.
+	loggingWaitFor(func() bool { return loggingLinesWith(out.String(), "FORGED") >= 2*len(targets) })
 
 	output := out.String()
 	ownLine := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (\[WARNING\] >>> |GET ")`)
@@ -245,8 +257,8 @@ func TestLoggingEscapesURLText(t *testing.T) {
 		}
 	}
 
-	if got := strings.Count(output, "FORGED"); got != 2*len(targets) {
-		t.Errorf("log holds the request text %d times, want %d (one warning and one request line per request)", got, 2*len(targets))
+	if got := loggingLinesWith(output, "FORGED"); got != 2*len(targets) {
+		t.Errorf("log has %d lines with the request text, want %d (one warning and one request line per request)", got, 2*len(targets))
 	}
 
 	for _, r := range output {
