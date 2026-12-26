@@ -653,6 +653,32 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 		}
 	})
 
+	shapes := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"a list", settingsRun{Files: map[string]string{file: "username: [bobfake]\n"}}},
+		{"a mapping", settingsRun{Files: map[string]string{file: "username: {bobfake: true}\n"}}},
+		{"a list and a password", settingsRun{Files: map[string]string{file: "username: [bobfake]\npassword: hunter2-fake\n"}}},
+		{"a mapping and a password from a flag", settingsRun{
+			Files: map[string]string{file: "username: {bobfake: true}\n"},
+			Args:  []string{"--password", "hunter2-fake"},
+		}},
+		{"a list and a JWT key", settingsRun{Files: map[string]string{file: "username: [bobfake]\njwt-key: " + settingsJWTKey + "\n"}}},
+	}
+
+	for _, tt := range shapes {
+		t.Run("next to a username in the settings file that is "+tt.name+" startup stops", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake"}, run.Env...)
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "\"username\"", "single value")
+			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
+
 	// With a password it is a login, as the README documents
 	passwords := []struct {
 		name string
