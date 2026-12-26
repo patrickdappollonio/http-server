@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +20,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"go.uber.org/automaxprocs/maxprocs"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -191,10 +191,10 @@ var bindingAliases = map[string][]string{
 var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 
 // readSettingsFile loads the settings file from the working directory
-// into v and returns its absolute path, or an empty path if there is no
-// settings file. A file that exists but cannot be used is an error, and
-// the error never quotes the file's contents.
-func readSettingsFile(v *viper.Viper) (string, error) {
+// into v and returns its absolute path and its contents, or an empty path if
+// there is no settings file. A file that exists but cannot be used is an
+// error, and the error never quotes the file's contents.
+func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
 	for _, ext := range viper.SupportedExts {
@@ -215,35 +215,42 @@ func readSettingsFile(v *viper.Viper) (string, error) {
 
 		info, err := os.Stat(name)
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("settings file %q is a link to a file that does not exist", path)
+			return "", nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 		}
 
 		if err != nil {
-			return "", fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+			return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 		}
 
 		// Reading a pipe or a device would wait for data that may never come
 		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("settings file %q is not a regular file", path)
+			return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
 		}
 
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+			return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 		}
 
-		if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+		var contents yaml.Node
+
+		err = v.ReadConfig(bytes.NewReader(data))
+		if err == nil {
+			err = yaml.Unmarshal(data, &contents)
+		}
+
+		if err != nil {
 			if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
-				return "", fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
+				return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
 			}
 
-			return "", fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+			return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
 		}
 
-		return path, nil
+		return path, &contents, nil
 	}
 
-	return "", nil
+	return "", nil, nil
 }
 
 // withoutPath drops the operation and path a file system error carries,
@@ -264,7 +271,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	// Settings files are always parsed as YAML, whatever their extension
 	v.SetConfigType("yaml")
 
-	settingsFile, err := readSettingsFile(v)
+	settingsFile, contents, err := readSettingsFile(v)
 	if err != nil {
 		return err
 	}
@@ -274,7 +281,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	flags := rootCommand.Flags()
 
 	known := knownSettings(flags)
-	problems := unknownSettings(v, known, settingsFile)
+	problems := unknownSettings(contents, known, settingsFile)
 
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound
@@ -531,17 +538,29 @@ func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) 
 
 // unknownSettings reports the settings in the settings file that do not
 // match any flag, suggesting the closest flag when there is an obvious one.
-func unknownSettings(v *viper.Viper, known []string, settingsFile string) []error {
+func unknownSettings(contents *yaml.Node, known []string, settingsFile string) []error {
 	var problems []error
 
-	names := slices.Sorted(maps.Keys(v.AllSettings()))
-	for _, name := range names {
-		if slices.Contains(known, name) {
+	for _, entry := range topLevelEntries(contents) {
+		name := entry.key.Value
+		if slices.Contains(known, strings.ToLower(name)) {
 			continue
 		}
 
-		msg := fmt.Sprintf("unknown setting %q in the settings file %q", name, settingsFile)
-		if guess := closestSetting(name, known); guess != "" {
+		// A missing colon turns a value into a name without a value of its own
+		printable := printableName(name)
+		if entry.value.ShortTag() == "!!null" && closestSetting(name, known) == "" {
+			printable = false
+		}
+
+		where := fmt.Sprintf("on line %d of the settings file %q", entry.key.Line, settingsFile)
+
+		msg := fmt.Sprintf("unknown setting %q %s", name, where)
+		if !printable {
+			msg = fmt.Sprintf("unknown setting %s, not shown because it may include a value (separate them with a colon and a space)", where)
+		}
+
+		if guess := intendedSetting(name, known); guess != "" {
 			msg += fmt.Sprintf(": did you mean %q?", guess)
 		}
 
@@ -549,6 +568,48 @@ func unknownSettings(v *viper.Viper, known []string, settingsFile string) []erro
 	}
 
 	return problems
+}
+
+// settingsEntry is a name in the settings file and what was written for it.
+type settingsEntry struct {
+	key, value *yaml.Node
+}
+
+// topLevelEntries lists the entries at the top level of a settings file,
+// including those merged into it with "<<".
+func topLevelEntries(n *yaml.Node) []settingsEntry {
+	if n == nil {
+		return nil
+	}
+
+	var entries []settingsEntry
+
+	switch n.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range n.Content {
+			entries = append(entries, topLevelEntries(child)...)
+		}
+
+	case yaml.AliasNode:
+		return topLevelEntries(n.Alias)
+
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			key, value := n.Content[i], n.Content[i+1]
+			if key.Kind == yaml.AliasNode {
+				key = key.Alias
+			}
+
+			if key.ShortTag() == "!!merge" {
+				entries = append(entries, topLevelEntries(value)...)
+				continue
+			}
+
+			entries = append(entries, settingsEntry{key, value})
+		}
+	}
+
+	return entries
 }
 
 // closestSetting returns the known setting that name is most likely a
