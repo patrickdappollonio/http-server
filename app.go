@@ -1,13 +1,13 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
@@ -39,12 +39,6 @@ func run() error {
 		logger.Printf("Unable to set max procs: %s -- will continue without setting them", err)
 		undoFn()
 	}
-
-	// Create a piped reader/writer for logging
-	// then intercept logging statements as they
-	// come to prepend dates
-	pr, pw := io.Pipe()
-	go sendPipeToLogger(logger, pr)
 
 	// Create the root command
 	rootCmd := &cobra.Command{
@@ -88,17 +82,17 @@ func run() error {
 		},
 	}
 
-	// Customize writer inside the command
-	rootCmd.SetOut(pw)
+	// Prepend dates to everything the command and the server print
+	rootCmd.SetOut(&lineLogger{logger: logger})
 
-	// Configure a custom help command to avoid writing to the customized pipe
+	// Configure a custom help command to avoid writing to the customized writer
 	originalHelp := rootCmd.HelpFunc()
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
 		cmd.SetOut(os.Stdout)
 		originalHelp(cmd, args)
 	})
 
-	// Configure a custom usage command to avoid writing to the customized pipe
+	// Configure a custom usage command to avoid writing to the customized writer
 	origUsage := rootCmd.UsageFunc()
 	rootCmd.SetUsageFunc(func(cmd *cobra.Command) error {
 		cmd.SetOut(os.Stdout)
@@ -137,25 +131,29 @@ func run() error {
 	return rootCmd.Execute()
 }
 
-// sendPipeToLogger reads from the pipe and sends the output to the logger.
-// Lines have no length limit, so no log line is ever refused.
-func sendPipeToLogger(logger *log.Logger, pipe io.Reader) {
-	reader := bufio.NewReader(pipe)
+// lineLogger sends each line written to it, of any length, to a logger.
+// A finished line has reached the logger's output when Write returns.
+type lineLogger struct {
+	logger *log.Logger
 
-	// Print every new line to the logger
+	mu      sync.Mutex
+	pending []byte // start of a line whose end is not written yet
+}
+
+func (l *lineLogger) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.pending = append(l.pending, p...)
+
 	for {
-		line, err := reader.ReadString('\n')
-		if line != "" {
-			logger.Println(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"))
+		line, rest, found := bytes.Cut(l.pending, []byte("\n"))
+		if !found {
+			return len(p), nil
 		}
 
-		if err != nil {
-			if err != io.EOF {
-				logger.Println("Error writing pipe:", err)
-			}
-
-			return
-		}
+		l.logger.Println(string(bytes.TrimSuffix(line, []byte("\r"))))
+		l.pending = rest
 	}
 }
 

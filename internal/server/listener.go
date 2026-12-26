@@ -38,6 +38,9 @@ func (s *Server) ListenAndServe() error {
 	// Closed once the stop request is logged, so the farewell comes after it
 	stopLogged := make(chan struct{})
 
+	// Closed once the farewell is logged, the last line of a normal stop
+	farewellLogged := make(chan struct{})
+
 	// Start the server asynchronously
 	go func() {
 		fmt.Fprintln(s.LogOutput, "Starting server...")
@@ -47,6 +50,7 @@ func (s *Server) ListenAndServe() error {
 			} else {
 				<-stopLogged
 				fmt.Fprintln(s.LogOutput, "Server closed. Bye!")
+				close(farewellLogged)
 			}
 		}
 	}()
@@ -68,7 +72,15 @@ func (s *Server) ListenAndServe() error {
 			close(stopLogged)
 		}()
 
-		done <- srv.Shutdown(nctx)
+		err := srv.Shutdown(nctx)
+		if err == nil {
+			select {
+			case <-farewellLogged:
+			case <-nctx.Done():
+			}
+		}
+
+		done <- err
 	}()
 
 	return <-done
