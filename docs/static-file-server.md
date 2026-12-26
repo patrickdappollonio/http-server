@@ -6,4 +6,4 @@ The files served are type-hinted and their `Content-Type` header set through thi
 
 ## Logs
 
-`http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with control characters like new lines shown in escaped form (for example `\n`), so a request can't add lines of its own to the log.
+`http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log or change how a line reads.

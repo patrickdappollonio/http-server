@@ -36,29 +36,35 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	lrw.statusCode = statusCode
 }
 
-// EscapeLogText returns text with every control character written as an
-// escape sequence such as \n or \x1b, so text from a request cannot start a
-// new log line or drive a terminal.
+// EscapeLogText returns text with invalid UTF-8 bytes and every character that
+// is not visible written as escape sequences such as \n, \u202e or \xff.
+// Spaces, visible text in any script, and backslashes stay as they are.
 func EscapeLogText(text string) string {
-	if !strings.ContainsFunc(text, unicode.IsControl) {
-		return text
-	}
-
 	var b strings.Builder
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
 
-		if unicode.IsControl(r) {
-			quoted := strconv.QuoteRune(r)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, text[i])
+		case isInvisible(r):
+			quoted := strconv.QuoteRuneToASCII(r)
 			b.WriteString(quoted[1 : len(quoted)-1])
-		} else {
-			b.WriteString(text[i : i+size])
+		default:
+			b.WriteRune(r)
 		}
 
 		i += size
 	}
 
 	return b.String()
+}
+
+// isInvisible reports whether r has no visible form of its own. Unicode files
+// some of these, such as variation selectors, under marks and letters.
+func isInvisible(r rune) bool {
+	return !unicode.IsGraphic(r) ||
+		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // LogRequest middleware
