@@ -39,30 +39,51 @@ priv fn buffer_compressed(fd: std.os.Fd, limit: u64, mut reply: Reply)
 }
 
 priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: std.sys.Stat, status: u64, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     if !(expected.kind is .File) { return message(404, "404 not found") }
-    let fd = std.sys.Fs.open(disk, .ReadNonBlockNoFollow) ?? return message(404, "404 not found")
+    let root = serving_root(c) catch {
+        std.sys.IoError { kind, .. } => return access_failure("resolve serving directory", c.path, kind),
+    }
+    let fd = try {
+        if status != 0 && !within_root(root, disk) {
+            let parent = std.path.parent_in(std.path.host_flavor(), disk) ?? fail std.sys.io(.Invalid, disk)
+            let external = c.clone()
+            external.root_id = .None
+            open_checked(external, parent, disk, expected)?
+        } else {
+            open_checked(c, root, disk, expected)?
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
+        std.sys.IoError { kind, .. } => return access_failure("open file", disk, kind),
+    }
     opened.push_linear(move fd)
     let handle = opened.view_linear()
-    let stat = std.sys.Fs.stat_fd(handle[0]) ?? return http_error(500, "unable to stat file")
-    if !(stat.kind is .File) || expected.file_id() != stat.file_id() { return message(404, "404 not found") }
-    if (std.sys.Fs.resolve(disk) ?? "") != disk { return message(404, "404 not found") }
+    let stat = std.sys.Fs.stat_fd(handle[0]) catch {
+        std.sys.IoError { kind, .. } => return access_failure("stat file", disk, kind),
+    }
     let sample = std.bytes.Bytes.new()
-    read_section(handle[0], 0, std.num.min(stat.len, 512), mut sample) ?? return http_error(500, "unable to read file")
-    let name = std.path.file_name(requested) ?? ""
+    read_section(handle[0], 0, std.num.min(stat.len, 512), mut sample) catch {
+        std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
+    }
+    let name = disk_name(requested)
     let reply = file_plan(r, media_type(name, sample.view_of()), stat.len, stat.modified)
     if status != 0 { reply.status = status }
-    if force_download(c, disk, requested, name) {
+    if force_download(c, stat, requested, name) {
         reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(name)}\r\n")
     }
     if c.disable_etag || reply.sections.is_empty() || reply.status < 200 || reply.status >= 300 { return reply }
     if should_compress(c, r, reply) {
-        buffer_compressed(handle[0], c.etag_max_size, mut reply) ?? return http_error(500, "unable to read file")
+        buffer_compressed(handle[0], c.etag_max_size, mut reply) catch {
+            std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
+        }
     } else if reply.size <= c.etag_max_size {
         let data = std.bytes.Bytes.new()
         for section in reply.sections {
             data.push_str(section.prefix)
-            read_section(handle[0], section.start, section.length, mut data) ?? return http_error(500, "unable to read file")
+            read_section(handle[0], section.start, section.length, mut data) catch {
+                std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
+            }
         }
         reply.bytes = std.bytes.Bytes.into_vec(move data)
         reply.sections = []

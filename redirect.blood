@@ -15,15 +15,26 @@ pub struct Destination {
 }
 
 pub fn load_rules(c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
+    let config = c.clone()
+    load_private_rules(mut config)
+}
+
+priv fn load_private_rules(mut c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
     if c.disable_redirects { return .Ok([]) }
-    let path = std.path.normalize(std.path.join(c.path, "_redirections"))
+    let path = std.path.normalize_in(std.path.host_flavor(), disk_join(c.path, "_redirections"))
     let quoted = std.text.fmt_quoted(path)
-    let bytes = std.sys.Fs.read(path) catch {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
         std.sys.IoError { kind: .NotFound, .. } => return .Ok([]),
         std.sys.IoError { kind, .. } => {
             let action = if kind is .IsDir { "read" } else { "open" }
             let reason = std.text.ascii_lower_str(kind.message())
             return .Err("unable to read redirections file at $quoted: $action $path: $reason")
+        },
+    }
+    let bytes = read_private(mut c, path, move fd, .None) catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = std.text.ascii_lower_str(kind.message())
+            return .Err("unable to read redirections file at $quoted: read $path: $reason")
         },
     }
     match parse_redirects(std.text.from_utf8_lossy(bytes)) {

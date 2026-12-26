@@ -92,7 +92,7 @@ test "file HEAD, conditional dates, and partial responses have separate metadata
 }
 
 test "method and basename filters precede CORS and authentication" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let c = Config { cors: true, username: "alice", password: "secret", prefix: "/private/" }
         let opened = Vec.new_linear<std.os.Fd>()
         let r = Request { method: "POST", path: "/private/.http-server.yaml" }
@@ -113,7 +113,7 @@ test "method and basename filters precede CORS and authentication" {
 }
 
 test "serve files under root only, denying configuration, rules and aliases" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("serve")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
@@ -152,7 +152,7 @@ test "serve files under root only, denying configuration, rules and aliases" {
 }
 
 priv fn server_get(c: Config, path: str) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let opened = Vec.new_linear<std.os.Fd>()
     let reply = route(c, [], Request { path: path.clone() }, mut opened)
     for file in move opened { std.sys.Fs.close(move file) ?? () }
@@ -160,7 +160,7 @@ priv fn server_get(c: Config, path: str) -> Reply
 }
 
 test "only complete index segments redirect and path delimiters stay escaped" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("slash")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
@@ -175,7 +175,7 @@ test "only complete index segments redirect and path delimiters stay escaped" {
 
 test "symlinks keep the requested media type and filename and custom CSS stays inline" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("aliases")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
@@ -195,7 +195,7 @@ test "symlinks keep the requested media type and filename and custom CSS stays i
 }
 
 test "missing requests recheck the custom page and distinguish invalid path components" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("missing")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
@@ -219,7 +219,7 @@ test "missing requests recheck the custom page and distinguish invalid path comp
 }
 
 test "redirect logging redacts query tokens expanded into the destination path" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Stdio.Capture } {
             let .Ok(rules) = parse_redirects("/old?token=:id /new/:id temporary\n/carry?! /target temporary") else { assert false; return }
             let opened = Vec.new_linear<std.os.Fd>()
@@ -246,27 +246,33 @@ test "large HEAD responses omit chunked framing and bodies" {
 
 test "HTTP/1.0 headers for streamed gzip files use connection close" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FakeSocket, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("legacy")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.join("site")?
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text("$root/big.txt", std.text.repeat("data", 70000))?
         let c = Config { path: root.clone(), gzip: true, etag_max_size: 5 }
-        let (socket, peer) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move peer)
-        let client = Client {
-            socket: move socket
-            token: std.sys.Token { raw: 1 }
-            files: Vec.new_linear<std.os.Fd>()
-            rx: std.bytes.Bytes.new()
-            tx: std.bytes.Bytes.new()
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for client in move peers { close_client(move client) }
         }
+        let client = fake_client(10)
+        defer close_client(move client)
         client.rx.push_str("GET /big.txt HTTP/1.0\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n")
-        prepare_request(c, [], mut client)
-        let headers = std.text.from_utf8_lossy(client.tx.view_of())
+        prepare_request(c, [], jobs, mut clients, mut client)
+        let job = match jobs.try_recv() {
+            .Ok(job) => job,
+            .Err(_) => fail NotFound {},
+        }
+        defer discard_job(move job)
+        let .Some(r) = job.request else { fail NotFound {} }
+        prepare_response(c, [], r, mut job.response)
+        let headers = std.text.from_utf8_lossy(job.response.tx.view_of())
         assert headers.starts_with("HTTP/1.0 200 OK") && headers.contains("Content-Encoding: gzip")
-        assert client.close && !headers.contains("Transfer-Encoding:") && !headers.contains("Content-Length:")
-        close_client(move client)
+        assert job.response.close && !headers.contains("Transfer-Encoding:") && !headers.contains("Content-Length:")
     }
 }

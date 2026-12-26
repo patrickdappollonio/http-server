@@ -39,3 +39,22 @@ test "embedded assets only accept exact relative file names" {
         assert asset_bytes(name).is_none()
     }
 }
+
+test "embedded assets match the Go v2.10.3 release manifest" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("tests/assets_v2.10.3.sha256")?
+        let expected: Vec<str> = []
+        for line in manifest.trim().lines() {
+            let name = line[66..line.len()].clone()
+            let .Some(embedded) = asset_bytes(name) else {
+                assert false
+                return
+            }
+            let digest = std.enc.hex_32(std.crypto.sha256(embedded.view_of()))
+            assert digest == line[0..64]
+            expected.push(move name)
+        }
+        expected.sort()
+        assert asset_names() == expected
+    }
+}

@@ -230,14 +230,14 @@ priv fn media_type(name: str, sample: [u8]) -> str {
     kind
 }
 
-priv fn force_download(c: Config, disk: str, requested: str, name: str) -> bool needs { std.sys.Fs } {
+priv fn force_download(c: Config, stat: std.sys.Stat, requested: str, name: str) -> bool needs { std.sys.Fs } {
     if c.force_download_extensions.is_empty() { return false }
     let path = std.text.lower(requested)
     let file = std.text.lower(name)
     if !c.custom_css_file.is_empty() {
-        let skip = std.text.lower(c.custom_css_file)
-        if path == skip || file == skip || path.ends_with("/$skip") { return false }
-        if regular_file(c, c.custom_css_file) is .Some(css) && css == disk { return false }
+        if regular_file(c, c.custom_css_file) is .Some(css) {
+            if (try std.sys.Fs.stat(css)) is .Ok(style) && style.file_id().is_some() && style.file_id() == stat.file_id() { return false }
+        }
     }
     for value in c.force_download_extensions {
         let ext = std.text.lower(value)

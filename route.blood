@@ -63,48 +63,60 @@ priv fn contains_filtered(path: str) -> bool {
 }
 
 priv fn within_root(root: str, path: str) -> bool {
-    if root == path { return true }
-    if !std.path.is_under_in(std.path.host_flavor(), path, root) { return false }
-    !contains_filtered(std.path.relative(root, path).replace("\\", "/"))
+    within_root_in(std.path.host_flavor(), root, path)
 }
 
-priv fn checked_path(c: Config, path: str, dirs: bool) -> Option<str> needs { std.sys.Fs } {
-    let root = std.sys.Fs.resolve(c.path) ?? return .None
-    let disk = std.sys.Fs.resolve(path) ?? return .None
+priv fn checked_path(c: Config, path: str, dirs: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = serving_root(c)?
+    let disk = std.sys.Fs.resolve(path)?
     if !within_root(root, disk) { return .None }
-    let info = std.sys.Fs.stat(disk) ?? return .None
+    if hidden_spelling(root, std.path.relative_in(std.path.host_flavor(), root, disk))? { return .None }
+    let info = std.sys.Fs.stat(disk)?
+    if private_input(c, info)? { return .None }
     if info.kind is .File || (dirs && info.kind is .Dir) { .Some(move disk) } else { .None }
 }
 
 pub fn served_path(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
-    checked_path(c, path, true)
+    checked_path(c, path, true) ?? .None
 }
 
 pub fn regular_file(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
-    checked_path(c, path, false)
+    checked_path(c, path, false) ?? .None
 }
 
 priv fn missing_file(c: Config, r: Request, path: str, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    log_line("[WARNING] >>> attempted to access non-existent path: $path")
-    let .Some(disk) = custom_page_path(c) else { return message(404, "404 not found") }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    log_line("[WARNING] >>> attempted to access non-existent path: ${std.text.fmt_quoted(path)}")
+    let custom = resolve_custom_page(c) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
+        std.sys.IoError { kind, .. } => return access_failure("resolve custom page", c.custom_404, kind),
+    }
+    let .Some(disk) = custom else { return message(404, "404 not found") }
     let status = if c.custom_404_code == 0 { 404 } else { c.custom_404_code }
-    let info = std.sys.Fs.stat(disk) ?? return message(404, "404 not found")
+    let info = std.sys.Fs.stat(disk) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
+        std.sys.IoError { kind, .. } => return access_failure("stat custom page", disk, kind),
+    }
     disk_file(c, r, disk, c.custom_404, info, status, mut opened)
 }
 
 priv fn lookup_error(c: Config, r: Request, path: str, kind: std.sys.IoKind, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     if kind is .NotFound { return missing_file(c, r, path, mut opened) }
-    log_line("[WARNING] >>> unable to stat directory ${std.text.fmt_quoted(r.path)}: ${kind.message()}")
-    message(500, "unable to stat directory -- see application logs for more information")
+    access_failure("stat directory", path, kind)
 }
 
 priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let .Some(relative) = safe_relative(r.path[c.prefix.len()..r.path.len()].clone()) else { return message(404, "404 not found") }
-    let root = std.sys.Fs.resolve(c.path) ?? return message(404, "404 not found")
-    let path = std.path.join(root, relative)
+    let root = serving_root(c) catch {
+        std.sys.IoError { kind, .. } => return access_failure("resolve serving directory", c.path, kind),
+    }
+    let path = disk_join(root, relative)
+    let hidden = hidden_spelling(root, relative) catch {
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
+    }
+    if hidden { return message(404, "404 not found") }
     let disk = std.sys.Fs.resolve(path) catch {
         std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
     }
@@ -116,10 +128,21 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
         if !r.path.ends_with("/") { return redirect_to(r, 301, "${r.path}/", false) }
         let indexes: Vec<str> = ["index.html", "index.htm"]
         for name in indexes {
-            let index = std.sys.Fs.resolve(std.path.join(disk, name)) ?? continue
-            let stat = std.sys.Fs.stat(index) ?? continue
+            let candidate = disk_join(disk, name)
+            let index = std.sys.Fs.resolve(candidate) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => return access_failure("resolve index", candidate, kind),
+            }
+            let stat = std.sys.Fs.stat(index) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => return access_failure("stat index", index, kind),
+            }
             if within_root(root, index) && stat.kind is .File {
-                return disk_file(c, r, index, std.path.join(path, name), stat, 0, mut opened)
+                let hidden = private_input(c, stat) catch {
+                    std.sys.IoError { kind, .. } => return access_failure("check index", index, kind),
+                }
+                if hidden { continue }
+                return disk_file(c, r, index, disk_join(path, name), stat, 0, mut opened)
             }
         }
         if c.disable_directory_listing { return message(404, "404 not found") }
@@ -128,15 +151,15 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     } else if !is_markdown_page(c, path) {
         return disk_file(c, r, disk, path, info, 0, mut opened)
     }
-    let page = render_page(c, r.path, disk, query_value(r.query, "output"), info.kind is .File)
-    if page.status >= 400 { log_line("[WARNING] >>> ${std.text.fmt_quoted(page.body)}") }
+    let page = checked_page(c, r.path, root, disk, query_value(r.query, "output"), info)
+    if !page.diagnostic.is_empty() { log_line(page.diagnostic) }
     let reply = message(page.status, page.body)
     if !page.content_type.is_empty() { reply.kind = page.content_type }
     reply
 }
 
 priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     if resolve_redirect(rules, r.path, r.query) is .Some(to) {
         let destination = if to.captures_token { "REDACTED" } else { log_destination(to.location) }
         log_line("REDIR \"${r.path}${log_query(r.query)}\" -> ${std.text.fmt_quoted(destination)} (status: ${to.status})")
@@ -168,7 +191,7 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
 }
 
 priv fn route(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     if r.method != "GET" && r.method != "HEAD" { return message(405, "405 method not allowed") }
     if contains_filtered(r.path) { return http_error(404, "404 not found") }
     let reply = dispatch(c, rules, r, mut opened)

@@ -13,7 +13,7 @@ priv fn launch() -> Result<(), str>
         .Ok(.None) => return .Ok(()),
         .Err(error) => return .Err(error),
     }
-    let rules = match load_rules(config) {
+    let rules = match load_private_rules(mut config) {
         .Err(error) => return .Err("unable to load redirections file: $error"),
         .Ok(items) => items,
     }

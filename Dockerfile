@@ -6,6 +6,7 @@ WORKDIR /html
 COPY --from=builder /etc/nobody /etc/passwd
 USER nobody
 COPY http-server /http-server
-COPY THIRD_PARTY_NOTICES.md /THIRD_PARTY_NOTICES.md
+COPY LICENSE THIRD_PARTY_NOTICES.md /
+COPY licenses/ /licenses/
 EXPOSE 5000
 ENTRYPOINT ["/http-server"]

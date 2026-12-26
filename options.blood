@@ -3,6 +3,8 @@ namespace fileserver
 pub const VERSION: str = "development"
 
 pub struct Config {
+    private_inputs: Vec<PrivateInput> = [],
+    root_id: Option<std.sys.FileId> = .None,
     pub port: u64 = 5000,
     pub path: str = "./",
     pub timezone: str = ":local",
@@ -205,7 +207,7 @@ pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.F
         return .Ok(.None)
     }
     opts.config.timezone = std.sys.Env.var("TZ") ?? ":local"
-    let settings = config_settings()?
+    let settings = config_settings(mut opts.config)?
     for flag in flags {
         let name = flag.name
         if opts.changed.contains(name) || name == "help" || name == "version" { continue }
