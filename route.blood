@@ -32,13 +32,23 @@ priv fn location_header(url: str) -> str {
     out.to_str() ?? "/"
 }
 
+priv fn has_uri_scheme(url: str) -> bool {
+    if url.is_empty() || !std.text.is_ascii_alpha(url.byte(0)) { return false }
+    for i in 1..url.len() {
+        let b = url.byte(i)
+        if b == ':' { return true }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
 priv fn redirect_to(r: Request, status: u64, destination: str, external: bool) -> Reply {
     let url = ""
     if external { url = destination.clone() } else { std.enc.push_percent_bytes(mut url, path_bytes(destination), .Path) }
-    if !external || (!url.starts_with("//") && !url.contains("://")) {
+    if !external || (!url.starts_with("//") && !has_uri_scheme(url)) {
         if !url.starts_with("/") {
-            let cut = std.text.rfind(r.path, "/") ?? 0
-            if cut < r.path.len() { url = "${r.path[0..cut + 1].clone()}$url" }
+            let cut = std.text.rfind(r.escaped_path, "/") ?? 0
+            if cut < r.escaped_path.len() { url = "${r.escaped_path[0..cut + 1].clone()}$url" }
         }
         let end = url.find("?") ?? url.len()
         let path = url[0..end].clone()
@@ -164,7 +174,7 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
 
 priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    if resolve_redirect(rules, r.path, r.query) is .Some(to) {
+    if resolve_redirect(rules, r.path, r.query, !c.jwt_key.is_empty()) is .Some(to) {
         let destination = if to.captures_token { "REDACTED" } else { log_destination(to.location) }
         log_line("REDIR \"${escape_controls(r.path)}${log_query(r.query)}\" -> ${std.text.fmt_quoted(escape_controls(destination))} (status: ${to.status})")
         return redirect_to(r, to.status, to.location, true)
@@ -176,7 +186,7 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
     if r.path == "${c.prefix}_/health" { return message(200, "OK") }
     let assets = assets_base(c)
     if r.path.starts_with(assets) {
-        let reply = embedded_file(r, r.path[assets.len()..r.path.len()].clone())
+        let reply = embedded_file(c, r, r.path[assets.len()..r.path.len()].clone())
         if reply.status < 400 { reply.headers.push("Cache-Control: public, max-age=31536000\r\n") }
         return reply
     }
@@ -187,16 +197,17 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
     if !r.path.starts_with(c.prefix) { return http_error(404, "404 page not found") }
     let result = authenticate(c, r.auth, query_value(r.query, "token"), std.sys.Clock.wall().ns / 1_000_000_000, escape_controls(r.path))
     if !result.log.is_empty() { log_line(result.log) }
-    if !result.allowed {
-        if !c.jwt_key.is_empty() { return http_error(401, "unauthorized") }
+    if !result.allowed && c.jwt_key.is_empty() {
         return Reply { status: 401, kind: "", headers: "WWW-Authenticate: Basic realm=\"http-server\"\r\n" }
     }
-    content(c, r, mut opened)
+    let reply = if result.allowed { content(c, r, mut opened) } else { http_error(401, "unauthorized") }
+    if !c.jwt_key.is_empty() { reply.headers.push("Cache-Control: private, no-store\r\n") }
+    reply
 }
 
 priv fn route(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    if r.method != "GET" && r.method != "HEAD" { return message(405, "405 method not allowed") }
+    if r.method != "GET" && r.method != "HEAD" { return method_not_allowed() }
     if contains_filtered(r.path) { return http_error(404, "404 not found") }
     let reply = dispatch(c, rules, r, mut opened)
     apply_headers(c, r, mut reply)

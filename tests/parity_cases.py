@@ -12,6 +12,7 @@ STYLE = ASSETS + "/style.css"
 ASSET = ASSETS + "/file-server.svg"
 ORIGIN = {"Origin": "https://example.test"}
 GZIP = {"Accept-Encoding": "gzip"}
+RELEASE_GZIP_ETAG = '"6bc54542340c5b415f4e26b92279fe95619edffb"'
 BASIC = {"Authorization": "Basic " + base64.b64encode(b"reader:parity-pass").decode()}
 
 

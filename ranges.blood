@@ -3,7 +3,6 @@ namespace fileserver
 priv struct Section {
     start: u64
     length: u64
-    prefix: str = ""
 }
 
 priv fn range_number(s: str) -> Option<u64> {
@@ -20,11 +19,6 @@ priv fn parse_ranges(s: str, size: u64) -> Result<Vec<Section>, str> {
     let sections: Vec<Section> = []
     if s.is_empty() { return .Ok([]) }
     if !s.starts_with("bytes=") { return .Err("invalid range") }
-    let count: u64 = 1
-    for i in 6..s.len() {
-        if s.byte(i) == ',' { count += 1 }
-        if count > 200 { return .Ok([]) }
-    }
     let skipped = false
     let total: u64 = 0
     for entry in s[6..s.len()].clone().split(",") {
@@ -73,25 +67,74 @@ priv fn content_range(section: Section, size: u64) -> str {
     "bytes ${section.start}-${section.start + section.length - 1}/$size"
 }
 
-priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp) -> Reply
+priv struct Multipart {
+    boundary: str = ""
+    kind: str = ""
+    size: u64 = 0
+}
+
+priv fn part_header(parts: Multipart, section: Section, first: bool) -> str {
+    if parts.boundary.is_empty() { return "" }
+    if section.length == 0 { return "\r\n--${parts.boundary}--\r\n" }
+    let sep = if first { "" } else { "\r\n" }
+    "${sep}--${parts.boundary}\r\nContent-Range: ${content_range(section, parts.size)}\r\nContent-Type: ${parts.kind}\r\n\r\n"
+}
+
+priv fn matches_tag(list: str, tag: str, weak: bool) -> bool {
+    if list.trim() == "*" { return true }
+    if tag.is_empty() { return false }
+    let quoted = false
+    let start: u64 = 0
+    for i in 0..=list.len() {
+        if i < list.len() {
+            if list.byte(i) == '"' { quoted = !quoted }
+            if quoted || list.byte(i) != ',' { continue }
+        }
+        let item = list[start..i].trim()
+        if item == tag || (weak && item == "W/$tag") { return true }
+        start = i + 1
+    }
+    false
+}
+
+priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp, tag: str) -> Reply
     needs { std.sys.Random } {
+    let reply = file_conditions(r, kind, modified, tag)
+    if reply.status != 200 { return reply }
+    file_ranges(r, kind, size, modified, tag, move reply)
+}
+
+priv fn file_conditions(r: Request, kind: str, modified: std.time.Timestamp, tag: str) -> Reply {
     let reply = Reply { kind: kind.clone() }
-    let seconds = modified.ns / 1_000_000_000
+    let seconds = std.i64.div_floor(modified.ns, 1_000_000_000)
     if modified.ns != 0 {
         reply.headers.push("Last-Modified: ${http_date(modified)}\r\n")
     }
     let unmodified = date_seconds(r.if_unmodified)
-    if (!r.if_match.is_empty() && r.if_match != "*") ||
+    if (!r.if_match.is_empty() && !matches_tag(r.if_match, tag, false)) ||
         (r.if_match.is_empty() && modified.ns != 0 && unmodified != std.i64.MIN && unmodified < seconds) {
         reply.status = 412
         return reply
     }
-    if r.if_none_match == "*" || (r.if_none_match.is_empty() && modified.ns != 0 && date_seconds(r.if_modified) >= seconds) {
+    if matches_tag(r.if_none_match, tag, true) || (r.if_none_match.is_empty() && modified.ns != 0 && date_seconds(r.if_modified) >= seconds) {
         reply.kind = ""
         reply.status = 304
+        if !tag.is_empty() && !r.if_none_match.is_empty() && r.if_none_match != "*" {
+            reply.headers.push("Etag: $tag\r\n")
+            reply.file = true
+        }
         return reply
     }
-    let requested = if r.if_range.is_empty() || (modified.ns != 0 && date_seconds(r.if_range) == seconds) { r.ranges.clone() } else { "" }
+    if !tag.is_empty() { reply.headers.push("Etag: $tag\r\n") }
+    reply
+}
+
+priv fn file_ranges(r: Request, kind: str, size: u64, modified: std.time.Timestamp, tag: str, move reply: Reply) -> Reply
+    needs { std.sys.Random } {
+    let seconds = std.i64.div_floor(modified.ns, 1_000_000_000)
+    let allow_range = r.if_range.is_empty() || (!tag.is_empty() && r.if_range == tag) ||
+        (modified.ns != 0 && date_seconds(r.if_range) == seconds)
+    let requested = if r.method == "GET" && allow_range { r.ranges.clone() } else { "" }
     let sections = match parse_ranges(requested, size) {
         .Err(reason) => {
             let error = http_error(416, reason)
@@ -110,16 +153,14 @@ priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp
             let raw = std.sys.Random.bytes(30) ?? return http_error(500, "unable to create multipart response")
             let boundary = std.enc.hex_str(raw)
             reply.kind = "multipart/byteranges; boundary=$boundary"
-            let sep = ""
-            for section in mut sections {
-                section.prefix = "${sep}--$boundary\r\nContent-Range: ${content_range(section, size)}\r\nContent-Type: $kind\r\n\r\n"
-                sep = "\r\n"
-            }
-            sections.push(Section { start: 0, length: 0, prefix: "\r\n--$boundary--\r\n" })
+            reply.parts = Multipart { boundary, kind: kind.clone(), size }
+            sections.push(Section { start: 0, length: 0 })
         }
     }
     reply.file = true
-    for section in sections { reply.size += section.prefix.len() + section.length }
+    for i in 0..sections.len() {
+        reply.size += part_header(reply.parts, sections[i], i == 0).len() + sections[i].length
+    }
     if r.method != "HEAD" && reply.size != 0 { reply.sections = move sections }
     reply
 }

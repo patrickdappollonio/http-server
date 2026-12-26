@@ -12,30 +12,118 @@ priv fn read_section(fd: std.os.Fd, start: u64, size: u64, mut out: std.bytes.By
 
 priv const FILE_CHUNK: u64 = 131072
 
-priv fn gzip_member(fd: std.os.Fd, start: u64, size: u64) -> Vec<u8>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.bytes.Bytes.new()
-    read_section(fd, start, size, mut data)?
-    std.compress.gzip.compress(data.view_of())
+@derive(Copy)
+priv struct GzipStream {
+    encoder: GzipEncoder = GzipEncoder {}
+    current: u64 = 0
+    offset: u64 = 0
 }
 
-priv fn buffer_compressed(fd: std.os.Fd, limit: u64, mut reply: Reply)
+priv fn gzip_next(mut stream: GzipStream, fd: std.os.Fd, sections: Vec<Section>, parts: Multipart, mut out: Vec<u8>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    let section = sections[stream.current]
     let data = std.bytes.Bytes.new()
-    let start: u64 = 0
-    while start < reply.size && data.len() <= limit {
-        let n = std.num.min(FILE_CHUNK, reply.size - start)
-        let member = gzip_member(fd, start, n)?
-        data.push_bytes(member)
-        start += n
+    if stream.offset == 0 { data.push_str(part_header(parts, section, stream.current == 0)) }
+    let n = std.num.min(FILE_CHUNK, section.length - stream.offset)
+    read_section(fd, section.start + stream.offset, n, mut data)?
+    stream.offset += n
+    if stream.offset == section.length {
+        stream.offset = 0
+        stream.current += 1
     }
-    reply.gzip = true
-    reply.sections = []
-    if start < reply.size {
-        reply.sections.push(Section { start, length: reply.size - start })
+    gzip_encode(mut stream.encoder, data.view_of(), stream.current == sections.len(), mut out)
+}
+
+priv fn compressed_validator(fd: std.os.Fd, limit: u64, mut body: Reply) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    while body.stream.current < body.sections.len() && body.bytes.len() <= std.num.min(ETAG_BUFFER, limit) {
+        gzip_next(mut body.stream, fd, body.sections, body.parts, mut body.bytes)?
     }
-    reply.bytes = std.bytes.Bytes.into_vec(move data)
-    reply.size = reply.bytes.len()
+    body.size = body.bytes.len()
+    if body.stream.current == body.sections.len() { body.sections = [] }
+    if body.size > limit { return "" }
+    if body.sections.is_empty() { return entity_tag(body.bytes) }
+    let hash = std.crypto.Sha1.new()
+    hash.update(body.bytes)
+    let total = body.size
+    let stream = body.stream
+    let chunk: Vec<u8> = []
+    while stream.current < body.sections.len() {
+        chunk.clear()
+        gzip_next(mut stream, fd, body.sections, body.parts, mut chunk)?
+        total += chunk.len()
+        if total > limit { return "" }
+        hash.update(chunk)
+    }
+    "\"${std.enc.hex_str(hash.finish())}\""
+}
+
+priv const ETAG_BUFFER: u64 = 5242880
+
+priv fn needs_validator(c: Config, r: Request, size: u64) -> bool {
+    !c.disable_etag && size != 0 && (r.method != "HEAD" || !r.if_match.is_empty() || !r.if_none_match.is_empty())
+}
+
+priv fn disk_validator(fd: std.os.Fd, size: u64, limit: u64, mut body: Reply) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if body.gzip { return compressed_validator(fd, limit, mut body)? }
+    if size > limit { return "" }
+    if size <= ETAG_BUFFER {
+        let data = std.bytes.Bytes.new()
+        read_section(fd, 0, size, mut data)?
+        body.bytes = std.bytes.Bytes.into_vec(move data)
+        body.sections = []
+        return entity_tag(body.bytes)
+    }
+    let hash = std.crypto.Sha1.new()
+    let offset: u64 = 0
+    while offset < size {
+        let n = std.num.min(FILE_CHUNK, size - offset)
+        let chunk = std.bytes.Bytes.new()
+        read_section(fd, offset, n, mut chunk)?
+        hash.update(chunk.view_of())
+        offset += n
+    }
+    "\"${std.enc.hex_str(hash.finish())}\""
+}
+
+priv fn disk_plan(c: Config, r: Request, fd: std.os.Fd, stat: std.sys.Stat, kind: str, status: u64, validate: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let body = Reply { kind: kind.clone(), size: stat.len, sections: [Section { start: 0, length: stat.len }] }
+    body.gzip = r.ranges.is_empty() && should_compress(c, r, body)
+    let tag = ""
+    if validate && !r.if_range.is_empty() {
+        tag = disk_validator(fd, stat.len, c.etag_max_size, mut body)?
+    }
+    if status != 0 && status != 206 && c.gzip && r.ranges.contains(",") && wants_gzip(r.encoding) {
+        let multipart = file_ranges(r, kind, stat.len, stat.modified, tag, Reply { kind: kind.clone() })
+        multipart.status = status
+        if !multipart.parts.boundary.is_empty() && should_compress(c, r, multipart) {
+            multipart.gzip = true
+            let encoded = if validate { compressed_validator(fd, c.etag_max_size, mut multipart)? } else { "" }
+            let conditions = file_conditions(r, kind, stat.modified, encoded)
+            if conditions.status != 200 {
+                conditions.gzip = conditions.file
+                return conditions
+            }
+            multipart.headers = move conditions.headers
+            return multipart
+        }
+    }
+    if validate && r.if_range.is_empty() {
+        tag = disk_validator(fd, stat.len, c.etag_max_size, mut body)?
+    }
+    let reply = file_plan(r, kind, stat.len, stat.modified, tag)
+    if reply.status == 200 && r.method == "GET" && stat.len != 0 {
+        reply.gzip = body.gzip
+        reply.bytes = move body.bytes
+        reply.sections = move body.sections
+        reply.size = body.size
+        reply.stream = body.stream
+    } else if reply.status == 304 && reply.file {
+        reply.gzip = body.gzip
+    }
+    reply
 }
 
 priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: std.sys.Stat, status: u64, mut opened: Vec<std.os.Fd>) -> Reply
@@ -67,26 +155,16 @@ priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: st
         std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
     }
     let name = disk_name(requested)
-    let reply = file_plan(r, media_type(name, sample.view_of()), stat.len, stat.modified)
-    if status != 0 { reply.status = status }
+    let kind = media_type(name, sample.view_of())
+    let success = status == 0 || (status >= 200 && status < 300)
+    let validate = success && needs_validator(c, r, stat.len)
+    let reply = disk_plan(c, r, handle[0], stat, kind, status, validate) catch {
+        std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
+    }
+    let conditional = success && (reply.status == 304 || reply.status == 412)
+    if status != 0 && !conditional { reply.status = status }
     if force_download(c, stat, requested, name) {
         reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(escape_controls(name))}\r\n")
-    }
-    if c.disable_etag || reply.sections.is_empty() || reply.status < 200 || reply.status >= 300 { return reply }
-    if should_compress(c, r, reply) {
-        buffer_compressed(handle[0], c.etag_max_size, mut reply) catch {
-            std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
-        }
-    } else if reply.size <= c.etag_max_size {
-        let data = std.bytes.Bytes.new()
-        for section in reply.sections {
-            data.push_str(section.prefix)
-            read_section(handle[0], section.start, section.length, mut data) catch {
-                std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
-            }
-        }
-        reply.bytes = std.bytes.Bytes.into_vec(move data)
-        reply.sections = []
     }
     reply
 }
@@ -115,27 +193,34 @@ priv fn asset_listing(folder: str) -> Reply {
     reply
 }
 
-priv fn embedded_file(r: Request, name: str) -> Reply needs { std.sys.Random } {
+priv fn embedded_file(c: Config, r: Request, name: str) -> Reply needs { std.sys.Random } {
     if name.is_empty() || name.ends_with("/") { return asset_listing(name) }
     let .Some(data) = asset_bytes(name) else {
         for item in asset_names() {
-            if item.starts_with("$name/") { return Reply { status: 301, kind: "", headers: "Location: ${std.path.file_name_in(.Posix, name) ?? ""}/\r\n" } }
+            if item.starts_with("$name/") {
+                let leaf = std.path.file_name_in(.Posix, name) ?? ""
+                return Reply { status: 301, kind: "", omit_length: r.method == "HEAD", headers: "Location: $leaf/\r\n" }
+            }
         }
         return http_error(404, "404 page not found")
     }
     let kind = std.mime.from_path(name) ?? "application/octet-stream"
     if kind.starts_with("text/") { kind.push("; charset=utf-8") }
-    let reply = file_plan(r, kind, data.len(), std.time.Timestamp { ns: 0 })
+    let size = data.len()
+    let body = Reply { size, kind: kind.clone(), bytes: move data }
+    body.gzip = r.ranges.is_empty() && should_compress(c, r, body)
+    if body.gzip { body.bytes = std.compress.gzip.compress(body.bytes) }
+    let tag = if needs_validator(c, r, size) && body.bytes.len() <= c.etag_max_size { entity_tag(body.bytes) } else { "" }
+    let reply = file_plan(r, kind, size, std.time.Timestamp { ns: 0 }, tag)
     if reply.status == 200 && r.method != "HEAD" {
-        reply.bytes = move data
-    } else if reply.status == 206 && r.method != "HEAD" {
-        let body = std.bytes.Bytes.new()
-        for section in reply.sections {
-            body.push_str(section.prefix)
-            body.push_bytes(data.view_of()[section.start..section.start + section.length])
-        }
-        reply.bytes = std.bytes.Bytes.into_vec(move body)
+        reply.gzip = body.gzip
+        reply.bytes = move body.bytes
+        reply.size = reply.bytes.len()
+        reply.sections = []
+    } else if reply.status == 206 {
+        reply.embedded = move body.bytes
+    } else if reply.status == 304 && reply.file {
+        reply.gzip = body.gzip
     }
-    reply.sections = []
     reply
 }

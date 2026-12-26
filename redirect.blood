@@ -14,11 +14,6 @@ pub struct Destination {
     pub captures_token: bool = false,
 }
 
-pub fn load_rules(c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
-    let config = c.clone()
-    load_private_rules(mut config)
-}
-
 priv fn load_private_rules(mut c: Config) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
     if c.disable_redirects { return .Ok([]) }
     let path = std.path.normalize_in(std.path.host_flavor(), disk_join(c.path, "_redirections"))
@@ -208,10 +203,10 @@ priv fn redirect_expand(template: str, params: Map<str, str>) -> str {
     out
 }
 
-pub fn resolve_redirect(rules: Vec<Rule>, path: str, query: str) -> Option<Destination> {
+pub fn resolve_redirect(rules: Vec<Rule>, path: str, query: str, reserve_token: bool = false) -> Option<Destination> {
     if rules.is_empty() { return .None }
     let parts = redirect_segments(path)
-    let fields = redirect_query(query)
+    let fields = redirect_query(query, reserve_token)
     for rule in rules {
         let .Some(params) = redirect_match(rule, parts, fields) else { continue }
         let target = redirect_expand(rule.target, params)

@@ -19,7 +19,7 @@ The candidate build stamp defaults to `development` and the reference to
 
 The default run checks 238 results. It starts with the 208 observations from
 the Linux amd64 v2.10.3 release (`89b4b3c74832e370ee88963ccedf4b9bd3365819`)
-or a live reference. For each of 39 intentional changes it checks that the
+or a live reference. For each intentional change it checks that the
 reference agrees with the immutable release snapshot, requires the corrected
 result, and prints the matching case name. Reverting a fix fails the run.
 
@@ -29,6 +29,8 @@ result, and prints the matching case name. Reverting a fix fails the run.
 | HTML | Render `?output=html` like the default listing. |
 | Markdown | Serve raw files with `--disable-markdown`. Render complete pages without stderr errors with `--markdown-before-dir`. |
 | Downloads | Apply extensions supplied as a YAML array, including when unrelated flags override config. |
+| Conditional downloads | Compare strong and weak file validators according to the request condition. Retain the full identity ETag on partial downloads. Ignore ranges on HEAD. |
+| Methods | Include `Allow: GET, HEAD` in method rejections. |
 | Content type | Send one charset for sniffed text. |
 | CLI help and startup | Describe the required `exp` and `iat` claims in timed JWT mode. Disabling listings still allows direct Markdown rendering. |
 | CLI errors | Report upper bounds correctly and omit passwords and JWT keys from validation errors. |
@@ -98,7 +100,12 @@ graceful exit, and CLI exit codes and streams. It fixes file times and the
 timezone and normalizes the selected port, fixture path, timestamps on logs,
 build stamps in generated HTML, and filesystem-dependent directory sizes.
 For ranges it verifies the multipart body with a fixed replacement for the
-random boundary. For gzip it compares the inflated body and encoding headers.
+random boundary. For gzip it verifies the ETag against the compressed bytes before
+comparing the inflated body and encoding headers. It replays the v2.10.3
+compressed file tag, checks reuse with the current tag, and compares generated
+HEAD metadata with the uncompressed GET. The embedded directory HEAD probe
+checks the relative redirect and omitted length. Run the negative validator test
+with `python3 -B -m unittest discover -s tests -p test_parity.py`.
 When normalization changes the body, it adjusts a length or ETag only if the
 header matches the wire representation. Large bodies use SHA-256 and byte
 counts in the snapshot.

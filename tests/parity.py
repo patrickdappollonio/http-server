@@ -17,7 +17,7 @@ from pathlib import Path
 
 from parity_cases import (
     ASSETS, CLI_CASES, CORRECTED_BODIES, EXTRA_CLI, EXTRA_SCENARIOS, HTTP_FILE_TIME,
-    REDIRECTS, REJECTED_CONFIGS, SAFETY, SCENARIOS, STREAM_FILE, fixture, safety_fixture,
+    GZIP, REDIRECTS, REJECTED_CONFIGS, RELEASE_GZIP_ETAG, SAFETY, SCENARIOS, STREAM_FILE, fixture, safety_fixture,
 )
 
 BASELINE = Path(__file__).with_name("parity_baseline.json")
@@ -125,6 +125,8 @@ def normalize_response(raw_body, headers, root, status, version):
     content_type = single_header(headers, "content-type") or ""
     body = raw_body
     if raw_body and single_header(headers, "content-encoding") == "gzip":
+        if "etag" in headers and single_header(headers, "etag") != etag(raw_body):
+            raise ValueError("gzip ETag does not match the compressed body")
         body = gzip.decompress(raw_body)
 
     if status == 206 and content_type.startswith("multipart/byteranges; boundary="):
@@ -170,11 +172,41 @@ def send_request(port, method, target, fields):
         connection.close()
 
 
+def check_gzip_cache(port, target, headers, raw_body):
+    current = etag(raw_body)
+    if single_header(headers, "etag") != current or single_header(headers, "content-encoding") != "gzip":
+        raise ValueError("expected gzip with a wire ETag")
+    old = RELEASE_GZIP_ETAG if current != RELEASE_GZIP_ETAG else etag(gzip.decompress(raw_body))
+    status, fresh, body = send_request(port, "GET", target, GZIP | {"If-None-Match": old})
+    if status != 200 or body != raw_body or single_header(fresh, "etag") != current or single_header(fresh, "content-encoding") != "gzip":
+        raise ValueError("different gzip validator did not return a fresh representation")
+    status, cached, body = send_request(port, "GET", target, GZIP | {"If-None-Match": current})
+    if status != 304 or body or single_header(cached, "etag") != current:
+        raise ValueError("current gzip validator did not allow reuse")
+
+
+def check_gzip_head(port, version):
+    status, head, body = send_request(port, "HEAD", "/", GZIP)
+    _, identity, page = send_request(port, "GET", "/", {"Accept-Encoding": "identity"})
+    if status != 200 or body or head != identity or single_header(head, "etag") != etag(page):
+        raise ValueError("generated HEAD metadata differs from the uncompressed page")
+    target = ASSETS.replace("{build-version}", version) + "/fonts"
+    status, headers, body = send_request(port, "HEAD", target, GZIP)
+    if status != 301 or body or "content-length" in headers or single_header(headers, "location") != "fonts/":
+        raise ValueError("unexpected embedded directory HEAD redirect")
+
+
 def request(port, root, probe, version):
     file_etag = etag((root / "site/hello.txt").read_bytes())
     fields = {name: value.replace(STATIC_ETAG, file_etag) for name, value in probe.headers.items()}
     target = probe.target.replace("{build-version}", version)
     status, headers, raw_body = send_request(port, probe.method, target, fields)
+    if probe.name == "unsupported-method":
+        if send_request(port, "UNKNOWN", target, fields) != (status, headers, raw_body):
+            raise ValueError("unsupported methods returned different rejection responses")
+    if probe.name == "compress-text":
+        check_gzip_cache(port, target, headers, raw_body)
+        check_gzip_head(port, version)
     content_type = single_header(headers, "content-type") or ""
     if probe.method == "HEAD" and content_type.startswith("text/html") and not raw_body:
         # HTML metadata on HEAD can describe the version-stamped GET representation.
@@ -197,6 +229,8 @@ def stream_checks(port):
             connection.request("GET", "/stream.txt", headers=headers)
             with connection.getresponse() as response:
                 body = response.read()
+                if response.getheader("ETag") is not None:
+                    raise ValueError("stream above the configured ETag limit has a validator")
                 if response.getheader("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
                 results[name] = {
@@ -353,6 +387,16 @@ def corrected_expectations(release, root):
             del headers["content-length"]
         elif "content-length" in headers:
             headers["content-length"] = [str(length)]
+    for name in ("default/unsupported-method", "gzip/cors-method-order"):
+        corrected[name]["headers"]["allow"] = ["GET, HEAD"]
+    corrected["default/if-match"] = corrected["default/file"]
+    corrected["default/etag-weak"] = corrected["default/etag-match"]
+    corrected["default/etag-match-head"] = corrected["default/etag-match"]
+    corrected["default/range-head"] = corrected["default/head"]
+    for name in ("closed-range", "open-range", "suffix-range", "mixed-range", "if-range-date"):
+        corrected["default/" + name]["headers"]["etag"] = release["default/file"]["headers"]["etag"]
+    corrected["default/if-range-etag"] = corrected["default/closed-range"]
+    corrected["gzip/range"]["headers"]["etag"] = release["gzip/identity-text"]["headers"]["etag"]
     corrected["default/html-head"]["headers"] = corrected["default/html"]["headers"]
     corrected["default/explicit-html-format"] = corrected["default/html"]
     corrected["default/current-redirect-file"] = release["default/legacy-redirect-filter"]
