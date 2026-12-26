@@ -95,7 +95,7 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 				return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
 			}
 
-			return rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams), rule.StatusCode, nil
+			return rule.buildDestination(params, requestQueryParams), rule.StatusCode, nil
 		}
 	}
 	return "", 0, ErrNoMatchingRule
@@ -121,7 +121,7 @@ var droppedByBrowsers = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 // comes from the request: the captured values in params, and rawQuery.
 func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
 	withholdTokens(params, tokens)
-	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens), rule.KeepQueryParams)
+	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens))
 	if !tokens.In(droppedByBrowsers.Replace(destination)) {
 		return destination
 	}
@@ -131,7 +131,7 @@ func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, raw
 		params[name] = ""
 	}
 
-	return rule.buildDestination(params, "", rule.KeepQueryParams)
+	return rule.buildDestination(params, "")
 }
 
 // withholdTokens empties the captured values that hold one of tokens.
@@ -413,7 +413,7 @@ func queryParamsMatch(ruleParams map[string]string, requestQueryParams url.Value
 	return true
 }
 
-func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQuery string, keepQueryParams bool) string {
+func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQuery string) string {
 	// Replace placeholders in the 'To' path
 	destination := rule.To
 
@@ -435,7 +435,7 @@ func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQ
 	// Replace colon placeholders back to colons
 	destination = strings.ReplaceAll(destination, colonPlaceholder, ":")
 
-	if keepQueryParams {
+	if rule.KeepQueryParams {
 		// Parse the destination URL to extract existing query parameters
 		destURL, err := url.Parse(destination)
 		if err != nil {
