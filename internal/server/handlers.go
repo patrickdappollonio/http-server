@@ -83,24 +83,12 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	// If the path is not a directory, then it's a file, so we can render it,
-	// let's check first if it's a markdown file
-	if ext := strings.ToLower(filepath.Ext(currentPath)); !s.DisableMarkdown && (ext == ".md" || ext == ".markdown") {
-		// Check FullMarkdownRender first to avoid unnecessary filename extraction
-		if s.FullMarkdownRender {
-			s.serveMarkdown(f, currentPath, w, r)
-			return
-		}
-
-		// Not rendering all markdown, check if this is an index-like file
-		filename := filepath.Base(currentPath)
-		if slices.Contains(allowedIndexFiles, filename) {
-			s.serveMarkdown(f, currentPath, w, r)
-			return
-		}
-
-		// If not an index file and FullMarkdownRender is disabled, serve as plain text
-		s.serveFile(0, f, currentPath, w, r)
+	// Render markdown files named like an index, or all of them if enabled
+	ext := strings.ToLower(filepath.Ext(currentPath))
+	isMarkdown := ext == ".md" || ext == ".markdown"
+	isIndex := slices.Contains(allowedIndexFiles, filepath.Base(currentPath))
+	if !s.DisableMarkdown && isMarkdown && (s.FullMarkdownRender || isIndex) {
+		s.serveMarkdown(f, currentPath, w, r)
 		return
 	}
 
