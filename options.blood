@@ -172,6 +172,26 @@ priv fn option_env(flag: Flag) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+priv fn option_expected(flag: Flag) -> str {
+    match flag.kind {
+        "int" => "an integer",
+        "strings" => "a CSV list",
+        "string" => "a scalar value",
+        _ => "a boolean",
+    }
+}
+
+priv fn apply_config_option(mut opts: ParsedOptions, flag: Flag, settings: ConfigFile, id: yaml.NodeId) -> Result<(), str> {
+    if flag.kind == "strings" && settings.doc.kind(id) == .Seq {
+        opts.config.force_download_extensions = config_extensions(settings.doc, id)?
+        return .Ok(())
+    }
+    let expected = if flag.kind == "strings" { "a CSV list or a sequence of strings" } else { option_expected(flag) }
+    let value = config_value(settings.doc, id) ?? return .Err(expected)
+    if apply_option(mut opts, flag, value).is_err() { return .Err(expected) }
+    .Ok(())
+}
+
 pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let flags = option_flags()
     let opts = ParsedOptions {}
@@ -186,21 +206,17 @@ pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.F
     opts.config.timezone = std.sys.Env.var("TZ") ?? ":local"
     let settings = config_settings()?
     for flag in flags {
-        if opts.changed.contains(flag.name) || flag.name == "help" || flag.name == "version" { continue }
-        let value = option_env(flag) ?? match settings.get(flag.name) ?? continue {
-            .Scalar(scalar) => scalar,
-            .Extensions(extensions) => {
-                opts.config.force_download_extensions = extensions
-                continue
-            },
-        }
-        if apply_option(mut opts, flag, value).is_err() {
-            let expected = match flag.kind {
-                "int" => "an integer",
-                "strings" => "a CSV list",
-                _ => "a boolean",
+        let name = flag.name
+        if opts.changed.contains(name) || name == "help" || name == "version" { continue }
+        if option_env(flag) is .Some(value) {
+            if apply_option(mut opts, flag, value).is_err() {
+                return .Err("invalid value for setting \"$name\": expected ${option_expected(flag)}")
             }
-            return .Err("invalid value for setting \"${flag.name}\": expected $expected")
+        } else if settings is .Some(file) {
+            let id = file.nodes.get(name) ?? continue
+            if apply_config_option(mut opts, flag, file, id) is .Err(expected) {
+                return .Err("invalid value for setting \"$name\" in ${file.path}: expected $expected")
+            }
         }
     }
     if validate_options(mut opts) is .Err(message) {
