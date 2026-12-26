@@ -122,6 +122,12 @@ func leavesSite(destination string) bool {
 	return false
 }
 
+// staysOnSite reports whether the rule's destination starts with a single
+// slash, which keeps the visitor on this site.
+func (rule *RedirectRule) staysOnSite() bool {
+	return strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//")
+}
+
 // capturesToken reports whether the rule captures the token query parameter.
 func (rule *RedirectRule) capturesToken() bool {
 	value := strings.ReplaceAll(rule.FromParams[middlewares.TokenParam], colonPlaceholder, ":")
@@ -462,11 +468,8 @@ func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQ
 		destination = destURL.String()
 	}
 
-	// If the rule targets a local path, make sure placeholder expansion can't
-	// turn it into a scheme-relative URL ("//evil.com") by collapsing any
-	// duplicate leading slashes introduced by captured values.
-	if strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//") && strings.HasPrefix(destination, "//") {
-		destination = "/" + strings.TrimLeft(destination, "/")
+	if rule.staysOnSite() {
+		destination = middlewares.KeepOnSite(destination)
 	}
 
 	return destination
