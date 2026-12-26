@@ -105,7 +105,7 @@ def check_burst(binary, root):
         for _ in range(128):
             stack.enter_context(paused_download(port, body))
         check_next_request(port, "with paused downloads")
-        with paused_download(port, body) as (_, response):
+        with paused_download(port, body) as (_, response, _):
             assert response.read() == body[PREFIX_SIZE:]
 
 
@@ -114,7 +114,7 @@ def check_logs(binary, root):
         assert send_request(port, "HEAD", "/_/health", {})[0] == 200
         for _ in range(3):
             assert send_request(port, "INVALID", "/sensitive?token=hidden", {})[0] == 405
-        with paused_download(port, bytes(DOWNLOAD_SIZE)) as (_, response):
+        with paused_download(port, bytes(DOWNLOAD_SIZE)) as (_, response, _):
             (root / "site/large.bin").write_bytes(b"")
             try:
                 response.read()
