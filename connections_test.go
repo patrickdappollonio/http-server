@@ -66,7 +66,7 @@ func wantDisconnected(t *testing.T, conn net.Conn, within time.Duration) {
 
 func TestConnectionsWithoutARequestAreClosed(t *testing.T) {
 	bin := loggingBuildWithInit(t, fmt.Sprintf(
-		"requestHeaderTimeout, idleTimeout = %d, %d", time.Second, 2*time.Second))
+		"requestTimeout, idleTimeout = %d, %d", time.Second, 2*time.Second))
 	p := loggingStartBuilt(t, bin, io.Discard, io.Discard)
 
 	for name, tt := range map[string]struct {
@@ -122,7 +122,7 @@ func TestSlowDownloadsAreNotCutOff(t *testing.T) {
 	}
 
 	bin := loggingBuildWithInit(t, fmt.Sprintf(
-		"requestHeaderTimeout, idleTimeout = %d, %d", 500*time.Millisecond, 500*time.Millisecond))
+		"requestTimeout, idleTimeout = %d, %d", 500*time.Millisecond, 500*time.Millisecond))
 	p := loggingStartBuilt(t, bin, io.Discard, io.Discard, "--path", served)
 
 	resp, err := http.Get("http://" + p.addr + "/big.bin")

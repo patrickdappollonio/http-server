@@ -13,8 +13,8 @@ import (
 // shutdownTimeout is how long a stop request waits for open connections.
 var shutdownTimeout = 5 * time.Minute
 
-// requestHeaderTimeout is how long a visitor has to send the headers of a request.
-var requestHeaderTimeout = 10 * time.Second
+// requestTimeout is how long a visitor has to send the headers of a request.
+var requestTimeout = 10 * time.Second
 
 // idleTimeout is how long a connection stays open between requests.
 var idleTimeout = 2 * time.Minute
@@ -36,7 +36,7 @@ func (s *Server) ListenAndServe() error {
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", s.Port),
 		Handler:           s.router(),
-		ReadHeaderTimeout: requestHeaderTimeout,
+		ReadHeaderTimeout: requestTimeout,
 		IdleTimeout:       idleTimeout,
 	}
 
