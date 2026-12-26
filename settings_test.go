@@ -389,6 +389,8 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a misspelled flag in capitals", []string{"--PASWORD=hunter2-fake"}, []string{"\"--PASWORD\"", "\"--password\""}},
 		{"a misspelled flag and a space", []string{"--jwt_key", "hunter2-fake"}, []string{"\"--jwt_key\"", "\"--jwt-key\""}},
 		{"an unknown flag", []string{"--unheard-of=hunter2-fake"}, []string{"\"--unheard-of\""}},
+		{"a misspelled flag that has digits", []string{"--custom-404-cod=hunter2-fake"}, []string{"\"--custom-404-cod\"", "\"--custom-404-code\""}},
+		{"an unknown flag holding digits", []string{"--hunter2-fake"}, []string{"unknown flag"}},
 		{"a colon after the flag", []string{"--password:hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
 		{"a flag and its value in one argument", []string{"--password hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
 		{"a value run into the flag", []string{"--passwordhunter-fake"}, []string{"unknown flag"}},
@@ -1132,6 +1134,28 @@ func settingsNameJourneys(t *testing.T, bin string) {
 			content: "title: fine\npassword=hunter2-fake:\n",
 			want:    []string{file, "line 2", "\"password\"", "colon and a space"},
 			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a setting that has digits written with an underscore",
+			content: "custom_404: missing-fake.html\n",
+			want:    []string{file, "line 1", "\"custom_404\"", "\"custom-404\""},
+		},
+		{
+			name:    "a misspelled setting that has digits",
+			content: "custom-404-cod: 410\n",
+			want:    []string{file, "line 1", "\"custom-404-cod\"", "\"custom-404-code\""},
+		},
+		{
+			name:    "an unknown name holding digits",
+			content: "title: fine\nhunter2-fake: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "digits run into the name of a secret setting",
+			content: "title: fine\njwt-key12345: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"12345"},
 		},
 		{
 			name:    "a value run into the name of a secret setting",
