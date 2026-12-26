@@ -137,7 +137,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 
 			// Logging successful authentication
 			if user := claims["sub"]; user != nil {
-				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", r.URL.Path, user)
+				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", HideTokens(r.URL.Path, RequestTokens(r)), user)
 
 				if issuer := claims["iss"]; issuer != nil {
 					s += fmt.Sprintf(" (issuer: %q)", issuer)

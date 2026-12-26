@@ -216,7 +216,7 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 				urlpath = r.URL.Path + "?" + querystrings.Encode()
 			}
 
-			urlpath = EscapeLogText(urlpath)
+			urlpath = EscapeLogText(HideTokens(urlpath, RequestTokens(r)))
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode
