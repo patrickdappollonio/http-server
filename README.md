@@ -62,7 +62,7 @@ The container takes the same configuration as the standalone binary.
 * **Environment variables.** Use uppercase names with underscores, such as `DISABLE_MARKDOWN=true`. Add `FILE_SERVER_` to avoid collisions. Use `FILE_SERVER_PATH` for `--path` because the shell already uses `PATH`.
 * **Command-line flags.** Pass flags as arguments to the image entrypoint. Set `command` in Compose or `args` in Kubernetes.
 
-The configuration file is optional. Empty files and files containing only comments are valid. To avoid serving files without the intended authentication, the server exits before listening if it cannot read the file or parse its first YAML document as a mapping. Setting names must be unique within each mapping, ignoring case. If present, `username`, `password` and `jwt-key` must be nonempty scalar values.
+The configuration file is optional. Empty files and files containing only comments are valid. The server reads and parses the entire YAML stream before listening and takes settings from the first document, which must be a mapping. Setting names in that mapping must be unique, ignoring case. Command-line flags override environment variables, which override file settings. An effective YAML setting must be a non-null scalar that the option accepts. `force-download-extensions` also accepts a YAML sequence of strings.
 
 ### Static binary
 
