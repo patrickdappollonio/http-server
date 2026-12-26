@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// shutdownTimeout is how long a stop request waits for open connections.
+var shutdownTimeout = 5 * time.Minute
+
 func (s *Server) ListenAndServe() error {
 	// Generate the appropriate templates for the entire server
 	dltemplates, err := s.generateTemplates()

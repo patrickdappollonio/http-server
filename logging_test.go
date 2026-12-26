@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -269,5 +270,46 @@ func TestLoggingEscapesURLText(t *testing.T) {
 
 	if !strings.Contains(output, `gone\nFORGED ENTRY`) {
 		t.Errorf("log does not show the new line in escaped form")
+	}
+}
+
+func TestLoggingStopClosesListenerWhenOutputIsNotRead(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating the output pipe: %v", err)
+	}
+
+	t.Cleanup(func() {
+		pr.Close()
+		pw.Close()
+	})
+
+	// Nothing ever reads pr, so once the pipe is full every log write blocks.
+	p := loggingStart(t, pw)
+
+	blocked := false
+	for i := 0; i < 10 && !blocked; i++ {
+		go loggingGet(p.addr, "/"+strings.Repeat("a", 20_000), 30*time.Second)
+		time.Sleep(100 * time.Millisecond)
+
+		_, err := loggingGet(p.addr, "/_/health", time.Second)
+		blocked = err != nil
+	}
+
+	if !blocked {
+		t.Fatalf("the program kept answering: could not make its output stall")
+	}
+
+	p.cmd.Process.Signal(syscall.SIGTERM)
+
+	if !loggingWaitFor(func() bool {
+		conn, err := net.DialTimeout("tcp", p.addr, time.Second)
+		if err == nil {
+			conn.Close()
+		}
+
+		return err != nil
+	}) {
+		t.Errorf("the program still accepted connections 5s after the stop signal")
 	}
 }
