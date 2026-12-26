@@ -280,6 +280,7 @@ func TestSettings(t *testing.T) {
 
 	t.Run("file", func(t *testing.T) { settingsFileJourneys(t, bin) })
 	t.Run("values", func(t *testing.T) { settingsValueJourneys(t, bin) })
+	t.Run("names", func(t *testing.T) { settingsNameJourneys(t, bin) })
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -296,6 +297,101 @@ func settingsToken(t *testing.T) string {
 	}
 
 	return token
+}
+
+// settingsNameJourneys covers setting names the program does not know, values
+// of the wrong shape, and numbers given where text is expected.
+func settingsNameJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	unknown := []struct {
+		name    string
+		content string
+		want    []string
+		absent  []string
+	}{
+		{
+			name:    "a misspelled setting",
+			content: "pasword: hunter2-fake\n",
+			want:    []string{file, "pasword", "password"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a setting written with underscores",
+			content: "disable_markdown: true\n",
+			want:    []string{file, "disable_markdown", "disable-markdown"},
+		},
+		{
+			name:    "a setting that does not exist",
+			content: "title: fine\nunheard-of: 1\n",
+			want:    []string{file, "unheard-of"},
+		},
+		{
+			name:    "several unknown settings",
+			content: "first-oddity: 1\nsecond-oddity: 2\n",
+			want:    []string{"first-oddity", "second-oddity"},
+		},
+	}
+
+	for _, tt := range unknown {
+		t.Run(tt.name+" in the settings file stops startup naming it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	shapes := []struct {
+		name    string
+		content string
+		setting string
+		absent  []string
+	}{
+		{"a list for the JWT key", "jwt-key: [leaky-key-one, leaky-key-two]\n", "jwt-key", []string{"leaky-key"}},
+		{"a list for the password", "username: bob\npassword: [leaky-pass-one]\n", "password", []string{"leaky-pass"}},
+		{"a mapping for the username", "username: {leaky: name}\n", "username", []string{"leaky"}},
+		{"a list for the port", "port: [1, 2]\n", "port", nil},
+		{"a mapping for the title", "title: {a: b}\n", "title", nil},
+		{"a list for a true or false setting", "cors: [true]\n", "cors", nil},
+	}
+
+	for _, tt := range shapes {
+		t.Run(tt.name+" stops startup naming the setting", func(t *testing.T) {
+			run := settingsRun{Files: map[string]string{file: tt.content}}
+			if tt.setting == "port" {
+				run.NoPortFlag = true
+			}
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.setting)
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	// Numbers have always worked wherever text is expected
+	t.Run("a number as the password still logs in", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: bobfake\npassword: 12345\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "12345", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the right password, got %d", got.Status)
+		}
+
+		if got := s.get(t, "/hello.txt", "bobfake", "wrong", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 with a wrong password, got %d", got.Status)
+		}
+	})
+
+	t.Run("a number as the title still shows", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "title: 2024\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>2024</title>") {
+			t.Errorf("expected the title 2024 in the page, got:\n%s", got.Body)
+		}
+	})
 }
 
 // settingsValueJourneys covers values from the environment and the settings
