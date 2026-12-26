@@ -904,3 +904,20 @@ func TestRequestsWhileTheServedFolderIsRepointedAreAnswered(t *testing.T) {
 		visitors.Wait()
 	}
 }
+
+func TestFolderNamedLikeAnIndexFileIsNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"html/index.html/page.txt": "page",
+		"htm/index.htm/page.txt":   "page",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	for _, target := range []string{"/html/", "/htm/", "/html/?output=plain-list"} {
+		t.Run(target, func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, served) {
+				t.Errorf("GET %s = %d %q, want 404 without details", target, got.status, got.body)
+			}
+		})
+	}
+}
