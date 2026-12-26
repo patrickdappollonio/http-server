@@ -398,8 +398,8 @@ func knownSettings(flags *pflag.FlagSet) []string {
 // and the long ones that text editors put in its place.
 const dashes = "-\u2013\u2014"
 
-// reDashItem matches the start of a list item, other than the first, that
-// starts with a dash.
+// reDashItem matches a dash that starts a list item after a comma, a space
+// or a quote.
 var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
 
 // valueMistakes reports each value in args that its flag accepts and that is
@@ -462,7 +462,7 @@ func dashValue(f *pflag.Flag, value string, joined bool) error {
 
 	if _, ok := f.Value.(pflag.SliceValue); ok && reDashItem.MatchString(value) {
 		return fmt.Errorf(
-			"the %q flag has an item after the first that starts with a dash and is not shown, as it may be another flag: give such an item on its own, joined to the flag with an equals sign",
+			"the %q flag has an item that starts with a dash and is not shown, as it may be another flag: give such an item on its own, joined to the flag with an equals sign and with nothing before its dash",
 			"--"+f.Name,
 		)
 	}
