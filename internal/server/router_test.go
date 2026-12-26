@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -828,34 +829,70 @@ func TestJWTSignIn(t *testing.T) {
 	valid := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	const rejected = "not-a-token"
 
+	hourAgo, inAnHour := time.Now().Add(-time.Hour).Unix(), time.Now().Add(time.Hour).Unix()
+	dated := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": hourAgo})
+	expired := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": hourAgo, "iat": hourAgo})
+	issuedLater := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": inAnHour})
+	noExpiry := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "iat": hourAgo})
+	zeroExpiry := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": 0, "iat": hourAgo})
+	zeroIssueTime := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": 0})
+	zeroDates := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": 0, "iat": 0})
+
 	tests := []struct {
-		name       string
-		target     string
-		header     string
-		wantStatus int
+		name        string
+		target      string
+		header      string
+		timed       bool // whether --ensure-unexpired-jwt is on
+		wantStatus  int
+		wantWarning string // start of the warning; empty when the log must hold none
 	}{
 		{name: "token in the Authorization header", target: "/a.txt", header: "Authorization: Bearer " + valid, wantStatus: 200},
 		{name: "token in the token parameter", target: "/a.txt?token=" + valid, wantStatus: 200},
 		{name: "no token", target: "/a.txt", wantStatus: 401},
-		{name: "rejected token", target: "/a.txt?token=" + rejected, wantStatus: 401},
+		{name: "rejected token", target: "/a.txt?token=" + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid token parameter after an empty one", target: "/a.txt?token=&token=" + valid, wantStatus: 401},
-		{name: "valid token parameter after a rejected one", target: "/a.txt?token=" + rejected + "&token=" + valid, wantStatus: 401},
-		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401},
+		{name: "valid token parameter after a rejected one", target: "/a.txt?token=" + rejected + "&token=" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid Authorization header beside a rejected token parameter", target: "/a.txt?token=" + rejected, header: "Authorization: Bearer " + valid, wantStatus: 200},
+
+		{name: "dated token with date checks", target: "/a.txt?token=" + dated, timed: true, wantStatus: 200},
+		{name: "expired token with date checks", target: "/a.txt?token=" + expired, timed: true, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "token issued later with date checks", target: "/a.txt?token=" + issuedLater, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: token issued in the future for url: /a.txt"},
+		{name: "token without expiry with date checks", target: "/a.txt?token=" + noExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'exp' claim for url: /a.txt"},
+		{name: "token without dates with date checks", target: "/a.txt?token=" + valid, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'exp' claim for url: /a.txt"},
+		{name: "zero expiry with date checks", target: "/a.txt?token=" + zeroExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /a.txt"},
+		{name: "zero issue time with date checks", target: "/a.txt?token=" + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /a.txt"},
+		{name: "zero expiry and issue time with date checks", target: "/a.txt", header: "Authorization: Bearer " + zeroDates, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /a.txt"},
+		{name: "zero expiry and issue time without date checks", target: "/a.txt?token=" + zeroDates, wantStatus: 200},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			site := startRouterSite(t, &Server{JWTSigningKey: logEscapeKey}, map[string]string{"a.txt": "hello"})
+			s := &Server{JWTSigningKey: logEscapeKey, ValidateTimedJWT: tt.timed}
+			site := startRouterSite(t, s, map[string]string{"a.txt": "hello"})
 
 			var headers []string
 			if tt.header != "" {
 				headers = append(headers, tt.header)
 			}
 			res := site.get(t, tt.target, headers...)
+			site.Close()
 
 			if res.StatusCode != tt.wantStatus {
 				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, tt.wantStatus)
+			}
+
+			var warnings []string
+			for line := range strings.SplitSeq(site.log.String(), "\n") {
+				if warning, ok := strings.CutPrefix(line, "[WARNING] >>> "); ok {
+					warnings = append(warnings, warning)
+				}
+			}
+			if tt.wantWarning == "" && len(warnings) != 0 {
+				t.Errorf("GET %s logged the warnings %q, want none", tt.target, warnings)
+			}
+			if tt.wantWarning != "" && (len(warnings) != 1 || !strings.HasPrefix(warnings[0], tt.wantWarning)) {
+				t.Errorf("GET %s logged the warnings %q, want one that starts with %q", tt.target, warnings, tt.wantWarning)
 			}
 		})
 	}
