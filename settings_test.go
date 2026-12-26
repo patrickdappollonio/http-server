@@ -313,6 +313,70 @@ func TestSettings(t *testing.T) {
 	t.Run("precedence", func(t *testing.T) { settingsPrecedenceJourneys(t, bin) })
 	t.Run("flags", func(t *testing.T) { settingsFlagJourneys(t, bin) })
 	t.Run("words", func(t *testing.T) { settingsWordJourneys(t, bin) })
+	t.Run("stylesheet", func(t *testing.T) { settingsStylesheetJourneys(t, bin) })
+}
+
+// settingsStylesheetJourneys covers where a custom stylesheet may live: only
+// inside the served folder.
+func settingsStylesheetJourneys(t *testing.T, bin string) {
+	inside := []struct {
+		name  string
+		path  string
+		sheet string
+	}{
+		{"directly in the served folder", "site", "site/theme.css"},
+		{"in a subfolder of the served folder", "site", "site/assets/theme.css"},
+		{"in the working directory being served", ".", "theme.css"},
+		{"anywhere while the whole filesystem is served", "/", "theme.css"},
+		{"in a served folder written with a trailing slash", "site/", "site/theme.css"},
+		{"named with two leading dots", "site", "site/..theme.css"},
+	}
+
+	for _, tt := range inside {
+		t.Run("a stylesheet "+tt.name+" starts the server", func(t *testing.T) {
+			settingsRun{
+				Files: map[string]string{tt.sheet: "body {}"},
+				Args:  []string{"--path", tt.path, "--custom-css-file", tt.sheet},
+			}.start(t, bin).serving(t)
+		})
+	}
+
+	outside := []struct {
+		name  string
+		path  string
+		sheet string
+		files map[string]string
+	}{
+		{
+			"in a folder whose name begins with the served folder's", "site2", "site2-private/s.css",
+			map[string]string{"site2/": "", "site2-private/s.css": "body {}"},
+		},
+		{
+			"beside the served folder with a name that begins with its name", "site", "site.css",
+			map[string]string{"site/": "", "site.css": "body {}"},
+		},
+		{
+			"reached by climbing out of the served folder", "site", "site/../theme.css",
+			map[string]string{"site/": "", "theme.css": "body {}"},
+		},
+		{
+			"reached by climbing into a similarly named folder", "site", "site/../site-private/theme.css",
+			map[string]string{"site/": "", "site-private/theme.css": "body {}"},
+		},
+		{"that is the served folder itself", "site", "site", map[string]string{"site/": ""}},
+		{"that is the folder above the served one", "site", "site/..", map[string]string{"site/": ""}},
+	}
+
+	for _, tt := range outside {
+		t.Run("a stylesheet "+tt.name+" stops startup", func(t *testing.T) {
+			out := settingsRun{
+				Files: tt.files,
+				Args:  []string{"--path", tt.path, "--custom-css-file", tt.sheet},
+			}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "is outside the server's path")
+		})
+	}
 }
 
 // settingsWordJourneys covers words in the command line that are not flags.
