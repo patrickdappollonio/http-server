@@ -89,6 +89,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
 	first, second := token[:len(token)/2], token[len(token)/2:]
+	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 
 	tests := []struct {
 		name         string
@@ -138,6 +139,31 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			name:         "token from the Authorization header is dropped",
 			rule:         "/go?session=:s https://example.test/x?s=:s temporary",
 			target:       "/go?session=" + token,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?s=",
+		},
+		{
+			name:         "second token parameter sent again under another name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&token=" + other + "&copy=" + other + "&a=1",
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "token parameter after an empty one, sent again under another name, is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=&token=" + other + "&copy=" + percentEncode(other) + "&a=1",
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "third token parameter with an encoded name, captured from the path, is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + other + "?token=" + token + "&token=x&%74oken=" + other,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token parameter beside the Authorization header, captured under another name, is dropped",
+			rule:         "/go?session=:s https://example.test/x?s=:s temporary",
+			target:       "/go?session=" + other + "&token=" + other,
 			header:       "Authorization: Bearer " + token,
 			wantLocation: "https://example.test/x?s=",
 		},
@@ -439,6 +465,7 @@ func TestRuleSendingTokenOffSiteStopsStartup(t *testing.T) {
 func TestRedirectLogHidesToken(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
+	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 	const temporary = " (status: 302)\n"
 
 	tests := []struct {
@@ -485,6 +512,12 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			target: "/s/" + token,
 			header: "Authorization: Bearer " + token,
 			want:   `REDIR "/s/REDACTED" -> "/files/REDACTED"` + temporary,
+		},
+		{
+			name:   "second token parameter sent again under another name and in the path",
+			rule:   "/s/:id?! /files/:id temporary",
+			target: "/s/" + other + "?token=" + token + "&%74oken=" + other + "&copy=" + percentEncode(other),
+			want:   `REDIR "/s/REDACTED?token=REDACTED&%74oken=REDACTED&copy=REDACTED" -> "/files/REDACTED?token=REDACTED&token=REDACTED&copy=REDACTED"` + temporary,
 		},
 		{
 			name:   "token parameter without JWT",
@@ -649,5 +682,42 @@ func TestRepeatVisitBehindLoginIsNotModified(t *testing.T) {
 	}
 	if got := repeat.Header.Get("Cache-Control"); got != "private, no-cache" {
 		t.Errorf("repeat visit has Cache-Control %q, want %q", got, "private, no-cache")
+	}
+}
+
+func TestJWTSignIn(t *testing.T) {
+	valid := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	const rejected = "not-a-token"
+
+	tests := []struct {
+		name       string
+		target     string
+		header     string
+		wantStatus int
+	}{
+		{name: "token in the Authorization header", target: "/a.txt", header: "Authorization: Bearer " + valid, wantStatus: 200},
+		{name: "token in the token parameter", target: "/a.txt?token=" + valid, wantStatus: 200},
+		{name: "no token", target: "/a.txt", wantStatus: 401},
+		{name: "rejected token", target: "/a.txt?token=" + rejected, wantStatus: 401},
+		{name: "valid token parameter after an empty one", target: "/a.txt?token=&token=" + valid, wantStatus: 401},
+		{name: "valid token parameter after a rejected one", target: "/a.txt?token=" + rejected + "&token=" + valid, wantStatus: 401},
+		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401},
+		{name: "valid Authorization header beside a rejected token parameter", target: "/a.txt?token=" + rejected, header: "Authorization: Bearer " + valid, wantStatus: 200},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			site := startRouterSite(t, &Server{JWTSigningKey: logEscapeKey}, map[string]string{"a.txt": "hello"})
+
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, tt.header)
+			}
+			res := site.get(t, tt.target, headers...)
+
+			if res.StatusCode != tt.wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, tt.wantStatus)
+			}
+		})
 	}
 }
