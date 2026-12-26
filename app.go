@@ -318,6 +318,17 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
+	flags.VisitAll(func(f *pflag.Flag) {
+		list, ok := f.Value.(pflag.SliceValue)
+		if !ok {
+			return
+		}
+
+		if slices.ContainsFunc(list.GetSlice(), func(item string) bool { return strings.TrimSpace(item) == "" }) {
+			problems = append(problems, fmt.Errorf("the %q setting has an empty item", f.Name))
+		}
+	})
+
 	return errors.Join(problems...)
 }
 
@@ -634,7 +645,12 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, sou
 				return "", source, true, fmt.Errorf("the %q setting in %s must be a list of single values", f.Name, source)
 			}
 
-			items = append(items, fmt.Sprint(item))
+			text := fmt.Sprint(item)
+			if item == nil || strings.TrimSpace(text) == "" {
+				return "", source, true, fmt.Errorf("the %q setting in %s has an empty item", f.Name, source)
+			}
+
+			items = append(items, text)
 		}
 
 		var csvLine strings.Builder
