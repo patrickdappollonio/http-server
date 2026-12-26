@@ -64,7 +64,7 @@ The command line only takes flags. A word that is not a flag stops the server, s
 
 A path, custom 404 page, custom stylesheet or path prefix that cannot be used is left out of the message when it may hold a secret, which is when it has an equals sign or contains `pass` or `jwt` in any letter case: a mistyped setting can put a password there. The message names the setting instead.
 
-When the configuration file is not valid YAML, the line in the message is where to start looking: the mistake is near it or further down.
+When the configuration file is not valid YAML, the line in the message is the one the YAML parser reported. The mistake may be on another line, before or after it: a quote left open on the first line is reported at the end of the file.
 
 In the configuration file and in environment variables, true or false settings take `true`, `false`, `yes`, `no`, `on`, `off`, `1` and `0`.
 
