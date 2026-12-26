@@ -24,7 +24,9 @@ func startSite(t *testing.T, s *Server) string {
 
 	s.Port = 5000
 	s.ETagMaxSize = "5M"
-	s.LogOutput = io.Discard
+	if s.LogOutput == nil {
+		s.LogOutput = io.Discard
+	}
 
 	if err := s.Validate(); err != nil {
 		t.Fatalf("Validate() returned unexpected error: %v", err)
@@ -470,7 +472,7 @@ func TestKubernetesStyleMountSwapTakesEffect(t *testing.T) {
 }
 
 func TestOrdinaryFilesKeepTheirAnswers(t *testing.T) {
-	served := newSite(t, map[string]string{"page.txt": "0123456789", "locked/page.txt": "page"})
+	served := newSite(t, map[string]string{"page.txt": "0123456789"})
 	addr := startSite(t, &Server{Path: served, ETagDisabled: true})
 
 	full := get(t, addr, "/page.txt")
@@ -487,13 +489,60 @@ func TestOrdinaryFilesKeepTheirAnswers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(served, "caf\xe9.txt"), []byte("latin"), 0o644); err == nil {
 		wantBody(t, addr, "/caf%E9.txt", "latin")
 	}
+}
+
+// serverLog collects what a running server logs.
+type serverLog struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *serverLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *serverLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+// The server opens every folder on the way to a file, so that the file can't
+// be swapped for one outside the served folder. A folder it may enter but not
+// read, such as one with mode 0711 owned by someone else, is the price.
+func TestFoldersTheServerCannotReadAreNotServed(t *testing.T) {
+	served := newSite(t, map[string]string{"locked/page.txt": "page", "locked/sub/inner.txt": "inner"})
 
 	locked := filepath.Join(served, "locked")
 	if err := os.Chmod(locked, 0o311); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o755) })
-	wantBody(t, addr, "/locked/page.txt", "page")
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("this user can read a folder whatever its mode")
+	}
+
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
+
+	for _, target := range []string{"/locked/page.txt", "/locked/sub/inner.txt", "/locked/sub/", "/locked/"} {
+		t.Run(target, func(t *testing.T) {
+			earlier := len(logged.String())
+
+			got := get(t, addr, target)
+			if got.status != http.StatusInternalServerError && got.status != http.StatusNotFound {
+				t.Errorf("GET %s = %d %q, want an error or 404", target, got.status, got.body)
+			}
+			if strings.Contains(got.body, served) || strings.Contains(got.body, "denied") {
+				t.Errorf("GET %s = %q, want no details", target, got.body)
+			}
+			if entry := logged.String()[earlier:]; !strings.Contains(entry, "permission denied") {
+				t.Errorf("GET %s logged %q, want it to name the missing permission", target, entry)
+			}
+		})
+	}
 }
 
 // Kubernetes deletes the old version of a mount right after switching to the
