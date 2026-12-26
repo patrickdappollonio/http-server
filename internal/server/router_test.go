@@ -313,3 +313,98 @@ func TestRuleSendingTokenOffSiteStopsStartup(t *testing.T) {
 		})
 	}
 }
+
+func TestRedirectLogHidesToken(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	encoded := percentEncode(token)
+	const temporary = " (status: 302)\n"
+
+	tests := []struct {
+		name   string
+		rule   string
+		target string
+		header string
+		noJWT  bool
+		want   string
+	}{
+		{
+			name:   "kept on this site",
+			rule:   "/old?! /new temporary",
+			target: "/old?a=1&token=" + token + "&b=2",
+			want:   `REDIR "/old?a=1&token=REDACTED&b=2" -> "/new?a=1&token=REDACTED&b=2"` + temporary,
+		},
+		{
+			name:   "sent off the site",
+			rule:   "/go?! https://example.test/x temporary",
+			target: "/go?token=" + token + "&a=1",
+			want:   `REDIR "/go?token=REDACTED&a=1" -> "https://example.test/x?a=1"` + temporary,
+		},
+		{
+			name:   "encoded and repeated",
+			rule:   "/old?! /new temporary",
+			target: "/old?%74oken=" + encoded + "&token=other",
+			want:   `REDIR "/old?%74oken=REDACTED&token=REDACTED" -> "/new?token=REDACTED&token=REDACTED"` + temporary,
+		},
+		{
+			name:   "under another name and in the path",
+			rule:   "/s/:id?session=:s&token=:t /files/:t/:id?s=:s temporary",
+			target: "/s/" + encoded + "?session=x" + token + "y&token=" + token,
+			want:   `REDIR "/s/REDACTED?session=xREDACTEDy&token=REDACTED" -> "/files/REDACTED/REDACTED?s=xREDACTEDy"` + temporary,
+		},
+		{
+			name:   "encoded twice",
+			rule:   "/s/:id /files/:id temporary",
+			target: "/s/" + url.PathEscape(encoded) + "?token=" + token,
+			want:   `REDIR "/s/REDACTED?token=REDACTED" -> "/files/REDACTED"` + temporary,
+		},
+		{
+			name:   "sent in the Authorization header and in the path",
+			rule:   "/s/:id /files/:id temporary",
+			target: "/s/" + token,
+			header: "Authorization: Bearer " + token,
+			want:   `REDIR "/s/REDACTED" -> "/files/REDACTED"` + temporary,
+		},
+		{
+			name:   "token parameter without JWT",
+			rule:   "/go?token=:t&b=:b https://example.test/x?t=:t&b=:b temporary",
+			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
+			noJWT:  true,
+			want:   `REDIR "/go?token=REDACTED&b=REDACTED" -> "https://example.test/x?t=REDACTED&b=REDACTED"` + temporary,
+		},
+		{
+			name:   "token value that is part of the hidden mark",
+			rule:   "/old?! /new temporary",
+			target: "/old?token=RED&token=DACT",
+			noJWT:  true,
+			want:   `REDIR "/old?token=REDACTED&token=REDACTED" -> "/new?token=REDACTED&token=REDACTED"` + temporary,
+		},
+		{
+			name:   "ordinary redirect",
+			rule:   "/old/:splat?! https://example.test/:splat temporary",
+			target: "/old/a/b%20c?x=1&tokens=2",
+			want:   `REDIR "/old/a/b%20c?x=1&tokens=2" -> "https://example.test/a/b%20c?x=1&tokens=2"` + temporary,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{JWTSigningKey: logEscapeKey}
+			if tt.noJWT {
+				s.JWTSigningKey = ""
+			}
+			site := startRouterSite(t, s, map[string]string{"_redirections": tt.rule})
+
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, tt.header)
+			}
+			site.get(t, tt.target, headers...)
+			site.Close()
+
+			got, _, _ := strings.Cut(site.log.String(), "GET ")
+			if got != tt.want {
+				t.Errorf("GET %s logged %q, want %q", tt.target, got, tt.want)
+			}
+		})
+	}
+}
