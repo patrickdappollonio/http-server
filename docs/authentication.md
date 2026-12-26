@@ -4,7 +4,9 @@
 
 ### Plain username and password
 
-You can enable basic authentication by using the `--username` and `--password` flags. If both flags are provided, the server will require the provided username and password to access its contents.
+You can enable basic authentication by using the `--username` and `--password` flags. If both flags are provided, the server will require the provided username and password to access its contents. A username without a password, or a password without a username, stops the server at startup, and an empty value counts as not set.
+
+Some systems, such as Windows, set the `USERNAME` environment variable to the name of the logged in user. If it is the only place a username comes from and no password is set, it is ignored and the server starts without basic authentication, or with JWT if a key is set. Together with a password, `USERNAME` is used as the username. `FILE_SERVER_USERNAME`, `HTTP_USER` and the `--username` flag are always taken as a username.
 
 This is the simplest form of authentication. The username and password are sent in plain text over the network if you are not serving `http-server` via HTTPS. As such, it's not recommended for production use. If you still decide to use it, use a strong password.
 

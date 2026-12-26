@@ -23,13 +23,16 @@ http-server --force-download-extensions Dockerfile,.env
 http-server --force-download-extensions jpg --force-download-extensions min.js
 ```
 
-3. In a configuration file (.http-server.yaml):
+3. In a configuration file (.http-server.yaml), as a list or as comma-separated text:
 ```yaml
 force-download-extensions:
   - jpg
   - min.js
   - Dockerfile
   - .env
+```
+```yaml
+force-download-extensions: jpg,min.js,Dockerfile,.env
 ```
 
 4. As environment variables:
