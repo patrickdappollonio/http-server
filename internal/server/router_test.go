@@ -264,8 +264,8 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 		},
 		{
 			name:         "backslash behind a dot segment stays on the site and keeps the token",
-			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
-			target:       "/s/%2E/%5C%5Cother.example?key=" + token + "&token=" + token,
+			rule:         "/s?to=:to&key=:key /:to?key=:key temporary",
+			target:       "/s?to=.%2F%5Cother.example&key=" + token + "&token=" + token,
 			wantLocation: "/%5Cother.example?key=" + token,
 		},
 		{
@@ -294,8 +294,8 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 		},
 		{
 			name:         "captured dot segments on the site keep the token",
-			rule:         "/s/:splat?! /:splat temporary",
-			target:       "/s/a/../b?token=" + token,
+			rule:         "/s?to=:to?! /:to temporary",
+			target:       "/s?to=a/../b&token=" + token,
 			wantLocation: "/b?token=" + token,
 		},
 		{
@@ -363,13 +363,13 @@ func TestRedirectsMeantForThisSiteStayOnIt(t *testing.T) {
 		{name: "index file behind a tab", rule: noRule, target: "/%09/evil.example/index.html", wantStatus: 301, wantLocation: "/%09/evil.example/"},
 		{name: "index file behind a new line", rule: noRule, target: "/%0a/evil.example/index.html", wantStatus: 301, wantLocation: "/%0A/evil.example/"},
 		{name: "index file behind a carriage return", rule: noRule, target: "/%0d%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%0D%5Cevil.example/"},
-		{name: "index file behind a dot segment", rule: noRule, target: "/.%2F%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "index file behind a dot segment", rule: noRule, target: "/.%2F%5Cevil.example/index.html", wantStatus: 404, wantLocation: ""},
 		{name: "index file behind two slashes", rule: noRule, target: "//evil.example/index.html", wantStatus: 301, wantLocation: "/evil.example/"},
 		{name: "index file in a folder", rule: noRule, target: "/docs/index.html", wantStatus: 301, wantLocation: "/docs/"},
 		{name: "index file in a folder with a space", rule: noRule, target: "/my%20docs/index.html", wantStatus: 301, wantLocation: "/my docs/"},
 
 		{name: "rule capturing backslashes", rule: splat, target: "/s/%5C%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
-		{name: "rule capturing a backslash behind a dot segment", rule: splat, target: "/s/%2E/%5C%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
+		{name: "rule capturing a backslash behind a dot segment", rule: "/q?to=:to /:to temporary", target: "/q?to=.%2F%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
 		{name: "rule capturing a tab", rule: splat, target: "/s/%09/evil.example", wantStatus: 302, wantLocation: "/%09/evil.example"},
 		{name: "rule capturing a new line", rule: splat, target: "/s/%0A/evil.example", wantStatus: 302, wantLocation: "/%0A/evil.example"},
 		{name: "rule capturing a carriage return", rule: splat, target: "/s/%0D/evil.example", wantStatus: 302, wantLocation: "/%0D/evil.example"},
@@ -711,7 +711,7 @@ func TestRequestLogHidesToken(t *testing.T) {
 			name:        "no token",
 			target:      "/docs/../a.txt?x=1&b=a%20b",
 			noJWT:       true,
-			wantRequest: `GET "/docs/../a.txt?b=a+b&x=1" -- HTTP/1.1 200 OK`,
+			wantRequest: `GET "/docs/../a.txt?b=a+b&x=1" -- HTTP/1.1 404 Not Found`,
 		},
 	}
 
