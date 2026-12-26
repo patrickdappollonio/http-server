@@ -368,6 +368,28 @@ func settingsWordJourneys(t *testing.T, bin string) {
 			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want...)
 		})
 	}
+
+	// A shell asks for completions from whatever folder it is in, and they
+	// have nothing to do with the settings file there
+	completions := []struct {
+		name     string
+		args     []string
+		settings string
+		want     string
+	}{
+		{"the completion command next to a settings file", []string{"completion", "bash"}, "title: fake\n", "bash completion"},
+		{"the completion command next to a settings file that cannot be used", []string{"completion", "bash"}, "password hunter2-fake\n- fake\n", "bash completion"},
+		{"a completion request next to a settings file", []string{"__complete", "--pa"}, "title: fake\n", "--path"},
+		{"a completion request next to a settings file that cannot be used", []string{"__complete", "--pa"}, "unheard-of: fake\n", "--path"},
+	}
+
+	for _, tt := range completions {
+		t.Run(tt.name+" still ends without starting the server", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, NoPortFlag: true, Files: map[string]string{".http-server.yaml": tt.settings}}
+
+			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want)
+		})
+	}
 }
 
 // settingsFlagJourneys covers mistakes in the command line, which can hold
