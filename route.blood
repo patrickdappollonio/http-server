@@ -172,7 +172,7 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
     if r.path == "${c.prefix}_/health" { return message(200, "OK") }
     let assets = assets_base(c)
     if r.path.starts_with(assets) {
-        let reply = embedded_file(r, r.path[assets.len()..r.path.len()].clone())
+        let reply = embedded_file(c, r, r.path[assets.len()..r.path.len()].clone())
         if reply.status < 400 { reply.headers.push("Cache-Control: public, max-age=31536000\r\n") }
         return reply
     }
@@ -192,7 +192,7 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
 
 priv fn route(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    if r.method != "GET" && r.method != "HEAD" { return message(405, "405 method not allowed") }
+    if r.method != "GET" && r.method != "HEAD" { return method_not_allowed() }
     if contains_filtered(r.path) { return http_error(404, "404 not found") }
     let reply = dispatch(c, rules, r, mut opened)
     apply_headers(c, r, mut reply)

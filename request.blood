@@ -21,6 +21,22 @@ priv fn request_field(rx: [u8], h: http.RequestHead, key: str) -> str {
     http.text(rx, start, start + span.len.to_u64()) ?? ""
 }
 
+priv fn tag_fields(rx: [u8], h: http.RequestHead, key: str) -> str {
+    let remaining = h.headers
+    let end = remaining.off + remaining.len
+    let list = ""
+    loop {
+        let span = http.header_in(rx, remaining, key) ?? break
+        let start = span.off.to_u64()
+        if !list.is_empty() { list.push(",") }
+        list.push(http.text(rx, start, start + span.len.to_u64()) ?? "")
+        let next = span.off + span.len
+        if next >= end { break }
+        remaining = std.bytes.Span { off: next, len: end - next }
+    }
+    list
+}
+
 priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
     let path = ""
     std.enc.push_percent_decode(mut path, http.path(rx, h)) ?? return .None
@@ -37,8 +53,8 @@ priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
         encoding: request_field(rx, h, "Accept-Encoding")
         ranges: request_field(rx, h, "Range")
         if_range: request_field(rx, h, "If-Range")
-        if_match: request_field(rx, h, "If-Match")
-        if_none_match: request_field(rx, h, "If-None-Match")
+        if_match: tag_fields(rx, h, "If-Match")
+        if_none_match: tag_fields(rx, h, "If-None-Match")
         if_modified: request_field(rx, h, "If-Modified-Since")
         if_unmodified: request_field(rx, h, "If-Unmodified-Since")
     })

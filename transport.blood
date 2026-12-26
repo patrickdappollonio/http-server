@@ -83,7 +83,7 @@ priv fn reject(mut client: Client, mut next: u64, r: Request, status: u64, reaso
     }
     client.pending = false
     client.response.close = true
-    let reply = if status == 405 { message(405, "405 method not allowed") }
+    let reply = if status == 405 { method_not_allowed() }
         else { message(status, "$status ${status_text(status)}") }
     prepare_reply(mut client.response, r, move reply)
 }
