@@ -61,6 +61,8 @@ test "redirects match segments and the first query value and preserve ordered ex
         ("/:id?name=foo\\:bar /posts/:id temporary", "/123", "name=foo%3Abar", "/posts/123"),
         ("/pick/:id?key=:value?! /target/:id?selected=:value temporary", "/pick/a b", "key=two+words&selected=no&q=a%2Bb&q=*&bad=%zz", "/target/a%20b?selected=two+words&q=a%2Bb&q=%2A&bad=%25zz"),
         ("/old/* /* temporary", "/old///other.example", "", "/other.example"),
+        ("/old/:name?key=:q /:name?q=:q temporary", path_key(b"/old/a%FF\xff\n"), "key=%00FF", "/a%25FF%FF%0A?q=%00FF"),
+        ("/old/*?! /* temporary", path_key(b"/old/sub/a\xff"), "q=1", "/sub/a%FF?q=1"),
         ("/old?next=:url /:url temporary", "/old", "next=%5Cother.example", "/%5Cother.example"),
         ("/old/* //other.example/* temporary", "/old/123", "", "//other.example/123"),
     ]

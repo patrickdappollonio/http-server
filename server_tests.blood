@@ -283,13 +283,13 @@ test "HTTP/1.0 headers for streamed gzip files use connection close" {
     }
 }
 
-priv fn get_target(c: Config, target: str) -> Reply
+priv fn get_target(c: Config, target: str, rules: Vec<Rule> = []) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
     let raw = "GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n"
     let head = http.parse_head(raw, raw.len()) ?? return message(400, "")
     let .Some(r) = read_request(raw, head) else { return message(400, "") }
     let opened = Vec.new_linear<std.os.Fd>()
-    let reply = route(c, [], r, mut opened)
+    let reply = route(c, rules, r, mut opened)
     for file in move opened { std.sys.Fs.close(move file) ?? () }
     reply
 }
@@ -367,6 +367,17 @@ test "native filenames outside UTF-8 retain distinct links and plain bytes" {
             assert get_target(c, "/abc%EF%BF%BD.txt").size == 5
             std.sys.write_text("$root/abc%FF.txt", "literal")?
             assert get_target(c, "/abc%25FF.txt").size == 7
+            let .Ok(rules) = parse_redirects("/old/* /:splat temporary") else { assert false; return }
+            let cases: Vec<(str, u64)> = [("/abc%FF.txt", 4), ("/abc%25FF.txt", 7)]
+            for (path, size) in cases {
+                let redirect = get_target(c, "/old$path", rules)
+                assert redirect.status == 302
+                let location = redirect_split(redirect.headers, "Location: ").after
+                let target = redirect_split(location, "\r\n").before
+                assert target == path
+                let download = get_target(c, target, rules)
+                assert download.status == 200 && download.size == size
+            }
             std.sys.Fs.symlink("abc�.txt", "$root/link")?
             std.sys.Fs.rename_os(std.path.OsPath.from_str("$root/link"), file)?
             assert get_target(c, "/abc%FF.txt").size == 5

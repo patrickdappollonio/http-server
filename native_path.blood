@@ -41,6 +41,10 @@ priv fn path_bytes(key: str) -> Vec<u8> {
     bytes
 }
 
+priv fn redirect_path_capture(key: str) -> str {
+    key.replace("%", "%25").replace("\0", "%")
+}
+
 priv fn display_path(key: str) -> str {
     if !key.contains("\0") { return key.clone() }
     std.text.from_utf8_lossy(path_bytes(key))

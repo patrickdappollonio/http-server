@@ -154,13 +154,14 @@ priv fn redirect_match(rule: Rule, parts: Vec<str>, fields: Vec<RedirectField>) 
         let value = parts[i]
         if pattern == "*" || pattern == ":splat" {
             if i + 1 != rule.segments.len() { return .None }
-            params.insert("splat", std.text.join(parts.slice(i, parts.len()), "/"))
+            let tail = std.text.join(parts.slice(i, parts.len()), "/")
+            params.insert("splat", redirect_path_capture(tail))
             break
         }
         if parts.len() != rule.segments.len() && i + 1 == rule.segments.len() { return .None }
         if pattern.starts_with(":") {
             if value.is_empty() { return .None }
-            params.insert(pattern[1..pattern.len()].clone().replace("\0", ":"), value.clone())
+            params.insert(pattern[1..pattern.len()].clone().replace("\0", ":"), redirect_path_capture(value))
         } else if pattern.replace("\0", ":") != value { return .None }
     }
     for key in rule.query.keys_view() {
