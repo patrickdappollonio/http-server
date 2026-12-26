@@ -1,15 +1,20 @@
 package middlewares
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+// redacted stands in log lines for the values they hide.
+const redacted = "REDACTED"
 
 type logResponseWriter struct {
 	rw           http.ResponseWriter
@@ -76,6 +81,49 @@ func HoldsToken(text string, tokens []string) bool {
 	}
 
 	return false
+}
+
+// HideTokens returns rawURL with the values of its token parameters, and every
+// other place that holds one of tokens, encoded or not, replaced by REDACTED.
+func HideTokens(rawURL string, tokens []string) string {
+	spans := tokenParamSpans(rawURL)
+	for _, token := range tokens {
+		spans = append(spans, tokenSpans(rawURL, token)...)
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+
+	var b strings.Builder
+	shown := 0
+	for _, hidden := range spans {
+		if hidden.start >= shown {
+			b.WriteString(rawURL[shown:hidden.start])
+			b.WriteString(redacted)
+		}
+		shown = max(shown, hidden.end)
+	}
+	b.WriteString(rawURL[shown:])
+
+	return b.String()
+}
+
+// tokenParamSpans returns the values of the token parameters in the query of
+// rawURL.
+func tokenParamSpans(rawURL string) []span {
+	start := strings.Index(rawURL, "?") + 1
+	if start == 0 {
+		return nil
+	}
+
+	var spans []span
+	for pair := range strings.SplitSeq(rawURL[start:], "&") {
+		end := start + len(pair)
+		if _, value, _ := strings.Cut(pair, "="); value != "" && IsTokenParam(pair) {
+			spans = append(spans, span{end - len(value), end})
+		}
+		start = end + 1
+	}
+
+	return spans
 }
 
 // span is the part of a text from start up to end.
@@ -162,7 +210,7 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 				querystrings := r.URL.Query()
 				for _, key := range redactedQuerystringFields {
 					if _, ok := querystrings[key]; ok {
-						querystrings.Set(key, "REDACTED")
+						querystrings.Set(key, redacted)
 					}
 				}
 				urlpath = r.URL.Path + "?" + querystrings.Encode()

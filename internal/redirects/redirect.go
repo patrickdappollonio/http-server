@@ -58,7 +58,8 @@ func (e *Engine) KeepTokenOnSite() error {
 func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			destination, statusCode, err := e.DereferenceDestination(r.URL.RequestURI(), middlewares.RequestTokens(r))
+			tokens := middlewares.RequestTokens(r)
+			destination, statusCode, err := e.DereferenceDestination(r.URL.RequestURI(), tokens)
 			if err != nil {
 				if errors.Is(err, ErrNoMatchingRule) {
 					next.ServeHTTP(w, r)
@@ -69,7 +70,7 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 				return
 			}
 
-			fmt.Fprintf(logger, "REDIR %q -> %q (status: %d)\n", r.URL.RequestURI(), destination, statusCode)
+			fmt.Fprintf(logger, "REDIR %q -> %q (status: %d)\n", middlewares.HideTokens(r.URL.RequestURI(), tokens), middlewares.HideTokens(destination, tokens), statusCode)
 			http.Redirect(w, r, destination, statusCode) //nolint:gosec // destinations come from the operator-provided redirects file; redirecting to external URLs is an intended feature
 		})
 	}
