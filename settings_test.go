@@ -282,6 +282,7 @@ func TestSettings(t *testing.T) {
 	t.Run("values", func(t *testing.T) { settingsValueJourneys(t, bin) })
 	t.Run("names", func(t *testing.T) { settingsNameJourneys(t, bin) })
 	t.Run("list", func(t *testing.T) { settingsListJourneys(t, bin) })
+	t.Run("ambient", func(t *testing.T) { settingsAmbientJourneys(t, bin) })
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -298,6 +299,79 @@ func settingsToken(t *testing.T) string {
 	}
 
 	return token
+}
+
+// settingsAmbientJourneys covers the USERNAME environment variable, which
+// Windows and some Linux desktops set to the name of the logged in user.
+func settingsAmbientJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	t.Run("alone it does not put a login on the site", func(t *testing.T) {
+		s := settingsRun{Env: []string{"USERNAME=ambientfake"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
+	t.Run("next to a JWT key the server starts with JWT", func(t *testing.T) {
+		s := settingsRun{
+			Env:  []string{"USERNAME=ambientfake"},
+			Args: []string{"--jwt-key", settingsJWTKey},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 without a token, got %d", got.Status)
+		}
+
+		if got := s.get(t, "/hello.txt", "", "", settingsToken(t)); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with a token, got %d", got.Status)
+		}
+	})
+
+	t.Run("next to a JWT key from the settings file the server starts with JWT", func(t *testing.T) {
+		s := settingsRun{
+			Env:   []string{"USERNAME=ambientfake"},
+			Files: map[string]string{file: "jwt-key: " + settingsJWTKey + "\n"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 without a token, got %d", got.Status)
+		}
+	})
+
+	// With a password it is a login, as the README documents
+	passwords := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"from the password flag", settingsRun{Args: []string{"--password", "fakepass"}}},
+		{"from the PASSWORD variable", settingsRun{Env: []string{"PASSWORD=fakepass"}}},
+		{"from the FILE_SERVER_PASSWORD variable", settingsRun{Env: []string{"FILE_SERVER_PASSWORD=fakepass"}}},
+		{"from the HTTP_PASS variable", settingsRun{Env: []string{"HTTP_PASS=fakepass"}}},
+		{"from the settings file", settingsRun{Files: map[string]string{file: "password: fakepass\n"}}},
+	}
+
+	for _, tt := range passwords {
+		t.Run("next to a password "+tt.name+" it is the login", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake"}, run.Env...)
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "ambientfake", "fakepass", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
 }
 
 // settingsListJourneys covers the extensions to download rather than display,
