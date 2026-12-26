@@ -141,7 +141,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 					s += fmt.Sprintf(" (issuer: %q)", issuer)
 				}
 
-				loggedInFunction(s)
+				loggedInFunction(EscapeLogText(s))
 			}
 
 			next.ServeHTTP(w, r)
