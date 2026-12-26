@@ -18,11 +18,16 @@ priv struct WindowsZone {
     disabled: u8 = 0,
 }
 
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800
+
 @target(os: "windows")
 priv shareable extern service WindowsTime {
     fn local(mut zone: WindowsZone) -> u32 = "GetDynamicTimeZoneInformation";
     fn rules(year: u16, zone: WindowsZone, mut rules: WindowsYear) -> i32 = "GetTimeZoneInformationForYear";
-    fn years(zone: WindowsZone, @ptr mut first: [u32], @ptr mut last: [u32]) -> u32 = "GetDynamicTimeZoneInformationEffectiveYears";
+    fn load(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    fn lookup(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn release(module: u64) -> i32 = "FreeLibrary";
+    @indirect fn years(address: u64, zone: WindowsZone, @ptr mut first: [u32], @ptr mut last: [u32]) -> u32;
 }
 
 @derive(Copy)
@@ -57,7 +62,11 @@ priv fn windows_listing_zone() -> ListingZone needs { WindowsTime } {
     if zone.disabled != 0 { return result }
     let first: [u32; 1] = [0]
     let last: [u32; 1] = [0]
-    if WindowsTime.years(zone, mut first, mut last) != 0 { return result }
+    let module = WindowsTime.load(c"advapi32.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if module == 0 { return result }
+    defer { let _ = WindowsTime.release(module) }
+    let address = WindowsTime.lookup(module, c"GetDynamicTimeZoneInformationEffectiveYears")
+    if address == 0 || WindowsTime.years(address, zone, mut first, mut last) != 0 { return result }
     if first[0] < 1601 || last[0] > 2262 || first[0] > last[0] { return result }
     result.first = first[0].to_i32()
     for year in first[0].to_u64()..=last[0].to_u64() {

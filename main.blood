@@ -59,11 +59,13 @@ priv fn launch() -> Result<(), str>
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, UnixLink, WindowsTime } {
-        if launch() is .Err(error) {
-            std.sys.Stdio.eprintln("Error: $error")
-            return 1
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, UnixLink, std.Unsafe } {
+        provide { WindowsTime } {
+            if launch() is .Err(error) {
+                std.sys.Stdio.eprintln("Error: $error")
+                return 1
+            }
+            0
         }
-        0
     }
 }
