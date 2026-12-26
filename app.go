@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
@@ -58,7 +58,7 @@ func run() error {
 
 		// Accept only flags, each with a value of its own
 		Args: func(cmd *cobra.Command, words []string) error {
-			if err := errors.Join(swallowedFlags(cmd.Flags(), os.Args[1:])...); err != nil {
+			if err := errors.Join(valueMistakes(cmd.Flags(), os.Args[1:])...); err != nil {
 				return err
 			}
 
@@ -70,7 +70,7 @@ func run() error {
 		},
 
 		// Bind viper settings against the root command
-		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return bindCobraAndViper(cmd, &srv)
 		},
 
@@ -79,11 +79,6 @@ func run() error {
 			// Set the message output to the appropriate writer
 			srv.LogOutput = cmd.OutOrStdout()
 			srv.SetVersion(version)
-
-			// Ahead of the validation, which prints a path that is not a directory
-			if err := pathMistake(cmd.Flags(), srv.Path); err != nil {
-				return err
-			}
 
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
@@ -296,9 +291,10 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 }
 
 // invalidYAML describes a parse error of the settings file by its line alone.
+// The YAML library can give a line far from the mistake, before or after it.
 func invalidYAML(path string, err error) error {
 	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
-		return fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
+		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %s, which may not be the line with the mistake", path, m[1])
 	}
 
 	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
@@ -398,84 +394,80 @@ func knownSettings(flags *pflag.FlagSet) []string {
 	return known
 }
 
-// swallowedFlags reports each flag in args that is followed by another flag
-// of this program where its value goes, as an empty shell variable leaves it.
-func swallowedFlags(flags *pflag.FlagSet, args []string) []error {
+// dashes are the characters a flag can start with as typed: the plain dash,
+// and the long ones that text editors put in its place.
+const dashes = "-\u2013\u2014"
+
+// reDashItem matches a dash that starts a list item after a comma, a space
+// or a quote.
+var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
+
+// valueMistakes reports each value in args that its flag accepts and that is
+// a mistake all the same, without the value when it may hold a secret.
+func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	var problems []error
 
-	for i := 0; i+1 < len(args) && args[i] != "--"; i++ {
-		f := valueFlag(flags, args[i])
-		if f == nil {
+	known := knownSettings(flags)
+
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		written := args[i]
+		f, value, joined := splitFlag(flags, written)
+
+		// A true or false flag stands on its own
+		if f == nil || !joined && (f.NoOptDefVal != "" || i+1 == len(args)) {
 			continue
 		}
 
-		// The next argument is the value, whatever it looks like
-		i++
-
-		next := flagWritten(flags, args[i])
-		if _, ok := f.Value.(pflag.SliceValue); ok {
-			for item := range strings.SplitSeq(args[i], ",") {
-				next = cmp.Or(next, flagWritten(flags, item))
-			}
+		if !joined {
+			i++
+			value = args[i]
 		}
 
-		if next != "" {
-			problems = append(problems, fmt.Errorf(
-				"the %q flag is followed by what reads as the %q flag, not by a value: a value that starts with a dash is joined to its flag with an equals sign",
-				"--"+f.Name, next,
-			))
+		if err := dashValue(f, value, joined); err != nil {
+			problems = append(problems, err)
+			continue
+		}
+
+		if err := pathMistake(known, f, written, value); err != nil {
+			problems = append(problems, err)
 		}
 	}
 
 	return problems
 }
 
-// valueFlag returns the flag that arg names when the value of that flag is
-// the argument after it, or nil.
-func valueFlag(flags *pflag.FlagSet, arg string) *pflag.Flag {
-	var f *pflag.Flag
-
+// splitFlag returns the flag that arg starts with, written as "--name" or
+// "-n", and the value joined to it in the same argument, if any.
+func splitFlag(flags *pflag.FlagSet, arg string) (f *pflag.Flag, value string, joined bool) {
 	switch {
 	case strings.HasPrefix(arg, "--"):
-		f = flags.Lookup(arg[2:])
-	case len(arg) == 2 && arg[0] == '-':
-		f = flags.ShorthandLookup(arg[1:])
+		name, after, found := strings.Cut(arg[2:], "=")
+		return flags.Lookup(name), after, found
+	case len(arg) > 1 && arg[0] == '-':
+		return flags.ShorthandLookup(arg[1:2]), strings.TrimPrefix(arg[2:], "="), len(arg) > 2
 	}
 
-	// A true or false flag stands on its own
-	if f == nil || f.NoOptDefVal != "" {
-		return nil
-	}
-
-	return f
+	return nil, "", false
 }
 
-// flagWritten returns the flag of this program that text reads as, written as
-// "--name" or "-n", or an empty string. A misspelled or one-dash name counts.
-func flagWritten(flags *pflag.FlagSet, text string) string {
-	if !strings.HasPrefix(text, "-") {
-		return ""
+// dashValue describes, without the value, a value after a space that starts
+// with a dash, as when a flag lost its value before the next flag, or returns nil.
+func dashValue(f *pflag.Flag, value string, joined bool) error {
+	if first, _ := utf8.DecodeRuneInString(value); !joined && strings.ContainsRune(dashes, first) {
+		return fmt.Errorf(
+			"the value after the %q flag starts with a dash and is not shown, as it may be another flag: a value that starts with a dash is joined to its flag with an equals sign",
+			"--"+f.Name,
+		)
 	}
 
-	var names []string
-	flags.VisitAll(func(f *pflag.Flag) {
-		names = append(names, f.Name)
-	})
-
-	name, _, _ := strings.Cut(strings.TrimLeft(text, "-"), "=")
-	if guess := closestSetting(name, names); guess != "" {
-		return "--" + guess
+	if _, ok := f.Value.(pflag.SliceValue); ok && reDashItem.MatchString(value) {
+		return fmt.Errorf(
+			"the %q flag has an item that starts with a dash and is not shown, as it may be another flag: give such an item on its own, joined to the flag with an equals sign and with nothing before its dash",
+			"--"+f.Name,
+		)
 	}
 
-	if len(text) < 2 || text[1] == '-' {
-		return ""
-	}
-
-	if f := flags.ShorthandLookup(text[1:2]); f != nil {
-		return "-" + f.Shorthand
-	}
-
-	return ""
+	return nil
 }
 
 // flagError rewrites an error from parsing the command line so that it never
@@ -588,26 +580,38 @@ func intendedSetting(text string, known []string) string {
 	return closestSetting(text, known)
 }
 
-// pathMistake describes a path that is not a directory and reads as a setting,
-// or returns nil. It leaves the path out: a secret can follow the setting's name.
-func pathMistake(flags *pflag.FlagSet, path string) error {
+// pathMistake describes a path given to a flag as written that is not a
+// directory, leaving the path out when it may hold a secret, or returns nil.
+func pathMistake(known []string, f *pflag.Flag, written, path string) error {
+	if f.Name != pathSetting {
+		return nil
+	}
+
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		return nil
 	}
 
-	known := knownSettings(flags)
-
 	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
-	short := flags.Lookup("path").Shorthand
-	if guess := intendedSetting(short+path, known); guess != "" && slices.Contains(os.Args[1:], "-"+short+path) {
-		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", "-"+short, "--"+guess)
+	short := "-" + f.Shorthand
+	if guess := intendedSetting(f.Shorthand+path, known); guess != "" && written == short+path {
+		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", short, "--"+guess)
 	}
 
-	if guess := intendedSetting(path, known); guess != "" && strings.ContainsAny(path, settingSeparators) {
-		return fmt.Errorf("the path to serve is not a directory, and is not shown because it reads as the %q setting with a value: a setting is written as a flag, as in %q", guess, "--"+guess)
+	if !server.MayHoldSecret(path) {
+		flag := "--" + f.Name
+		if !strings.HasPrefix(written, "--") {
+			flag = short
+		}
+
+		return fmt.Errorf("the path %q given to the %q flag is not a directory", path, flag)
 	}
 
-	return nil
+	msg := fmt.Sprintf("the %q setting given in the command line is not a directory, and is not shown because it may hold a secret", f.Name)
+	if guess := intendedSetting(path, known); guess != "" {
+		msg += fmt.Sprintf("; if you meant the %q setting, write it as a flag, as in %q", guess, "--"+guess)
+	}
+
+	return errors.New(msg)
 }
 
 // settingEnvNames lists the environment variables a flag can be set from,
@@ -635,6 +639,7 @@ func settingEnvNames(f *pflag.Flag) []string {
 }
 
 const (
+	pathSetting     = "path"
 	usernameSetting = "username"
 	passwordSetting = "password"
 
@@ -652,12 +657,10 @@ func usernameVariableSet(username *pflag.Flag) bool {
 	})
 }
 
-// ambientUsername reports whether the username would only come from the
-// USERNAME environment variable and no password goes with it. That is
-// the system's own variable and not a login the operator asked for, so
-// it is ignored. Every other way of setting a username is deliberate.
+// ambientUsername reports whether USERNAME, which the system sets, is the only
+// username left besides the operator's variables, and no password goes with it.
 func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
-	if os.Getenv(ambientUsernameVar) == "" || usernameVariableSet(flags.Lookup(usernameSetting)) {
+	if os.Getenv(ambientUsernameVar) == "" {
 		return false
 	}
 

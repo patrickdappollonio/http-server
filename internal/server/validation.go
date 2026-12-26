@@ -65,15 +65,22 @@ func (s *Server) Validate() error {
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
 		if _, err := s.resolveNotFoundPage(); err != nil {
+			page := shown("custom-404", s.CustomNotFoundPage)
+
 			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("custom not found file %q does not exist", s.CustomNotFoundPage)
+				return fmt.Errorf("custom not found file %s does not exist", page)
 			}
 
 			if errors.Is(err, errNotPublic) {
-				return fmt.Errorf("custom not found file %q must be a regular file other than the configuration or redirections file", s.CustomNotFoundPage)
+				return fmt.Errorf("custom not found file %s must be a regular file other than the configuration or redirections file", page)
 			}
 
-			return fmt.Errorf("unable to process custom 404 page at %q: %w", s.CustomNotFoundPage, err)
+			// The cause repeats the path
+			if MayHoldSecret(s.CustomNotFoundPage) {
+				return fmt.Errorf("unable to process custom 404 page at %s", page)
+			}
+
+			return fmt.Errorf("unable to process custom 404 page at %s: %w", page, err)
 		}
 	}
 
@@ -91,7 +98,10 @@ func (s *Server) Validate() error {
 	// we're serving files
 	if s.CustomCSS != "" {
 		if !validateIsFileInPath(s.Path, s.CustomCSS) {
-			return fmt.Errorf("css file path %q is outside the server's path %q: it must be served from the server itself", s.CustomCSS, s.Path)
+			return fmt.Errorf(
+				"css file path %s is outside the server's path %s: it must be served from the server itself",
+				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
+			)
 		}
 	}
 
