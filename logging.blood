@@ -1,0 +1,95 @@
+namespace fileserver
+
+priv linear struct Log {
+    sink: std.sync.Sink<LogEntry>
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv struct LogEntry {
+    text: str
+    error: bool
+}
+
+priv linear struct Writer {
+    queue: std.sync.Channel<LogEntry>
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn share_log(log: Log) -> Log {
+    Log { sink: log.sink.share(), dropped: log.dropped.share() }
+}
+
+priv fn release_log(move log: Log) {
+    let Log { sink, dropped } = move log
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_atomic(move dropped)
+}
+
+priv fn enqueue(sink: std.sync.Sink<LogEntry>, dropped: std.sync.Shared<std.sync.Atomic<u64>>, move text: str, error: bool) {
+    if sink.try_send(LogEntry { text, error }).is_err() {
+        let _ = dropped.with { count => count.fetch_add(1, .Relaxed) }
+    }
+}
+
+priv layer QueuedOutput(sink: std.sync.Sink<LogEntry>, dropped: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Stdio {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        enqueue(sink, dropped, std.text.from_utf8_lossy(bytes), false)
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        enqueue(sink, dropped, std.text.from_utf8_lossy(bytes), true)
+    }
+    fn eprintln(s: str) { enqueue(sink, dropped, "$s\n", true) }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+}
+
+priv fn report_loss(lost: u64, failed: u64, cause: str) needs { std.sys.Stdio } {
+    if lost == 0 && failed == 0 { return }
+    let reason = if failed == 0 { "" } else { ", $failed due to write stdout errors ($cause)" }
+    std.sys.Stdio.write_err_bytes_no_sigpipe("http-server: dropped ${lost + failed} log entries$reason\n") ?? ()
+}
+
+priv fn close_writer(move writer: Writer) {
+    let Writer { queue, dropped } = move writer
+    std.sync.Channel.release(move queue)
+    std.sync.Shared.release_atomic(move dropped)
+}
+
+priv fn write_logs(move writer: Writer) needs { std.sys.Stdio, std.sys.Clock } {
+    defer close_writer(move writer)
+    let failed: u64 = 0
+    let next: u64 = 0
+    let cause = ""
+    loop {
+        let entry = writer.queue.recv() ?? break
+        if entry.error {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(entry.text) ?? ()
+        } else {
+            std.sys.Stdio.write_out_no_sigpipe(entry.text) catch {
+                std.sys.IoError { kind, .. } => {
+                    failed += 1
+                    cause = kind.message()
+                },
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let lost = writer.dropped.with { count => count.swap(0, .Relaxed) }
+            if lost != 0 || failed != 0 {
+                report_loss(lost, failed, cause)
+                failed = 0
+                next = now + 1_000_000_000
+            }
+        }
+    }
+    report_loss(writer.dropped.with { count => count.load(.Relaxed) }, failed, cause)
+}
+
+priv fn await_thread(move thread: std.sys.Thread<()>, deadline: u64)
+    needs { std.sys.Clock, std.sys.Process } {
+    while !thread.is_finished() {
+        if std.sys.Clock.now() >= deadline { std.sys.Process.exit(1) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    std.sys.Thread.join(move thread)
+}
