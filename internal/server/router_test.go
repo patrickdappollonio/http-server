@@ -159,22 +159,22 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?key=",
 		},
 		{
-			name:         "captured backslashes naming another site drop the token",
+			name:         "captured backslashes stay on the site and keep the token",
 			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
 			target:       "/s/%5C%5Cother.example?key=" + token + "&token=" + token,
-			wantLocation: `/\other.example?key=`,
+			wantLocation: "/%5Cother.example?key=" + token,
 		},
 		{
-			name:         "backslash behind a dot segment drops the token",
+			name:         "backslash behind a dot segment stays on the site and keeps the token",
 			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
 			target:       "/s/%2E/%5C%5Cother.example?key=" + token + "&token=" + token,
-			wantLocation: `/\other.example?key=`,
+			wantLocation: "/%5Cother.example?key=" + token,
 		},
 		{
-			name:         "captured tab naming another site drops the token",
+			name:         "captured tab stays on the site and keeps the token",
 			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
 			target:       "/s/%09/other.example?key=" + token + "&token=" + token,
-			wantLocation: "/\t/other.example?key=",
+			wantLocation: "/%09/other.example?key=" + token,
 		},
 		{
 			name:         "off the site without a token",
@@ -232,6 +232,68 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 
 			if res.StatusCode != http.StatusFound {
 				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, http.StatusFound)
+			}
+			if got := res.Header.Get("Location"); got != tt.wantLocation {
+				t.Errorf("GET %s redirected to %q, want %q", tt.target, got, tt.wantLocation)
+			}
+		})
+	}
+}
+
+func TestRedirectsMeantForThisSiteStayOnIt(t *testing.T) {
+	const (
+		splat   = "/s/:splat /:splat temporary"
+		noRule  = ""
+		offSite = "/out/:splat //other.example/:splat temporary"
+	)
+
+	// A browser reads a backslash as a slash and skips tabs and new lines, so
+	// "/\evil.example", "/\t/evil.example" and "//evil.example" all name the
+	// site evil.example. The server resolves dot segments before it answers,
+	// which can bring such a start to the front.
+	tests := []struct {
+		name         string
+		rule         string
+		target       string
+		wantStatus   int
+		wantLocation string
+	}{
+		{name: "index file behind a backslash", rule: noRule, target: "/%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "short index file behind a backslash", rule: noRule, target: "/%5Cevil.example/index.htm", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "index file behind an encoded slash", rule: noRule, target: "/%5cevil.example%2findex.html", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "index file behind a slash and a backslash", rule: noRule, target: "/%2F%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "index file behind a tab", rule: noRule, target: "/%09/evil.example/index.html", wantStatus: 301, wantLocation: "/%09/evil.example/"},
+		{name: "index file behind a new line", rule: noRule, target: "/%0a/evil.example/index.html", wantStatus: 301, wantLocation: "/%0A/evil.example/"},
+		{name: "index file behind a carriage return", rule: noRule, target: "/%0d%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%0D%5Cevil.example/"},
+		{name: "index file behind a dot segment", rule: noRule, target: "/.%2F%5Cevil.example/index.html", wantStatus: 301, wantLocation: "/%5Cevil.example/"},
+		{name: "index file behind two slashes", rule: noRule, target: "//evil.example/index.html", wantStatus: 301, wantLocation: "/evil.example/"},
+		{name: "index file in a folder", rule: noRule, target: "/docs/index.html", wantStatus: 301, wantLocation: "/docs/"},
+		{name: "index file in a folder with a space", rule: noRule, target: "/my%20docs/index.html", wantStatus: 301, wantLocation: "/my docs/"},
+
+		{name: "rule capturing backslashes", rule: splat, target: "/s/%5C%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
+		{name: "rule capturing a backslash behind a dot segment", rule: splat, target: "/s/%2E/%5C%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
+		{name: "rule capturing a tab", rule: splat, target: "/s/%09/evil.example", wantStatus: 302, wantLocation: "/%09/evil.example"},
+		{name: "rule capturing a new line", rule: splat, target: "/s/%0A/evil.example", wantStatus: 302, wantLocation: "/%0A/evil.example"},
+		{name: "rule capturing a carriage return", rule: splat, target: "/s/%0D/evil.example", wantStatus: 302, wantLocation: "/%0D/evil.example"},
+		{name: "rule capturing a slash and a backslash", rule: splat, target: "/s//%5C%5Cevil.example", wantStatus: 302, wantLocation: "/%5Cevil.example"},
+		{name: "rule capturing two slashes", rule: splat, target: "/s//evil.example", wantStatus: 302, wantLocation: "/evil.example"},
+		{name: "rule written with a backslash after its slash", rule: `/go /\evil.example/x temporary`, target: "/go", wantStatus: 302, wantLocation: "/%5Cevil.example/x"},
+		{name: "rule capturing an ordinary path", rule: splat, target: "/s/docs/my%20file.txt", wantStatus: 302, wantLocation: "/docs/my file.txt"},
+		{name: "rule capturing a backslash into the query", rule: "/q?v=:v /find?v=:v temporary", target: "/q?v=a%5Cb", wantStatus: 302, wantLocation: `/find?v=a\b`},
+
+		{name: "rule naming another site", rule: offSite, target: "/out/x", wantStatus: 302, wantLocation: "//other.example/x"},
+		{name: "rule naming another site with a captured backslash", rule: offSite, target: "/out/a%5C%5Cb", wantStatus: 302, wantLocation: `//other.example/a\b`},
+		{name: "rule naming another site by its full address", rule: "/out/:splat https://other.example/:splat permanent", target: "/out/a/b", wantStatus: 301, wantLocation: "https://other.example/a/b"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			site := startRouterSite(t, &Server{}, map[string]string{"_redirections": tt.rule})
+
+			res := site.get(t, tt.target)
+
+			if res.StatusCode != tt.wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, tt.wantStatus)
 			}
 			if got := res.Header.Get("Location"); got != tt.wantLocation {
 				t.Errorf("GET %s redirected to %q, want %q", tt.target, got, tt.wantLocation)

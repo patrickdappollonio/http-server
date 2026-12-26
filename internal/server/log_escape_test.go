@@ -78,10 +78,10 @@ func TestLogLinesEscapeRequestText(t *testing.T) {
 		},
 		{
 			name:      "redirect line with a new line",
-			redirect:  "/old/:splat /new/:splat temporary",
+			redirect:  "/old/:splat https://example.test/new/:splat temporary",
 			target:    "/old/a%0aFORGED",
 			wantLines: 2,
-			wantInLog: `REDIR "/old/a%0aFORGED" -> "/new/a\nFORGED" (status: 302)`,
+			wantInLog: `REDIR "/old/a%0aFORGED" -> "https://example.test/new/a\nFORGED" (status: 302)`,
 		},
 		{
 			name:      "redirect line with invisible characters",
