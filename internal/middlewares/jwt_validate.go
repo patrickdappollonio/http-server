@@ -31,7 +31,7 @@ const TokenParam = "token"
 // RequestTokens returns every JWT token r carries: the values with the shape
 // of a signed token in its Authorization header and in its token parameters.
 func RequestTokens(r *http.Request) *Tokens {
-	candidates := []string{bearerToken(r)}
+	candidates := []string{authorizationToken(r)}
 
 	// r.URL.Query reads nothing from a query with more parameters than its limit.
 	for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
@@ -81,6 +81,19 @@ func hasTokenShape(value string) bool {
 // bearerToken returns the JWT token in the Authorization header of r.
 func bearerToken(r *http.Request) string {
 	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+}
+
+// authorizationToken returns the Authorization header of r without the word
+// Bearer, in any letter case, that it starts with.
+func authorizationToken(r *http.Request) string {
+	const scheme = "Bearer"
+
+	value := r.Header.Get("Authorization")
+	if len(value) >= len(scheme) && strings.EqualFold(value[:len(scheme)], scheme) {
+		return value[len(scheme):]
+	}
+
+	return value
 }
 
 // IsTokenParam reports whether pair, a "key=value" part of a raw query, is the
