@@ -17,6 +17,7 @@ import (
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
 	"github.com/patrickdappollonio/http-server/internal/fileutil"
+	"github.com/patrickdappollonio/http-server/internal/middlewares"
 	"github.com/patrickdappollonio/http-server/internal/renderer"
 	isort "github.com/patrickdappollonio/http-server/internal/sort"
 	"github.com/saintfish/chardet"
@@ -66,15 +67,8 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	if info.IsDir() {
 		// Check if the path doesn't ends in a slash, and redirect accordingly
 		if !strings.HasSuffix(r.URL.Path, "/") {
-			target := r.URL.Path + "/"
-
-			// Collapse duplicate leading slashes so the target can't be
-			// interpreted by browsers as a scheme-relative URL ("//evil.com/").
-			if strings.HasPrefix(target, "//") {
-				target = "/" + strings.TrimLeft(target, "/")
-			}
-
-			http.Redirect(w, r, target, http.StatusMovedPermanently) //nolint:gosec // target is derived from the request path with leading slashes collapsed, so it is always same-origin
+			target := middlewares.KeepOnSite(r.URL.Path + "/")
+			http.Redirect(w, r, target, http.StatusMovedPermanently) //nolint:gosec // target is the request path kept on this site, so it is always same-origin
 			return
 		}
 
