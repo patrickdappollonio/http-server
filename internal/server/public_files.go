@@ -125,7 +125,7 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	})
 }
 
-// openPublic opens the file or folder that name leads to.
+// openPublic opens the file that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
 	return usePublic(s, name, func(root *os.Root, inside string) (*os.File, error) {
 		return s.openChecked(root.Stat, root.Open, inside)
@@ -140,11 +140,11 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 	})
 }
 
-// openChecked opens the file or folder that stat and open find at location,
-// if checkPublic allows it.
+// openChecked opens the file that stat and open find at location, if
+// checkPublicFile allows it.
 func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(string) (*os.File, error), location string) (*os.File, error) {
 	// Opening a named pipe waits for a writer, so look at the file first.
-	if _, err := s.checkPublic(stat(location)); err != nil {
+	if err := s.checkPublicFile(stat(location)); err != nil {
 		return nil, err
 	}
 
@@ -153,12 +153,21 @@ func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(s
 		return nil, err //nolint:wrapcheck // the error already names the path
 	}
 
-	if _, err := s.checkPublic(f.Stat()); err != nil {
+	if err := s.checkPublicFile(f.Stat()); err != nil {
 		f.Close()
 		return nil, err
 	}
 
 	return f, nil
+}
+
+// checkPublicFile is checkPublic for where a folder is not an answer either.
+func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
+	info, err = s.checkPublic(info, err)
+	if err == nil && info.IsDir() {
+		return errNotPublic
+	}
+	return err
 }
 
 // checkPublic takes the result of a stat call and returns errNotPublic if it
