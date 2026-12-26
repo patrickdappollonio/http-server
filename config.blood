@@ -157,25 +157,26 @@ priv fn config_extensions(doc: yaml.Doc, id: yaml.NodeId) -> Result<Vec<str>, st
     .Ok(move extensions)
 }
 
+priv fn accepts_scalar_tag(kind: str, tag: str) -> bool {
+    match tag {
+        "" => true,
+        "!" | "tag:yaml.org,2002:str" => kind == "string" || kind == "strings",
+        "tag:yaml.org,2002:bool" => kind.is_empty() || kind == "string",
+        "tag:yaml.org,2002:int" => kind == "int" || kind == "string",
+        "tag:yaml.org,2002:float" | "tag:yaml.org,2002:binary" => kind == "string",
+        _ => false,
+    }
+}
+
 priv fn config_value(doc: yaml.Doc, id: yaml.NodeId, kind: str) -> Option<str> {
     if doc.is_null(id) { return .None }
     let value = doc.as_str(id) ?? return .None
     let tag = config_tag(doc, id)
-    if !tag.is_empty() {
-        let accepted = match tag {
-            "!" | "tag:yaml.org,2002:str" => kind == "string" || kind == "strings",
-            "tag:yaml.org,2002:bool" => kind.is_empty() || kind == "string",
-            "tag:yaml.org,2002:int" => kind == "int" || kind == "string",
-            "tag:yaml.org,2002:float" => kind == "string",
-            "tag:yaml.org,2002:binary" => {
-                if kind != "string" { return .None }
-                let encoded = value.replace("\n", "").replace("\r", "")
-                let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? return .None
-                return .Some(std.text.from_utf8(bytes) ?? return .None)
-            },
-            _ => false,
-        }
-        if !accepted { return .None }
+    if !accepts_scalar_tag(kind, tag) { return .None }
+    if tag == "tag:yaml.org,2002:binary" {
+        let encoded = value.replace("\n", "").replace("\r", "")
+        let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? return .None
+        return .Some(std.text.from_utf8(bytes) ?? return .None)
     }
     if doc.as_bool(id) is .Some(b) { return .Some("$b") }
     if doc.scalar_style(id) == .Plain && (tag.is_empty() || tag == "tag:yaml.org,2002:int") {
