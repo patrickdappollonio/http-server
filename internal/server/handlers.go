@@ -255,6 +255,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Render the directory listing
 	sort.Sort(isort.FoldersFirst(list))
 
+	privateFiles := s.privateFiles()
+
 	// Generate a list of FileInfo objects
 	files := make([]os.FileInfo, 0, len(list))
 	for _, f := range list {
@@ -266,7 +268,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		}
 
 		// Check if file starts with config prefix
-		if s.isFiltered(fi.Name()) {
+		if s.isFiltered(fi.Name()) || isAnyOf(fi, privateFiles) {
 			continue
 		}
 

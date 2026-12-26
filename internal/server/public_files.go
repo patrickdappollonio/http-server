@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -95,12 +96,60 @@ func usePublic[T any](s *Server, name string, fn func(location string) (T, error
 
 // statPublic describes the file or folder that name leads to.
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
-	return usePublic(s, name, os.Stat)
+	return usePublic(s, name, func(location string) (os.FileInfo, error) {
+		info, err := os.Stat(location)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the error already names the path
+		}
+		if isAnyOf(info, s.privateFiles()) {
+			return nil, errNotPublic
+		}
+		return info, nil
+	})
 }
 
 // openPublic opens the file or folder that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
-	return usePublic(s, name, os.Open)
+	return usePublic(s, name, s.openChecked)
+}
+
+// openChecked opens the file or folder at location, which has no links, unless
+// it is the settings or rules file.
+func (s *Server) openChecked(location string) (*os.File, error) {
+	f, err := os.Open(location) //nolint:gosec // callers pass resolved locations
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	info, err := f.Stat()
+	if err == nil && isAnyOf(info, s.privateFiles()) {
+		err = errNotPublic
+	}
+	if err != nil {
+		f.Close()
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	return f, nil
+}
+
+// privateFiles describes the settings and rules files in use, whatever their
+// real names are.
+func (s *Server) privateFiles() []os.FileInfo {
+	var files []os.FileInfo
+	for _, location := range []string{s.SettingsFile, s.getPathToRedirectionsFile()} {
+		if info, err := os.Stat(location); err == nil {
+			files = append(files, info)
+		}
+	}
+	return files
+}
+
+// isAnyOf returns true if info describes the same file on disk as any of files.
+func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
+	return slices.ContainsFunc(files, func(file os.FileInfo) bool {
+		return os.SameFile(info, file)
+	})
 }
 
 // hasLink returns true if any segment of name, inside root, is a link.
