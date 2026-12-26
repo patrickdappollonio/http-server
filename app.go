@@ -651,12 +651,10 @@ func usernameVariableSet(username *pflag.Flag) bool {
 	})
 }
 
-// ambientUsername reports whether the username would only come from the
-// USERNAME environment variable and no password goes with it. That is
-// the system's own variable and not a login the operator asked for, so
-// it is ignored. Every other way of setting a username is deliberate.
+// ambientUsername reports whether USERNAME, which the system sets, is the only
+// username left besides the operator's variables, and no password goes with it.
 func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
-	if os.Getenv(ambientUsernameVar) == "" || usernameVariableSet(flags.Lookup(usernameSetting)) {
+	if os.Getenv(ambientUsernameVar) == "" {
 		return false
 	}
 
