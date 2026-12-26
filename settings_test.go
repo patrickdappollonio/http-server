@@ -512,6 +512,24 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	firsts := []struct {
+		name string
+		args []string
+	}{
+		{"after a space", []string{"--force-download-extensions", " --password=hunter2-fake"}},
+		{"after an equals sign and a space", []string{"--force-download-extensions= --password=hunter2-fake"}},
+		{"after a quote", []string{"--force-download-extensions", "\"--password=hunter2-fake\""}},
+	}
+
+	for _, tt := range firsts {
+		t.Run("a list whose first item is a flag "+tt.name+" stops startup without calling it a later item", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\"--force-download-extensions\"", "starts with a dash", "equals sign")
+			settingsExpectAbsent(t, out, "hunter", "password", "after the first")
+		})
+	}
+
 	// Every path in the command line is checked, also one that a later path replaces
 	folders := []struct {
 		name string
