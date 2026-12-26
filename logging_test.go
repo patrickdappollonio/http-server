@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -46,11 +47,12 @@ type loggingProgram struct {
 }
 
 // loggingBuild compiles the program into a temporary directory.
-func loggingBuild(t *testing.T) string {
+func loggingBuild(t *testing.T, buildFlags ...string) string {
 	t.Helper()
 
 	bin := filepath.Join(t.TempDir(), "http-server")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	args := append([]string{"build", "-o", bin}, buildFlags...)
+	if out, err := exec.Command("go", append(args, ".")...).CombinedOutput(); err != nil {
 		t.Fatalf("building the program: %v\n%s", err, out)
 	}
 
@@ -454,4 +456,85 @@ func TestLoggingVersionReachesASlowReader(t *testing.T) {
 	if output := loggingDrain(t, pr, pw); !strings.Contains(output, "http-server version development\n") {
 		t.Errorf("the output does not hold the version: %q", strings.TrimLeft(output, "x"))
 	}
+}
+
+// loggingBuildWithDeadline compiles the program with another shutdown deadline.
+// The build sees one extra source file that is never part of the repository.
+func loggingBuildWithDeadline(t *testing.T, deadline time.Duration) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	extra := filepath.Join(dir, "deadline.go")
+	source := fmt.Sprintf("package server\n\nfunc init() { shutdownTimeout = %d }\n", deadline)
+	if err := os.WriteFile(extra, []byte(source), 0o600); err != nil {
+		t.Fatalf("writing the extra source file: %v", err)
+	}
+
+	target, err := filepath.Abs(filepath.Join("internal", "server", "logging_test_deadline.go"))
+	if err != nil {
+		t.Fatalf("finding the server package: %v", err)
+	}
+
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {target: extra}})
+	if err != nil {
+		t.Fatalf("encoding the build overlay: %v", err)
+	}
+
+	overlayFile := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlayFile, overlay, 0o600); err != nil {
+		t.Fatalf("writing the build overlay: %v", err)
+	}
+
+	return loggingBuild(t, "-overlay", overlayFile)
+}
+
+func TestLoggingDeadlineEndsTheProgram(t *testing.T) {
+	const deadline = 2 * time.Second
+	bin := loggingBuildWithDeadline(t, deadline)
+
+	// start runs the program with one pipe for standard output and standard
+	// error, fills it, and leaves a request open so the deadline has to pass.
+	start := func(t *testing.T) (p *loggingProgram, pr, pw *os.File) {
+		pr, pw, fill := loggingFullPipe(t)
+		p = loggingStartBuilt(t, bin, pw, pw)
+
+		time.Sleep(200 * time.Millisecond)
+		fill()
+
+		go loggingGet(p.addr, "/_/health", 30*time.Second)
+		time.Sleep(200 * time.Millisecond)
+
+		return p, pr, pw
+	}
+
+	wantFailure := func(t *testing.T, p *loggingProgram) {
+		if code := p.cmd.ProcessState.ExitCode(); code != 1 {
+			t.Errorf("the program ended with code %d, want 1", code)
+		}
+	}
+
+	t.Run("nobody reads the output", func(t *testing.T) {
+		p, _, _ := start(t)
+
+		if !p.loggingStop(deadline + 10*time.Second) {
+			t.Fatalf("the program still ran 10s after its shutdown deadline")
+		}
+
+		wantFailure(t, p)
+	})
+
+	t.Run("the output is read again after the deadline", func(t *testing.T) {
+		p, pr, pw := start(t)
+
+		if p.loggingStop(deadline + time.Second) {
+			t.Fatalf("the program ended without waiting for a reader of its final error")
+		}
+
+		if output := loggingDrain(t, pr, pw); strings.Count(output, "Error: context deadline exceeded\n") != 1 {
+			t.Errorf("the output does not hold the final error: %q", strings.TrimLeft(output, "x"))
+		}
+
+		<-p.done
+		wantFailure(t, p)
+	})
 }
