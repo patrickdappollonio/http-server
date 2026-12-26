@@ -8,9 +8,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
@@ -259,9 +261,17 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	srv.SettingsFile = settingsFile
 
-	var problems []error
-
 	flags := rootCommand.Flags()
+
+	var known []string
+	flags.VisitAll(func(f *pflag.Flag) {
+		if _, ok := ignoredFlags[f.Name]; !ok {
+			known = append(known, f.Name)
+		}
+	})
+
+	problems := unknownSettings(v, known, settingsFile)
+
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound, and those given
 		// in the command line, which take precedence over everything else
@@ -269,7 +279,12 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
-		value, source, found := lookupSetting(v, f, settingsFile)
+		value, source, found, err := lookupSetting(v, f, settingsFile)
+		if err != nil {
+			problems = append(problems, err)
+			return
+		}
+
 		if !found {
 			return
 		}
@@ -306,22 +321,94 @@ func settingEnvNames(f *pflag.Flag) []string {
 	return names
 }
 
-// lookupSetting finds the value of a flag that was not given in the command
-// line, from the environment first and the settings file after. The source
-// describes where the value was read from, for error messages. Empty
-// environment variables count as not set.
-func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool) {
-	for _, name := range settingEnvNames(f) {
-		if value := os.Getenv(name); value != "" {
-			return value, "the environment variable " + name, true
+// unknownSettings reports the settings in the settings file that do not
+// match any flag, suggesting the closest flag when there is an obvious one.
+func unknownSettings(v *viper.Viper, known []string, settingsFile string) []error {
+	var problems []error
+
+	names := slices.Sorted(maps.Keys(v.AllSettings()))
+	for _, name := range names {
+		if slices.Contains(known, name) {
+			continue
+		}
+
+		msg := fmt.Sprintf("unknown setting %q in the settings file %q", name, settingsFile)
+		if guess := closestSetting(name, known); guess != "" {
+			msg += fmt.Sprintf(": did you mean %q?", guess)
+		}
+
+		problems = append(problems, errors.New(msg))
+	}
+
+	return problems
+}
+
+// closestSetting returns the known setting that name is most likely a
+// misspelling of, or an empty string if none is close enough.
+func closestSetting(name string, known []string) string {
+	// Names are written with dashes, and underscores are an easy mistake
+	name = strings.ReplaceAll(name, "_", "-")
+
+	best, bestDistance := "", 3
+	for _, candidate := range known {
+		if d := editDistance(name, candidate); d < bestDistance {
+			best, bestDistance = candidate, d
 		}
 	}
 
-	if v.IsSet(f.Name) {
-		return v.GetString(f.Name), fmt.Sprintf("the settings file %q", settingsFile), true
+	return best
+}
+
+// editDistance returns the number of single character edits that turn a into b.
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
 	}
 
-	return "", "", false
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+
+		prev = cur
+	}
+
+	return prev[len(b)]
+}
+
+// lookupSetting finds the value of a flag that was not given in the command
+// line, from the environment first and the settings file after. The source
+// describes where the value was read from, for error messages. Empty
+// environment variables count as not set. The error never includes the
+// value, since the setting can be a secret.
+func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool, err error) {
+	for _, name := range settingEnvNames(f) {
+		if value := os.Getenv(name); value != "" {
+			return value, "the environment variable " + name, true, nil
+		}
+	}
+
+	if !v.IsSet(f.Name) {
+		return "", "", false, nil
+	}
+
+	source = fmt.Sprintf("the settings file %q", settingsFile)
+
+	switch v.Get(f.Name).(type) {
+	case []any, map[string]any:
+		return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a list or a mapping", f.Name, source)
+	}
+
+	return v.GetString(f.Name), source, true, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
