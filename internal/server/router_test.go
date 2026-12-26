@@ -645,6 +645,30 @@ func TestRequestLogHidesToken(t *testing.T) {
 			wantRequest: `GET "/a.txt?b=REDACTED&token=REDACTED" -- HTTP/1.1 200 OK`,
 		},
 		{
+			name:        "short token that ends inside the start of a longer one",
+			target:      "/a.txt?token=abcd&token=bc&x=abcx-bcd",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=aREDACTEDx-REDACTEDd" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token inside a longer token",
+			target:      "/a.txt?token=secret&token=ecr&x=secret.ecru",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED.REDACTEDu" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "two tokens that overlap",
+			target:      "/a.txt?token=abc&token=cde&x=1abcde2",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=1REDACTED2" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token that overlaps a copy of itself",
+			target:      "/a.txt?token=abab&x=1ababab2",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=1REDACTED2" -- HTTP/1.1 200 OK`,
+		},
+		{
 			name:        "token in the token parameter only",
 			target:      "/a.txt?x=1&token=" + token + "&b=2",
 			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
@@ -699,6 +723,47 @@ func TestRequestLogHidesToken(t *testing.T) {
 				if strings.Contains(site.log.String(), secret) {
 					t.Errorf("GET %s left a token in the log:\n%s", tt.target, site.log.String())
 				}
+			}
+		})
+	}
+}
+
+func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
+	// The server compares what a request carries with each of its tokens. An
+	// answer in time shows that this work does not grow with the number of
+	// tokens times the length of the request. The limit is far above what the
+	// answer takes when it does not.
+	const limit = 2 * time.Second
+
+	var manyTokens strings.Builder
+	for i := range 9900 {
+		fmt.Fprintf(&manyTokens, "&token=%x", 0x10000+i)
+	}
+	rules := "/old?! /new temporary\n/go?! https://example.test/x temporary"
+
+	tests := []struct {
+		name       string
+		target     string
+		wantStatus int
+	}{
+		{name: "file with a long parameter", target: "/a.txt?x=" + strings.Repeat("ab", 200_000) + manyTokens.String(), wantStatus: 401},
+		{name: "redirect on this site", target: "/old?x=1" + manyTokens.String(), wantStatus: 302},
+		{name: "redirect to another site", target: "/go?x=1" + manyTokens.String(), wantStatus: 302},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			site := startRouterSite(t, &Server{JWTSigningKey: logEscapeKey}, map[string]string{"a.txt": "hello", "_redirections": rules})
+
+			start := time.Now()
+			res := site.get(t, tt.target)
+			took := time.Since(start)
+
+			if res.StatusCode != tt.wantStatus {
+				t.Errorf("the request answered %d, want %d", res.StatusCode, tt.wantStatus)
+			}
+			if took > limit {
+				t.Errorf("the request with %d bytes was answered in %s, want less than %s", len(tt.target), took, limit)
 			}
 		})
 	}
