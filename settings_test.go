@@ -206,6 +206,27 @@ func (s *settingsServer) refused(t *testing.T) string {
 	return out
 }
 
+// finished fails the test unless the program ended by itself reporting
+// success, and returns what it printed.
+func (s *settingsServer) finished(t *testing.T) string {
+	t.Helper()
+
+	out := s.output()
+	if s.started {
+		t.Fatalf("the server started but should have ended by itself; it printed:\n%s", out)
+	}
+
+	if s.timedOut {
+		t.Fatalf("the program neither started nor ended within %s; it printed:\n%s", settingsStartTimeout, out)
+	}
+
+	if code := s.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("expected the exit code 0, got %d; it printed:\n%s", code, out)
+	}
+
+	return out
+}
+
 // serving fails the test unless the program is listening.
 func (s *settingsServer) serving(t *testing.T) {
 	t.Helper()
@@ -291,6 +312,62 @@ func TestSettings(t *testing.T) {
 	t.Run("secrets", func(t *testing.T) { settingsSecretJourneys(t, bin) })
 	t.Run("precedence", func(t *testing.T) { settingsPrecedenceJourneys(t, bin) })
 	t.Run("flags", func(t *testing.T) { settingsFlagJourneys(t, bin) })
+	t.Run("words", func(t *testing.T) { settingsWordJourneys(t, bin) })
+}
+
+// settingsWordJourneys covers words in the command line that are not flags.
+// A setting written without its dashes is one, and skipping it would start
+// the server without that setting.
+func settingsWordJourneys(t *testing.T, bin string) {
+	words := []struct {
+		name   string
+		args   []string
+		absent []string
+	}{
+		{"a setting written without its dashes", []string{"password=hunter2-fake"}, []string{"hunter2-fake", "password="}},
+		{
+			"a space after each equals sign",
+			[]string{"--username=", "bobfake", "--password=", "hunter2-fake"},
+			[]string{"bobfake", "hunter2-fake"},
+		},
+		{"a flag typed with a long dash", []string{"\u2013password=hunter2-fake"}, []string{"hunter2-fake", "password="}},
+		{"a folder without the path flag", []string{"site-fake"}, []string{"site-fake"}},
+		{"a value after a true or false flag", []string{"--cors", "false"}, nil},
+		{"the word help", []string{"help"}, nil},
+	}
+
+	for _, tt := range words {
+		t.Run(tt.name+" stops startup without repeating the word", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/": ""}}
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "not a flag", "\"--path\"")
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	// These end by themselves, before any word is looked at
+	asked := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the help flag", []string{"--help"}, []string{"Usage:", "--path"}},
+		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
+		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
+		{"the version flag", []string{"--version"}, nil},
+		{"the short version flag", []string{"-v"}, nil},
+		{"the completion command", []string{"completion", "bash"}, nil},
+		{"the completion command without a shell", []string{"completion"}, []string{"bash", "zsh"}},
+	}
+
+	for _, tt := range asked {
+		t.Run(tt.name+" still ends without starting the server", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, NoPortFlag: true, Files: map[string]string{"site-fake/": ""}}
+
+			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want...)
+		})
+	}
 }
 
 // settingsFlagJourneys covers mistakes in the command line, which can hold
