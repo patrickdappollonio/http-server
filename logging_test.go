@@ -8,6 +8,7 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -210,5 +211,51 @@ func TestLoggingLongURLsDoNotStopTheServer(t *testing.T) {
 				t.Fatalf("the program did not end within 5s of the stop signal")
 			}
 		})
+	}
+}
+
+func TestLoggingEscapesURLText(t *testing.T) {
+	out := &loggingBuffer{}
+	p := loggingStart(t, out)
+
+	targets := []string{
+		"/gone%0aFORGED%20ENTRY",
+		"/gone%0dFORGED",
+		"/gone%1b%5b2JFORGED",
+		"/gone%00FORGED",
+		"/gone%7fFORGED",
+		"/gone%c2%85FORGED",
+	}
+
+	for _, target := range targets {
+		if _, err := loggingGet(p.addr, target, 5*time.Second); err != nil {
+			t.Fatalf("request %q got no answer: %v", target, err)
+		}
+	}
+
+	// Every request logs a warning and a request line, each holding the text once.
+	loggingWaitFor(func() bool { return strings.Count(out.String(), "FORGED") >= 2*len(targets) })
+
+	output := out.String()
+	ownLine := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (\[WARNING\] >>> |GET ")`)
+
+	for _, line := range strings.Split(strings.TrimSuffix(output, "\n"), "\n") {
+		if strings.Contains(line, "FORGED") && !ownLine.MatchString(line) {
+			t.Errorf("log line %q is neither a warning nor a request line: request text started a line of its own", line)
+		}
+	}
+
+	if got := strings.Count(output, "FORGED"); got != 2*len(targets) {
+		t.Errorf("log holds the request text %d times, want %d (one warning and one request line per request)", got, 2*len(targets))
+	}
+
+	for _, r := range output {
+		if (r < 0x20 && r != '\n') || (r >= 0x7f && r < 0xa0) {
+			t.Errorf("log holds the raw control character %q", r)
+		}
+	}
+
+	if !strings.Contains(output, `gone\nFORGED ENTRY`) {
+		t.Errorf("log does not show the new line in escaped form")
 	}
 }
