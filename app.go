@@ -519,7 +519,7 @@ func flagError(known []string, err error) error {
 // unknownFlagError describes a flag written with two dashes that does not exist.
 func unknownFlagError(name string, known []string) error {
 	msg := "unknown flag"
-	if printableName(name) {
+	if printableName(name, known) {
 		msg += fmt.Sprintf(" %q", "--"+name)
 	} else {
 		msg += ", not shown because it may include a value (separate them with a space or an equals sign)"
@@ -536,13 +536,19 @@ func unknownFlagError(name string, known []string) error {
 var secretSettings = []string{usernameSetting, passwordSetting, "jwt-key"}
 
 // reSettingName matches text that looks like the name of a setting.
-var reSettingName = regexp.MustCompile(`^[A-Za-z._-]+$`)
+var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // printableName reports whether an unknown name can be printed. A mistyped
 // separator leaves the value in the name, as in "password:secret" or
 // "passwordsecret".
-func printableName(name string) bool {
+func printableName(name string, known []string) bool {
 	if !reSettingName.MatchString(name) {
+		return false
+	}
+
+	// Digits mostly come from a value, unless the name is close to a setting that has them
+	const digits = "0123456789"
+	if strings.ContainsAny(name, digits) && !strings.ContainsAny(closestSetting(name, known), digits) {
 		return false
 	}
 
@@ -671,7 +677,7 @@ func unknownSettings(contents *yaml.Node, known []string, settingsFile string) [
 		}
 
 		// A missing colon turns a value into a name without a value of its own
-		printable := printableName(name)
+		printable := printableName(name, known)
 		if entry.value.ShortTag() == "!!null" && closestSetting(name, known) == "" {
 			printable = false
 		}
