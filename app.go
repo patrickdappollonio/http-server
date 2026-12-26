@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
@@ -58,7 +58,7 @@ func run() error {
 
 		// Accept only flags, each with a value of its own
 		Args: func(cmd *cobra.Command, words []string) error {
-			if err := errors.Join(swallowedFlags(cmd.Flags(), os.Args[1:])...); err != nil {
+			if err := errors.Join(dashValues(cmd.Flags(), os.Args[1:])...); err != nil {
 				return err
 			}
 
@@ -397,31 +397,50 @@ func knownSettings(flags *pflag.FlagSet) []string {
 	return known
 }
 
-// swallowedFlags reports each flag in args that is followed by another flag
-// of this program where its value goes, as an empty shell variable leaves it.
-func swallowedFlags(flags *pflag.FlagSet, args []string) []error {
+// dashes are the characters a flag can start with as typed: the plain dash,
+// and the long ones that text editors put in its place.
+const dashes = "-\u2013\u2014"
+
+// reDashItem matches the start of a list item, other than the first, that
+// starts with a dash.
+var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
+
+// dashValues reports, without the value, each flag in args whose value starts
+// with a dash after a space, as when a flag lost its value before the next flag.
+func dashValues(flags *pflag.FlagSet, args []string) []error {
 	var problems []error
 
-	for i := 0; i+1 < len(args) && args[i] != "--"; i++ {
-		f := valueFlag(flags, args[i])
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		written, value, joined := strings.Cut(args[i], "=")
+
+		f := namedFlag(flags, written)
 		if f == nil {
 			continue
 		}
 
-		// The next argument is the value, whatever it looks like
-		i++
+		if !joined {
+			// A true or false flag stands on its own
+			if f.NoOptDefVal != "" || i+1 == len(args) {
+				continue
+			}
 
-		next := flagWritten(flags, args[i])
-		if _, ok := f.Value.(pflag.SliceValue); ok {
-			for item := range strings.SplitSeq(args[i], ",") {
-				next = cmp.Or(next, flagWritten(flags, item))
+			i++
+			value = args[i]
+
+			if first, _ := utf8.DecodeRuneInString(value); strings.ContainsRune(dashes, first) {
+				problems = append(problems, fmt.Errorf(
+					"the value after the %q flag starts with a dash and is not shown, as it may be another flag: a value that starts with a dash is joined to its flag with an equals sign",
+					"--"+f.Name,
+				))
+
+				continue
 			}
 		}
 
-		if next != "" {
+		if _, ok := f.Value.(pflag.SliceValue); ok && reDashItem.MatchString(value) {
 			problems = append(problems, fmt.Errorf(
-				"the %q flag is followed by what reads as the %q flag, not by a value: a value that starts with a dash is joined to its flag with an equals sign",
-				"--"+f.Name, next,
+				"the %q flag has an item after the first that starts with a dash and is not shown, as it may be another flag: give such an item on its own, joined to the flag with an equals sign",
+				"--"+f.Name,
 			))
 		}
 	}
@@ -429,52 +448,16 @@ func swallowedFlags(flags *pflag.FlagSet, args []string) []error {
 	return problems
 }
 
-// valueFlag returns the flag that arg names when the value of that flag is
-// the argument after it, or nil.
-func valueFlag(flags *pflag.FlagSet, arg string) *pflag.Flag {
-	var f *pflag.Flag
-
+// namedFlag returns the flag that arg names, written as "--name" or "-n", or nil.
+func namedFlag(flags *pflag.FlagSet, arg string) *pflag.Flag {
 	switch {
 	case strings.HasPrefix(arg, "--"):
-		f = flags.Lookup(arg[2:])
+		return flags.Lookup(arg[2:])
 	case len(arg) == 2 && arg[0] == '-':
-		f = flags.ShorthandLookup(arg[1:])
+		return flags.ShorthandLookup(arg[1:])
 	}
 
-	// A true or false flag stands on its own
-	if f == nil || f.NoOptDefVal != "" {
-		return nil
-	}
-
-	return f
-}
-
-// flagWritten returns the flag of this program that text reads as, written as
-// "--name" or "-n", or an empty string. A misspelled or one-dash name counts.
-func flagWritten(flags *pflag.FlagSet, text string) string {
-	if !strings.HasPrefix(text, "-") {
-		return ""
-	}
-
-	var names []string
-	flags.VisitAll(func(f *pflag.Flag) {
-		names = append(names, f.Name)
-	})
-
-	name, _, _ := strings.Cut(strings.TrimLeft(text, "-"), "=")
-	if guess := closestSetting(name, names); guess != "" {
-		return "--" + guess
-	}
-
-	if len(text) < 2 || text[1] == '-' {
-		return ""
-	}
-
-	if f := flags.ShorthandLookup(text[1:2]); f != nil {
-		return "-" + f.Shorthand
-	}
-
-	return ""
+	return nil
 }
 
 // flagError rewrites an error from parsing the command line so that it never
