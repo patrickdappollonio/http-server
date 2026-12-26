@@ -9,6 +9,7 @@
     - [Querystring parameter match](#querystring-parameter-match)
     - [Maintaining querystring parameters](#maintaining-querystring-parameters)
     - [Escaping colons in URLs](#escaping-colons-in-urls)
+  - [Redirections and JWT authentication](#redirections-and-jwt-authentication)
   - [Inspecting redirections](#inspecting-redirections)
 
 > [!WARNING]
@@ -48,7 +49,7 @@ The syntax is quite simple, it follows the pattern:
 Where:
 
 * `[old]` is the path, relative to the root of `http-server` where the redirection should happen.
-* `[new]` is the path where the request should be redirected to. This path can be relative to `http-server` or absolute to a different URL.
+* `[new]` is the path where the request should be redirected to. This path can be relative to `http-server` or absolute to a different URL. A path that starts with a single `/` always stays on the site: backslashes, tabs and line breaks in it are sent percent-encoded (`\` as `%5C`), since browsers could otherwise read them as the start of another site's address.
 * `[permanent|temporary]` is the type of redirection. Use `permanent` for a `301` status code or `temporary` for a `302` status code.
 
 Any value in the URL not covered by a match expression will be removed from the URL when redirecting. The same applies for querystring parameters.
@@ -149,6 +150,20 @@ Since colons (`:`) play such an important part of the redirection engine, using 
 
 This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
+## Redirections and JWT authentication
+
+When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself:
+
+* A redirection to a location that starts with a single `/` stays on the site. It keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
+* Any other redirection leaves the site, and every token of the request is removed from it: the one in the `Authorization` header and the value of each `token` querystring parameter. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or another querystring parameter that contains a copy of one of those tokens is removed as a whole, if the token has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is kept. If the new location would still contain a token, because captured values make one up together, all captured values and maintained querystring parameters are removed. What the rule itself writes in the new location is never changed.
+* `http-server` will not start if a rule captures the `token` parameter and its new location leaves the site, like this one:
+
+```bash
+/go?token=:t https://www.example.com/?session=:t temporary
+```
+
+Without JWT authentication, `token` is a parameter like any other.
+
 ## Inspecting redirections
 
 `http-server` logs will report redirections. Consider the following redirections file:
@@ -176,3 +191,5 @@ And the `http-server` logs will report the redirection:
 ```bash
 2024/09/27 22:35:59 REDIR "/foo/bar/baz" -> "https://www.patrickdap.com/foo/bar/baz" (status: 302)
 ```
+
+The value of every `token` querystring parameter is shown as `REDACTED`. Any other place where one of those values, or the token of the `Authorization` header, appears is shown as `REDACTED` too, if the value has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is shown as it is.

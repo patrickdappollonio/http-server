@@ -36,6 +36,12 @@ func (s *Server) router() http.Handler {
 		})
 	}
 
+	// Limit how the responses behind a login can be cached
+	privateCache := func(next http.Handler) http.Handler { return next }
+	if s.IsBasicAuthEnabled() || s.JWTSigningKey != "" {
+		privateCache = middlewares.PrivateCache
+	}
+
 	// Check if JWT authentication is enabled
 	jwtAuth := func(next http.Handler) http.Handler { return next }
 	if s.JWTSigningKey != "" {
@@ -65,6 +71,11 @@ func (s *Server) router() http.Handler {
 		r.Use(middlewares.EnableCORS)
 	}
 
+	// With JWT, redirects can hold a token in their request or destination
+	if s.JWTSigningKey != "" {
+		r.Use(middlewares.NoStoreTokenRedirects)
+	}
+
 	// Check if the redirect engine is enabled, and if so, load
 	// the middleware for it
 	if s.redirects != nil {
@@ -84,7 +95,7 @@ func (s *Server) router() http.Handler {
 	// the prefix is a valid prefix, and including any potential
 	// authentication method
 	routePrefix := path.Join(s.PathPrefix, "*")
-	r.With(basicAuth, jwtAuth).HandleFunc(routePrefix, s.showOrRender)
+	r.With(privateCache, basicAuth, jwtAuth).HandleFunc(routePrefix, s.showOrRender)
 
 	// Create a route for static assets, including
 	// the cache buster randomized string so we can

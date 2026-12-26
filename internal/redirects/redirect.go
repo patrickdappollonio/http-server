@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/patrickdappollonio/http-server/internal/middlewares"
 )
 
 // RedirectRule represents a single redirect rule.
@@ -16,11 +18,14 @@ type RedirectRule struct {
 	To              string            // The 'To' path
 	StatusCode      int
 	KeepQueryParams bool // Whether to keep original query parameters
+	line            int  // Line of the redirect file the rule is on
 }
 
 // Engine holds the parsed redirect rules.
 type Engine struct {
 	Rules []RedirectRule
+
+	keepTokenOnSite bool
 }
 
 const colonPlaceholder = "\x00"
@@ -34,11 +39,26 @@ func New(content string) (*Engine, error) {
 	return &Engine{Rules: rules}, nil
 }
 
+// KeepTokenOnSite makes redirects that leave the site drop the JWT token of
+// the request. It returns an error if a rule captures the token parameter and
+// leaves the site.
+func (e *Engine) KeepTokenOnSite() error {
+	for _, rule := range e.Rules {
+		if rule.capturesToken() && !rule.staysOnSite() {
+			return fmt.Errorf("redirect rule on line %d captures the %q parameter, which carries the visitor's JWT token, and sends the visitor off this site: remove the capture or use a destination that starts with a single \"/\"", rule.line, middlewares.TokenParam)
+		}
+	}
+
+	e.keepTokenOnSite = true
+	return nil
+}
+
 // Middleware is an HTTP middleware that applies redirect rules.
 func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			destination, statusCode, err := e.DereferenceDestination(r.URL.RequestURI())
+			tokens := middlewares.RequestTokens(r)
+			destination, statusCode, err := e.DereferenceDestination(r.URL.RequestURI(), tokens)
 			if err != nil {
 				if errors.Is(err, ErrNoMatchingRule) {
 					next.ServeHTTP(w, r)
@@ -49,7 +69,8 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 				return
 			}
 
-			fmt.Fprintf(logger, "REDIR %q -> %q (status: %d)\n", r.URL.RequestURI(), destination, statusCode)
+			line := fmt.Sprintf("REDIR %q -> %q (status: %d)", tokens.HideIn(r.URL.RequestURI()), tokens.HideIn(destination), statusCode)
+			fmt.Fprintln(logger, middlewares.EscapeLogText(line))
 			http.Redirect(w, r, destination, statusCode) //nolint:gosec // destinations come from the operator-provided redirects file; redirecting to external URLs is an intended feature
 		})
 	}
@@ -57,8 +78,9 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 
 var ErrNoMatchingRule = errors.New("no matching rule")
 
-// DereferenceDestination returns the destination URL and status code for a given request URI.
-func (e *Engine) DereferenceDestination(requestURI string) (string, int, error) {
+// DereferenceDestination returns the destination URL and status code for a given request URI
+// that carries the given JWT tokens.
+func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.Tokens) (string, int, error) {
 	u, err := url.ParseRequestURI(requestURI)
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid request URI %q: %w", requestURI, err)
@@ -70,10 +92,69 @@ func (e *Engine) DereferenceDestination(requestURI string) (string, int, error) 
 
 		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
 			destination := rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams)
+			if e.keepTokenOnSite && !rule.staysOnSite() {
+				destination = rule.destinationWithoutTokens(params, requestQueryParams, tokens)
+			}
+
 			return destination, rule.StatusCode, nil
 		}
 	}
 	return "", 0, ErrNoMatchingRule
+}
+
+// staysOnSite reports whether the rule's destination starts with a single
+// slash, which keeps the visitor on this site.
+func (rule *RedirectRule) staysOnSite() bool {
+	return strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//")
+}
+
+// capturesToken reports whether the rule captures the token query parameter.
+func (rule *RedirectRule) capturesToken() bool {
+	value := strings.ReplaceAll(rule.FromParams[middlewares.TokenParam], colonPlaceholder, ":")
+	return strings.HasPrefix(value, ":")
+}
+
+// droppedByBrowsers removes the characters that browsers drop from a URL
+// before they read it.
+var droppedByBrowsers = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
+// destinationWithoutTokens returns the destination with none of tokens in what
+// comes from the request: the captured values in params, and rawQuery.
+func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
+	withholdTokens(params, tokens)
+	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens), rule.KeepQueryParams)
+	if !tokens.In(droppedByBrowsers.Replace(destination)) {
+		return destination
+	}
+
+	// Values that hold no token alone make one side by side.
+	for name := range params {
+		params[name] = ""
+	}
+
+	return rule.buildDestination(params, "", rule.KeepQueryParams)
+}
+
+// withholdTokens empties the captured values that hold one of tokens.
+func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
+	for name, value := range params {
+		if tokens.In(value) {
+			params[name] = ""
+		}
+	}
+}
+
+// queryWithoutTokens returns rawQuery without the token parameter and without
+// the parameters that hold one of tokens.
+func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
+	var kept []string
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		if !middlewares.IsTokenParam(pair) && !tokens.In(pair) {
+			kept = append(kept, pair)
+		}
+	}
+
+	return strings.Join(kept, "&")
 }
 
 // parseRedirectRules parses the redirect file content into a slice of RedirectRule structs.
@@ -139,6 +220,7 @@ func parseRedirectRules(content string) ([]RedirectRule, error) {
 			To:              to,
 			StatusCode:      statusCode,
 			KeepQueryParams: keepQueryParams,
+			line:            lineNum + 1,
 		}
 
 		rules = append(rules, rule)
@@ -387,11 +469,8 @@ func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQ
 		destination = destURL.String()
 	}
 
-	// If the rule targets a local path, make sure placeholder expansion can't
-	// turn it into a scheme-relative URL ("//evil.com") by collapsing any
-	// duplicate leading slashes introduced by captured values.
-	if strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//") && strings.HasPrefix(destination, "//") {
-		destination = "/" + strings.TrimLeft(destination, "/")
+	if rule.staysOnSite() {
+		destination = middlewares.KeepOnSite(destination)
 	}
 
 	return destination

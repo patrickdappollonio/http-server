@@ -16,6 +16,16 @@ This is a more secure form of authentication. It uses [JSON Web Tokens](https://
 
 The way JWT tokens authenticate is, provided you pass the signing key to `http-server`, the server will validate the token's signature and, if the token is signed with the provided key, it will be considered valid. It will be invalid and rejected instead. As long as the signing key is not compromised, the token should be safe.
 
-Additionally, you can enable time validation for JWT claims `exp` and `nbf` by using the `--ensure-unexpired-jwt` flag. This will ensure that the token is not expired and that it's not used before its `nbf` claim. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
+Additionally, you can require dated tokens by using the `--ensure-unexpired-jwt` flag. A token is then rejected unless it carries the claims `exp` and `iat`, neither of them zero, with `exp` not yet passed and `iat` not in the future. Without the flag, `exp` and `nbf` are checked only when a token carries them. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
 
 Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
+
+In the request, sign-in and redirection lines of the logs, the value of every `token` querystring parameter is written as `REDACTED`, whatever it holds. A token sent in the `Authorization` header or in a `token` parameter is also written as `REDACTED` wherever else the URL of the request holds a copy of it, including its path and other parameters.
+
+Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token.
+
+If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
+
+### Caching
+
+When authentication is enabled, everything it protects is sent with the header `Cache-Control: private, no-cache`: a browser can keep a copy, but it checks with the server before using it again, and shared caches such as proxies and CDNs must not store it. With JWT authentication, redirections that involve a token are sent with `Cache-Control: no-store`. Static assets from `http-server` itself are not affected.

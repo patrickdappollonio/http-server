@@ -90,3 +90,43 @@ func TestCustomNotFoundPageIsNotAPipe(t *testing.T) {
 		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
 	}
 }
+
+func TestFolderWithoutItsSlashRedirectsOnThisSite(t *testing.T) {
+	// A browser reads a backslash as a slash and skips tabs and new lines, so
+	// "/\evil.example/", "/\t/evil.example/" and "//evil.example/" all name the
+	// site evil.example.
+	served := newSite(t, map[string]string{
+		"docs/page.txt":            "page",
+		"evil.example/page.txt":    "page",
+		`\evil.example/page.txt`:   "page",
+		"\t/evil.example/page.txt": "page",
+		"\n/evil.example/page.txt": "page",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	tests := []struct {
+		name         string
+		target       string
+		wantLocation string
+	}{
+		{name: "ordinary folder", target: "/docs", wantLocation: "/docs/"},
+		{name: "folder behind two slashes", target: "//evil.example", wantLocation: "/evil.example/"},
+		{name: "folder whose name starts with a backslash", target: "/%5Cevil.example", wantLocation: "/%5Cevil.example/"},
+		{name: "folder inside one named with a tab", target: "/%09/evil.example", wantLocation: "/%09/evil.example/"},
+		{name: "folder inside one named with a new line", target: "/%0A/evil.example", wantLocation: "/%0A/evil.example/"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := get(t, addr, tt.target)
+
+			if location := got.header.Get("Location"); got.status != http.StatusMovedPermanently || location != tt.wantLocation {
+				t.Errorf("GET %s = %d with Location %q, want 301 with Location %q", tt.target, got.status, location, tt.wantLocation)
+			}
+
+			if listing := get(t, addr, tt.wantLocation); listing.status != http.StatusOK || !strings.Contains(listing.body, "page.txt") {
+				t.Errorf("GET %s = %d, want a listing with page.txt", tt.wantLocation, listing.status)
+			}
+		})
+	}
+}
