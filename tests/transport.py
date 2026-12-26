@@ -32,6 +32,51 @@ def server(binary, root, *flags, output=None, errors=None, child_setup=None):
             stop_server(process)
 
 
+def check_framing(binary, root):
+    first = b"GET /_/health HTTP/1.1\r\nHost: test\r\n"
+    last = b"GET /small.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+
+    def connect():
+        return socket.create_connection(("127.0.0.1", port), timeout=NETWORK_TIMEOUT)
+
+    with server(binary, root) as (_, port, _):
+        for header, body in [
+            (b"Content-Length: 4", b"body"),
+            (b"Transfer-Encoding: chunked", b'2;x="abc"\r\nbo\r\n2\r\ndy\r\n0\r\nX-Test: ok\r\n\r\n'),
+        ]:
+            for expect in (False, True):
+                with connect() as client, client.makefile("rb") as stream:
+                    client.sendall(first + header + (b"\r\nExpect: 100-continue" if expect else b"") + b"\r\n\r\n")
+                    if expect:
+                        assert stream.readline() == b"HTTP/1.1 100 Continue\r\n" and stream.readline() == b"\r\n"
+                        client.sendall(body[:2])
+                        body_tail = body[2:]
+                    else:
+                        body_tail = body
+                    client.sendall(body_tail + last)
+                    data = stream.read()
+                    assert data.startswith(b"HTTP/1.1 200 ") and b"\r\n\r\nOKHTTP/1.1 200 " in data, data
+                    assert data.endswith(SMALL_BODY), data
+        with connect() as client, client.makefile("rb") as stream:
+            client.sendall(b"HEAD /%00 HTTP/1.0\r\nHost: test\r\n\r\n")
+            data = stream.read()
+            assert data.startswith(b"HTTP/1.0 400 ") and data.endswith(b"\r\n\r\n"), data
+        with connect() as client, client.makefile("rb") as stream:
+            client.sendall(first + b"Transfer-Encoding: chunked\r\n\r\ninvalid\r\n" + last)
+            data = stream.read()
+            assert data.startswith(b"HTTP/1.1 400 ") and data.count(b"HTTP/") == 1, data
+        for framing in (b"Content-Length: 262145\r\n\r\n", b"Transfer-Encoding: chunked\r\n\r\n40001\r\n"):
+            with connect() as client, client.makefile("rb") as stream:
+                client.sendall(first + framing + last)
+                data = stream.read()
+                assert b"Connection: close\r\n" in data and data.count(b"HTTP/") == 1, data
+        with connect() as client:
+            client.sendall(first + b"Content-Length: 4\r\n\r\nab")
+            client.shutdown(socket.SHUT_WR)
+            assert client.recv(1) == b""
+        check_next_request(port, "after incomplete body")
+
+
 def check_burst(binary, root):
     with server(binary, root) as (_, port, _), ExitStack() as stack:
         connections = []
@@ -231,7 +276,7 @@ def main():
         (root / "site/large.bin").write_bytes(bytes(DOWNLOAD_SIZE))
         if args.short_drain_binary:
             check_deadline(args.short_drain_binary.resolve(), root)
-        for check in (check_burst, check_logs, check_log_pressure, check_compression, check_backoff):
+        for check in (check_framing, check_burst, check_logs, check_log_pressure, check_compression, check_backoff):
             try:
                 check(args.binary.resolve(), root)
             except (AssertionError, RuntimeError, OSError, http.client.HTTPException) as error:
