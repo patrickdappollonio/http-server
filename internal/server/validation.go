@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strings"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/patrickdappollonio/http-server/internal/common"
@@ -160,7 +159,12 @@ func validateIsFileInPath(basepath, file string) bool {
 		return false
 	}
 
-	return strings.HasPrefix(absfile, absbasepath)
+	rel, err := filepath.Rel(absbasepath, absfile)
+	if err != nil {
+		return false
+	}
+
+	return rel != "." && filepath.IsLocal(rel)
 }
 
 func (s *Server) printWarningf(format string, args ...interface{}) {
