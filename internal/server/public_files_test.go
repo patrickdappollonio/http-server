@@ -643,6 +643,24 @@ func TestActiveSettingsAndRulesAreHiddenUnderPublicNames(t *testing.T) {
 
 	relink(t, "config/next.yaml", served, ".http-server.yaml")
 	wantNotFound(t, addr, "/config/next.yaml")
+	relink(t, "config/other.yaml", served, "_redirections")
+	wantNotFound(t, addr, "/config/other.yaml")
+
+	// The server still runs on what it read at startup.
+	for _, target := range []string{
+		"/config/app.yaml",
+		"/config/rules.txt",
+		"/copies/settings.txt",
+		"/copies/rules.txt",
+	} {
+		t.Run(target+" after its path leads elsewhere", func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, "keep private") {
+				t.Errorf("GET %s = %d %q, want 404", target, got.status, got.body)
+			}
+		})
+	}
+	wantBody(t, addr, "/config/?output=plain-list", "")
 }
 
 func TestCustomNotFoundPage(t *testing.T) {
