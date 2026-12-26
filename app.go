@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -403,9 +404,33 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, s
 
 	source = fmt.Sprintf("the settings file %q", settingsFile)
 
-	switch v.Get(f.Name).(type) {
-	case []any, map[string]any:
-		return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a list or a mapping", f.Name, source)
+	switch raw := v.Get(f.Name).(type) {
+	case []any:
+		if f.Value.Type() != "stringSlice" {
+			return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)
+		}
+
+		// Hand the items over in the comma separated form the flag reads
+		items := make([]string, 0, len(raw))
+		for _, item := range raw {
+			switch item.(type) {
+			case []any, map[string]any:
+				return "", source, true, fmt.Errorf("the %q setting in %s must be a list of single values", f.Name, source)
+			}
+
+			items = append(items, fmt.Sprint(item))
+		}
+
+		var csvLine strings.Builder
+
+		w := csv.NewWriter(&csvLine)
+		_ = w.Write(items) // a strings.Builder never fails
+		w.Flush()
+
+		return strings.TrimSuffix(csvLine.String(), "\n"), source, true, nil
+
+	case map[string]any:
+		return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
 	}
 
 	return v.GetString(f.Name), source, true, nil
