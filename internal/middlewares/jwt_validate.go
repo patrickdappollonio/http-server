@@ -109,10 +109,12 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				return
 			}
 
+			urlPath := RequestTokens(r).HideIn(r.URL.Path)
+
 			// Check for errors during parsing (includes signature validation errors and method mismatch errors)
 			tkn, err := jwt.ParseWithClaims(token, &claims, signMethod([]byte(jwtSigningKey)))
 			if err != nil {
-				warnFunctionf("error parsing token for URL %q: %s", r.URL.Path, err.Error())
+				warnFunctionf("error parsing token for URL %q: %s", urlPath, err.Error())
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -121,7 +123,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 			if !tkn.Valid {
 				// This case should ideally not be hit if err is nil above, unless custom validation
 				// options were passed which they are not. Including defensively.
-				warnFunctionf("JWT token basic validation failed: invalid token for url: %s", r.URL.Path)
+				warnFunctionf("JWT token basic validation failed: invalid token for url: %s", urlPath)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -131,7 +133,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 
 				// Check for missing 'exp' claim first
 				if _, ok := claims["exp"]; !ok {
-					warnFunctionf("JWT token validation failed: missing 'exp' claim for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: missing 'exp' claim for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -139,28 +141,28 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				// Claim exists, now try to get it as a NumericDate
 				exp, err := claims.GetExpirationTime()
 				if err != nil {
-					warnFunctionf("JWT token validation failed: invalid 'exp' claim value for url: %s: %s", r.URL.Path, err.Error())
+					warnFunctionf("JWT token validation failed: invalid 'exp' claim value for url: %s: %s", urlPath, err.Error())
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 
 				// The jwt library returns no date for a claim that is zero.
 				if exp == nil {
-					warnFunctionf("JWT token validation failed: zero 'exp' claim for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: zero 'exp' claim for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 
 				// Now compare the time directly
 				if now.After(exp.Time) {
-					warnFunctionf("JWT token validation failed: token expired for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: token expired for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 
 				// We check for 'iat' existence first
 				if _, ok := claims["iat"]; !ok {
-					warnFunctionf("JWT token validation failed: missing 'iat' claim for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: missing 'iat' claim for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -168,20 +170,20 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				// Claim exists, now try to get it as a NumericDate
 				iss, err := claims.GetIssuedAt()
 				if err != nil {
-					warnFunctionf("JWT token validation failed: invalid 'iat' claim value for url: %s: %s", r.URL.Path, err.Error())
+					warnFunctionf("JWT token validation failed: invalid 'iat' claim value for url: %s: %s", urlPath, err.Error())
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 
 				if iss == nil {
-					warnFunctionf("JWT token validation failed: zero 'iat' claim for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: zero 'iat' claim for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 
 				// Now compare the time directly
 				if now.Before(iss.Time) {
-					warnFunctionf("JWT token validation failed: token issued in the future for url: %s", r.URL.Path)
+					warnFunctionf("JWT token validation failed: token issued in the future for url: %s", urlPath)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -189,7 +191,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 
 			// Logging successful authentication
 			if user := claims["sub"]; user != nil {
-				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", RequestTokens(r).HideIn(r.URL.Path), user)
+				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", urlPath, user)
 
 				if issuer := claims["iss"]; issuer != nil {
 					s += fmt.Sprintf(" (issuer: %q)", issuer)
