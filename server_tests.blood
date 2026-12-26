@@ -293,6 +293,39 @@ test "redirect logging redacts query tokens expanded into the destination path" 
     }
 }
 
+test "empty HEAD responses report a zero length only for served files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("length")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all("$root/vacant")?
+        std.sys.write_text("$root/empty.csv", "")?
+        let c = Config { path: root.clone() }
+        let opened = Vec.new_linear<std.os.Fd>()
+        defer close_files(move opened)
+        for method in ["GET", "HEAD"] {
+            let cases: Vec<Request> = [
+                Request { method: method.clone(), path: "/empty.csv" },
+                Request { method: method.clone(), path: "/empty.csv", if_match: "\"other\"" },
+                Request { method: method.clone(), path: "/vacant/", query: "output=plain-list" },
+            ]
+            for r in cases {
+                let reply = route(c, [], r, mut opened)
+                let status: u64 = if r.if_match.is_empty() { 200 } else { 412 }
+                assert reply.status == status && reply.size == 0
+                let tx = std.bytes.Bytes.new()
+                let _ = write_reply(reply, std.time.Timestamp { ns: 0 }, r, false, mut tx)
+                let raw = tx.to_str()?
+                if method == "GET" || (status == 200 && r.path == "/empty.csv") {
+                    assert raw.contains("Content-Length: 0\r\n")
+                } else {
+                    assert !raw.contains("Content-Length:")
+                }
+            }
+        }
+    }
+}
+
 test "large HEAD responses omit chunked framing and bodies" {
     let tx = std.bytes.Bytes.new()
     let reply = message(200, std.text.repeat("body", 1024))

@@ -23,8 +23,9 @@ priv fn location_header(url: str) -> str {
     for b in bytes {
         if b >= 127 || b < 32 {
             out.push_byte('%')
-            out.push_byte(std.enc.hex_digit_upper(b.to_u64() / 16))
-            out.push_byte(std.enc.hex_digit_upper(b.to_u64() % 16))
+            let digits: std.enc.Case = if b >= 128 { .Lower } else { .Upper }
+            out.push_byte(std.enc.hex_digit_in(b.to_u64() / 16, digits))
+            out.push_byte(std.enc.hex_digit_in(b.to_u64() % 16, digits))
         } else {
             out.push_byte(b)
         }

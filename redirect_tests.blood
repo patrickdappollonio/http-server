@@ -95,6 +95,8 @@ test "redirects preserve absolute URI schemes and resolve local paths against th
     provide { std.sys.Host, std.os.Libc } {
         let cases: Vec<(str, str)> = [
             ("next", "/chapter%3Fnotes/next"),
+            ("/reader/22?by=José", "/reader/22?by=Jos%c3%a9"),
+            ("/reader/22?by=Jos%C3%A9", "/reader/22?by=Jos%C3%A9"),
             ("mailto:example@example.org", "mailto:example@example.org"),
             ("App+v2.0-test:open", "App+v2.0-test:open"),
             ("new?next=https://example.org", "/chapter%3Fnotes/new?next=https://example.org"),

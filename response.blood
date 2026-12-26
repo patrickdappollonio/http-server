@@ -112,11 +112,12 @@ priv fn write_reply(reply: Reply, now: std.time.Timestamp, r: Request, close: bo
     }
     let streaming = reply.gzip && !reply.sections.is_empty()
     let large = (!reply.file || reply.gzip) && reply.size > 2048
+    let empty_generated = !reply.file && reply.size == 0
     let chunked = !head && !legacy && (streaming || large)
     if reply.status != 304 && reply.status != 204 && !reply.omit_length {
         if chunked {
             tx.push_str("Transfer-Encoding: chunked\r\n")
-        } else if !streaming && !(head && large) {
+        } else if !streaming && !(head && (large || empty_generated)) {
             tx.push_str("Content-Length: ${reply.size}\r\n")
         }
     }
