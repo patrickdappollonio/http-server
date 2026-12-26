@@ -88,6 +88,7 @@ func percentEncode(text string) string {
 func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
+	first, second := token[:len(token)/2], token[len(token)/2:]
 
 	tests := []struct {
 		name         string
@@ -139,6 +140,55 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			target:       "/go?session=" + token,
 			header:       "Authorization: Bearer " + token,
 			wantLocation: "https://example.test/x?s=",
+		},
+		{
+			name:         "token cut in two captured path parts is dropped",
+			rule:         "/go/:a/:b https://example.test/:a:b temporary",
+			target:       "/go/" + first + "/" + second + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token cut in two captured parameters is dropped",
+			rule:         "/go?a=:a&b=:b https://example.test/x?t=:a:b temporary",
+			target:       "/go?a=" + first + "&b=" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?t=",
+		},
+		{
+			name:         "token cut at its dots and joined by the dots of the rule is dropped",
+			rule:         "/go/:h/:p/:s https://example.test/x?t=:h.:p.:s temporary",
+			target:       "/go/" + strings.ReplaceAll(token, ".", "/") + "?token=" + token,
+			wantLocation: "https://example.test/x?t=..",
+		},
+		{
+			name:         "token cut in two encoded parts is dropped",
+			rule:         "/go/:a/:b https://example.test/:a:b temporary",
+			target:       "/go/" + url.PathEscape(percentEncode(first)) + "/" + url.PathEscape(percentEncode(second)) + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "other captured values go with a token cut in two",
+			rule:         "/go/:a/:b?lang=:l https://example.test/:a:b?l=:l temporary",
+			target:       "/go/" + first + "/" + second + "?lang=en&token=" + token,
+			wantLocation: "https://example.test/?l=",
+		},
+		{
+			name:         "captured parts that make no token are kept",
+			rule:         "/go/:a/:b https://example.test/:a:b temporary",
+			target:       "/go/" + first + "/x" + second + "?token=" + token,
+			wantLocation: "https://example.test/" + first + "x" + second,
+		},
+		{
+			name:         "token the rule writes into the destination stays",
+			rule:         "/go?! https://example.test/x?token=fixed-by-the-rule temporary",
+			target:       "/go?a=1&token=" + token,
+			wantLocation: "https://example.test/x?token=fixed-by-the-rule&a=1",
+		},
+		{
+			name:         "token the rule writes stays when the request carries the same value",
+			rule:         "/go https://example.test/x?token=fixed-by-the-rule temporary",
+			target:       "/go?token=fixed-by-the-rule",
+			wantLocation: "https://example.test/x?token=fixed-by-the-rule",
 		},
 		{
 			name:         "full URL naming this site drops the token",
