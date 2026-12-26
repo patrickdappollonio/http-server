@@ -185,8 +185,8 @@ func (s *settingsServer) output() string {
 	return s.log.String()
 }
 
-// refused fails the test unless the program stopped by itself, and
-// returns what it printed.
+// refused fails the test unless the program stopped by itself with an exit
+// code that tells a supervisor it failed, and returns what it printed.
 func (s *settingsServer) refused(t *testing.T) string {
 	t.Helper()
 
@@ -197,6 +197,10 @@ func (s *settingsServer) refused(t *testing.T) string {
 
 	if s.timedOut {
 		t.Fatalf("the server neither started nor stopped within %s; it printed:\n%s", settingsStartTimeout, out)
+	}
+
+	if code := s.cmd.ProcessState.ExitCode(); code <= 0 {
+		t.Errorf("expected a non-zero exit code when startup stops, got %d", code)
 	}
 
 	return out
@@ -285,6 +289,94 @@ func TestSettings(t *testing.T) {
 	t.Run("ambient", func(t *testing.T) { settingsAmbientJourneys(t, bin) })
 	t.Run("login", func(t *testing.T) { settingsLoginJourneys(t, bin) })
 	t.Run("secrets", func(t *testing.T) { settingsSecretJourneys(t, bin) })
+	t.Run("precedence", func(t *testing.T) { settingsPrecedenceJourneys(t, bin) })
+}
+
+// settingsPrecedenceJourneys covers which value is used when a setting is
+// given in more than one place.
+func settingsPrecedenceJourneys(t *testing.T, bin string) {
+	files := map[string]string{".http-server.yaml": "title: from-file\nusername: file-user\npassword: file-pass\n"}
+
+	titles := []struct {
+		name string
+		run  settingsRun
+		want string
+	}{
+		{"the settings file alone", settingsRun{}, "from-file"},
+		{"the environment over the settings file", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias"},
+		}, "from-alias"},
+		{"the prefixed variable over its alias", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed"},
+		}, "from-prefixed"},
+		{"the short variable over the prefixed one", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed", "TITLE=from-short"},
+		}, "from-short"},
+		{"the flag over everything", settingsRun{
+			Env:  []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed", "TITLE=from-short"},
+			Args: []string{"--title", "from-flag"},
+		}, "from-flag"},
+		{"the settings file over an empty variable", settingsRun{
+			Env: []string{"TITLE="},
+		}, "from-file"},
+	}
+
+	for _, tt := range titles {
+		t.Run("the title uses "+tt.name, func(t *testing.T) {
+			run := tt.run
+			run.Files = files
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			got := s.get(t, "/", "file-user", "file-pass", "")
+			if !strings.Contains(got.Body, "<title>"+tt.want+"</title>") {
+				t.Errorf("expected the title %q in the page, got status %d and:\n%s", tt.want, got.Status, got.Body)
+			}
+		})
+	}
+
+	all := []string{
+		"USERNAME=short-user", "PASSWORD=short-pass",
+		"FILE_SERVER_USERNAME=prefixed-user", "FILE_SERVER_PASSWORD=prefixed-pass",
+		"HTTP_USER=alias-user", "HTTP_PASS=alias-pass",
+	}
+
+	logins := []struct {
+		name string
+		run  settingsRun
+		want string
+	}{
+		{"the settings file alone", settingsRun{}, "file"},
+		{"the aliases over the settings file", settingsRun{Env: all[4:]}, "alias"},
+		{"the prefixed variables over the aliases", settingsRun{Env: all[2:]}, "prefixed"},
+		{"the short variables over the prefixed ones", settingsRun{Env: all}, "short"},
+		{"the flags over everything", settingsRun{
+			Env:  all,
+			Args: []string{"--username", "flag-user", "--password", "flag-pass"},
+		}, "flag"},
+	}
+
+	for _, tt := range logins {
+		t.Run("the login uses "+tt.name, func(t *testing.T) {
+			run := tt.run
+			run.Files = files
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			for _, prefix := range []string{"file", "alias", "prefixed", "short", "flag"} {
+				want := http.StatusUnauthorized
+				if prefix == tt.want {
+					want = http.StatusOK
+				}
+
+				if got := s.get(t, "/hello.txt", prefix+"-user", prefix+"-pass", ""); got.Status != want {
+					t.Errorf("expected status %d with the %s login, got %d", want, prefix, got.Status)
+				}
+			}
+		})
+	}
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -466,6 +558,18 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 		}
 	})
 
+	t.Run("next to an empty password flag it does not put a login on the site", func(t *testing.T) {
+		s := settingsRun{
+			Env:  []string{"USERNAME=ambientfake", "HTTP_PASS=fakepass"},
+			Args: []string{"--password", ""},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
 	t.Run("next to a JWT key the server starts with JWT", func(t *testing.T) {
 		s := settingsRun{
 			Env:  []string{"USERNAME=ambientfake"},
@@ -590,6 +694,23 @@ func settingsListJourneys(t *testing.T, bin string) {
 
 		settingsExpectContains(t, out, file, "force-download-extensions")
 		settingsExpectAbsent(t, out, "leaky")
+	})
+
+	t.Run("a list item holding a comma stays one item", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{
+			file:          "force-download-extensions: [\"one,two.txt\"]\n",
+			"one,two.txt": "fake notes",
+			"two.txt":     "fake notes",
+		}}.start(t, bin)
+		s.serving(t)
+
+		if !downloads(t, s, "/one,two.txt") {
+			t.Error("expected /one,two.txt to be a download")
+		}
+
+		if downloads(t, s, "/two.txt") {
+			t.Error("expected /two.txt to be displayed, not downloaded")
+		}
 	})
 
 	// The comma forms have always worked
@@ -854,6 +975,33 @@ func settingsFileJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, file, tt.line)
 			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...")
+		})
+	}
+
+	t.Run("a parse error without a line number quotes nothing", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: bobfake\npassword: *hunter2-fake\n"}}.start(t, bin)
+		out := s.refused(t)
+
+		settingsExpectContains(t, out, file, "YAML")
+		settingsExpectAbsent(t, out, "hunter2-fake", "bobfake")
+	})
+
+	for _, name := range []string{
+		".http-server", ".http-server.yml", ".http-server.json", ".http-server.toml", ".http-server.ini",
+		".http-server.env", ".http-server.dotenv", ".http-server.hcl", ".http-server.tfvars",
+		".http-server.properties", ".http-server.props", ".http-server.prop",
+	} {
+		t.Run("the settings are also read from "+name, func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{name: "username: bobfake\npassword: hunter2-fake\n"}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
 		})
 	}
 
