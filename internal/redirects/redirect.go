@@ -19,6 +19,7 @@ type RedirectRule struct {
 	To              string            // The 'To' path
 	StatusCode      int
 	KeepQueryParams bool // Whether to keep original query parameters
+	line            int  // Line of the redirect file the rule is on
 }
 
 // Engine holds the parsed redirect rules.
@@ -40,9 +41,17 @@ func New(content string) (*Engine, error) {
 }
 
 // KeepTokenOnSite makes redirects that leave the site drop the JWT token of
-// the request.
-func (e *Engine) KeepTokenOnSite() {
+// the request. It returns an error if a rule captures the token parameter and
+// leaves the site.
+func (e *Engine) KeepTokenOnSite() error {
+	for _, rule := range e.Rules {
+		if rule.capturesToken() && leavesSite(rule.To) {
+			return fmt.Errorf("redirect rule on line %d captures the %q parameter, which carries the visitor's JWT token, and sends the visitor off this site: remove the capture or use a destination that starts with a single \"/\"", rule.line, middlewares.TokenParam)
+		}
+	}
+
 	e.keepTokenOnSite = true
+	return nil
 }
 
 // Middleware is an HTTP middleware that applies redirect rules.
@@ -109,6 +118,12 @@ func leavesSite(destination string) bool {
 	}
 
 	return false
+}
+
+// capturesToken reports whether the rule captures the token query parameter.
+func (rule *RedirectRule) capturesToken() bool {
+	value := strings.ReplaceAll(rule.FromParams[middlewares.TokenParam], colonPlaceholder, ":")
+	return strings.HasPrefix(value, ":")
 }
 
 // withholdTokens empties the captured values that hold one of tokens.
@@ -196,6 +211,7 @@ func parseRedirectRules(content string) ([]RedirectRule, error) {
 			To:              to,
 			StatusCode:      statusCode,
 			KeepQueryParams: keepQueryParams,
+			line:            lineNum + 1,
 		}
 
 		rules = append(rules, rule)

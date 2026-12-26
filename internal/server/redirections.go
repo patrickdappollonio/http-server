@@ -42,7 +42,9 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 
 	// With JWT, requests can carry a token that belongs to this site only
 	if s.JWTSigningKey != "" {
-		engine.KeepTokenOnSite()
+		if err := engine.KeepTokenOnSite(); err != nil {
+			return fmt.Errorf("redirection error on file %q: %w", s.getPathToRedirectionsFile(), err)
+		}
 	}
 
 	// Set the redirections engine
