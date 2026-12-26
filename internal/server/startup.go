@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // startupPrefix is the prefix used for all startup messages
@@ -21,7 +22,7 @@ func (s *Server) PrintStartup() {
 	}
 
 	if s.DisableDirectoryList {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "Directory listing disabled (including markdown rendering)")
+		fmt.Fprintln(s.LogOutput, startupPrefix, "Directory listing disabled")
 	}
 
 	if s.CustomNotFoundPage != "" {
@@ -76,14 +77,20 @@ func (s *Server) PrintStartup() {
 
 	if s.DisableMarkdown {
 		fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering disabled")
-	}
+	} else {
+		if s.FullMarkdownRender {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "All markdown file rendering enabled")
+		} else {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering enabled for files named:", strings.Join(allowedIndexFiles, ", "))
+		}
 
-	if s.MarkdownBeforeDir {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering before directory listing enabled")
-	}
+		if s.MarkdownBeforeDir {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering before directory listing enabled")
+		}
 
-	if s.FullMarkdownRender {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "All markdown file rendering enabled")
+		if s.MarkdownAllowHTML {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Raw HTML in rendered markdown enabled: everyone who can write those files must be trusted")
+		}
 	}
 
 	if !s.DisableRedirects {
