@@ -173,3 +173,50 @@ func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
 		})
 	}
 }
+
+func TestDisabledMarkdownIsServedAsFiles(t *testing.T) {
+	const page = "Welcome *visitor*.\n"
+
+	tests := []struct {
+		name        string
+		renderAll   bool
+		downloads   []string
+		disposition string
+	}{
+		{name: "on its own"},
+		{name: "with every page set to render", renderAll: true},
+		{name: "with a forced download", downloads: []string{"md", "markdown"}, disposition: "attachment"},
+		{name: "with every page set to render and a forced download", renderAll: true, downloads: []string{"md", "markdown"}, disposition: "attachment"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files, targets := markdownPages(page)
+			addr := startSite(t, &Server{
+				Path:                    newSite(t, files),
+				DisableMarkdown:         true,
+				FullMarkdownRender:      tt.renderAll,
+				ForceDownloadExtensions: tt.downloads,
+			})
+
+			for _, target := range targets {
+				if strings.HasSuffix(target, "/") {
+					got := get(t, addr, target)
+					if got.status != http.StatusOK || strings.Contains(got.body, "Welcome") {
+						t.Errorf("GET %s = %d %q, want a listing without the page", target, got.status, got.body)
+					}
+					continue
+				}
+
+				wantBody(t, addr, target, page)
+				got := get(t, addr, target)
+				if contentType := got.header.Get("Content-Type"); contentType != "text/markdown; charset=utf-8" {
+					t.Errorf("GET %s Content-Type = %q, want Markdown text", target, contentType)
+				}
+				if disposition, _, _ := strings.Cut(got.header.Get("Content-Disposition"), ";"); disposition != tt.disposition {
+					t.Errorf("GET %s Content-Disposition = %q, want %q", target, disposition, tt.disposition)
+				}
+			}
+		})
+	}
+}
