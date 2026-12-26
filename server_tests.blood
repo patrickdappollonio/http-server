@@ -229,7 +229,33 @@ test "missing requests recheck the custom page and distinguish invalid path comp
         std.sys.write_text(outside, "outside")?
         std.sys.write_text("$root/_redirections", "rules")?
         let c = Config { path: root.clone(), custom_404: outside.clone(), custom_404_code: 200 }
-        assert server_get(c, "/missing").bytes == std.bytes.of_str("outside")
+        let page = server_get(c, "/missing")
+        let tag = entity_tag(page.bytes)
+        assert page.status == 200 && page.bytes == std.bytes.of_str("outside")
+        assert page.headers.contains(tag)
+        let date = http_date(std.sys.Fs.stat(outside)?.modified)
+        let opened = Vec.new_linear<std.os.Fd>()
+        defer close_files(move opened)
+        for method in ["GET", "HEAD"] {
+            let r = Request { method: method.clone(), path: "/missing", if_none_match: tag.clone() }
+            let cached = route(c, [], r, mut opened)
+            assert cached.status == 304 && cached.headers.contains(tag)
+            assert cached.bytes.is_empty() && cached.sections.is_empty()
+            r.if_none_match = ""
+            r.if_match = "\"other\""
+            assert route(c, [], r, mut opened).status == 412
+            r.if_match = tag.clone()
+            assert route(c, [], r, mut opened).status == 200
+            r.if_match = ""
+            r.if_modified = date.clone()
+            assert route(c, [], r, mut opened).status == 304
+            r.if_modified = ""
+            r.if_unmodified = "Thu, 01 Jan 1970 00:00:00 GMT"
+            assert route(c, [], r, mut opened).status == 412
+        }
+        c.custom_404_code = 0
+        assert server_get(c, "/missing").status == 404
+        c.custom_404_code = 200
         c.custom_404 = "$root/_redirections"
         assert server_get(c, "/missing").status == 404
         if !(std.os.target() is .Windows) {

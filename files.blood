@@ -112,7 +112,8 @@ priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: st
     let body = Reply { kind: kind.clone(), size: stat.len, sections: [Section { start: 0, length: stat.len }] }
     body.gzip = r.ranges.is_empty() && should_compress(c, r, body)
     let tag = ""
-    if (status == 0 || (status >= 200 && status < 300)) && needs_validator(c, r, stat.len) {
+    let success = status == 0 || (status >= 200 && status < 300)
+    if success && needs_validator(c, r, stat.len) {
         tag = disk_validator(handle[0], stat.len, c.etag_max_size, mut body) catch {
             std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
         }
@@ -126,7 +127,8 @@ priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: st
     } else if reply.status == 304 && reply.file {
         reply.gzip = body.gzip
     }
-    if status != 0 { reply.status = status }
+    let conditional = success && (reply.status == 304 || reply.status == 412)
+    if status != 0 && !conditional { reply.status = status }
     if force_download(c, stat, requested, name) {
         reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(name)}\r\n")
     }
