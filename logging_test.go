@@ -40,10 +40,9 @@ func (b *loggingBuffer) String() string {
 
 // loggingProgram is the built program running on a free port.
 type loggingProgram struct {
-	cmd    *exec.Cmd
-	addr   string
-	stderr *loggingBuffer
-	done   chan struct{}
+	cmd  *exec.Cmd
+	addr string
+	done chan struct{}
 }
 
 // loggingBuild compiles the program into a temporary directory.
@@ -76,18 +75,25 @@ func loggingFreePort(t *testing.T) int {
 func loggingStart(t *testing.T, stdout io.Writer) *loggingProgram {
 	t.Helper()
 
+	return loggingStartBuilt(t, loggingBuild(t), stdout, &loggingBuffer{})
+}
+
+// loggingStartBuilt is loggingStart for a program that is already compiled,
+// with its error output going to stderr.
+func loggingStartBuilt(t *testing.T, bin string, stdout, stderr io.Writer) *loggingProgram {
+	t.Helper()
+
 	port := loggingFreePort(t)
-	cmd := exec.Command(loggingBuild(t), "--port", strconv.Itoa(port), "--path", t.TempDir())
+	cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--path", t.TempDir())
 	cmd.Dir = t.TempDir()
 	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	p := &loggingProgram{
-		cmd:    cmd,
-		addr:   fmt.Sprintf("127.0.0.1:%d", port),
-		stderr: &loggingBuffer{},
-		done:   make(chan struct{}),
+		cmd:  cmd,
+		addr: fmt.Sprintf("127.0.0.1:%d", port),
+		done: make(chan struct{}),
 	}
-	cmd.Stderr = p.stderr
 
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting the program: %v", err)
@@ -110,7 +116,7 @@ func loggingStart(t *testing.T, stdout io.Writer) *loggingProgram {
 		}
 
 		if time.Now().After(deadline) {
-			t.Fatalf("the program never answered requests\nstderr: %s", p.stderr.String())
+			t.Fatalf("the program never answered requests\nstderr: %v", stderr)
 		}
 
 		time.Sleep(50 * time.Millisecond)
@@ -322,5 +328,130 @@ func TestLoggingStopClosesListenerWhenOutputIsNotRead(t *testing.T) {
 		return err != nil
 	}) {
 		t.Errorf("the program still accepted connections 5s after the stop signal")
+	}
+}
+
+// loggingFullPipe returns a pipe for a program's output, and a function that
+// fills it so that the program's next write waits for a reader.
+func loggingFullPipe(t *testing.T) (pr, pw *os.File, fill func()) {
+	t.Helper()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating the output pipe: %v", err)
+	}
+
+	t.Cleanup(func() {
+		pr.Close()
+		pw.Close()
+	})
+
+	return pr, pw, func() {
+		t.Helper()
+
+		fd := int(pw.Fd())
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			t.Fatalf("preparing to fill the output pipe: %v", err)
+		}
+
+		// Single bytes at the end take the room a whole chunk does not fit in.
+		for _, size := range []int{4096, 1} {
+			chunk := bytes.Repeat([]byte("x"), size)
+			for {
+				if _, err := syscall.Write(fd, chunk); err == syscall.EAGAIN {
+					break
+				} else if err != nil && err != syscall.EINTR {
+					t.Fatalf("filling the output pipe: %v", err)
+				}
+			}
+		}
+
+		// The program shares this setting and expects writes that wait.
+		if err := syscall.SetNonblock(fd, false); err != nil {
+			t.Fatalf("restoring the output pipe: %v", err)
+		}
+	}
+}
+
+// loggingDrain reads everything left in the pipe until the program, the last
+// one to hold it open, ends.
+func loggingDrain(t *testing.T, pr, pw *os.File) string {
+	t.Helper()
+
+	pw.Close()
+
+	read := make(chan string, 1)
+	go func() {
+		out, _ := io.ReadAll(pr)
+		read <- string(out)
+	}()
+
+	select {
+	case out := <-read:
+		return out
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the program did not end within 10s of its output being read")
+		return ""
+	}
+}
+
+func TestLoggingStopKeepsLinesOfAnsweredRequests(t *testing.T) {
+	pr, pw, fill := loggingFullPipe(t)
+	p := loggingStart(t, pw)
+
+	// Let the program finish logging the readiness checks.
+	time.Sleep(200 * time.Millisecond)
+	fill()
+
+	answered := make(chan int, 1)
+	go func() {
+		status, _ := loggingGet(p.addr, "/_/health?audited=yes", 10*time.Second)
+		answered <- status
+	}()
+
+	// The output is read only after the stop signal, as by a slow collector.
+	time.Sleep(300 * time.Millisecond)
+	p.cmd.Process.Signal(syscall.SIGTERM)
+	time.Sleep(300 * time.Millisecond)
+	output := loggingDrain(t, pr, pw)
+
+	if status := <-answered; status != 200 {
+		t.Fatalf("the request got status %d, want 200", status)
+	}
+
+	for _, want := range []string{
+		`GET "/_/health?audited=yes"`,
+		"Requesting server to stop. Please wait...",
+		"Server closed. Bye!",
+	} {
+		if got := strings.Count(output, want); got != 1 {
+			t.Errorf("the output has %q %d times, want once", want, got)
+		}
+	}
+
+	<-p.done
+	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("the program ended with code %d, want 0", code)
+	}
+}
+
+func TestLoggingVersionReachesASlowReader(t *testing.T) {
+	pr, pw, fill := loggingFullPipe(t)
+	cmd := exec.Command(loggingBuild(t), "--version")
+	cmd.Stdout = pw
+	fill()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting the program: %v", err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+
+	time.Sleep(300 * time.Millisecond)
+
+	if output := loggingDrain(t, pr, pw); !strings.Contains(output, "http-server version development\n") {
+		t.Errorf("the output does not hold the version: %q", strings.TrimLeft(output, "x"))
 	}
 }
