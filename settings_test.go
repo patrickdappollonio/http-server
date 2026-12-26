@@ -1174,6 +1174,39 @@ func settingsNameJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Names are read whatever their capitals, so only one of these would be used
+	repeated := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			name:    "in different capitals",
+			content: "username: bobfake\nPassword: first-fake\npassword: second-fake\n",
+			want:    []string{"\"password\"", "line 3"},
+		},
+		{
+			name:    "in capitals in a merged mapping",
+			content: "<<: {Username: other-fake}\nusername: bobfake\npassword: first-fake\n",
+			want:    []string{"\"username\"", "line 2"},
+		},
+		{
+			name:    "in different capitals without a value",
+			content: "username: bobfake\npassword: first-fake\nJWT-Key:\njwt-key: ~\n",
+			want:    []string{"\"jwt-key\"", "line 4"},
+		},
+	}
+
+	for _, tt := range repeated {
+		t.Run("a setting written twice "+tt.name+" stops startup naming it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "different capitals")
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "bobfake", "first-fake", "second-fake", "other-fake")
+		})
+	}
+
 	guesses := []struct {
 		name string
 		want string
@@ -1533,6 +1566,9 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		}}},
 		{"a file with settings merged from a mapping", settingsRun{Files: map[string]string{
 			file: "<<: {username: bobfake, password: hunter2-fake}\ntitle: fake\n",
+		}}},
+		{"a file that replaces settings merged from a mapping", settingsRun{Files: map[string]string{
+			file: "<<: {username: otherfake, password: other-pass-fake}\nusername: bobfake\npassword: hunter2-fake\n",
 		}}},
 		{"a file with other settings left without a value", settingsRun{Files: map[string]string{
 			file: "username: bobfake\npassword: hunter2-fake\ntitle:\njwt-key: ~\nforce-download-extensions:\n",
