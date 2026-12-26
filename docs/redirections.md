@@ -9,6 +9,7 @@
     - [Querystring parameter match](#querystring-parameter-match)
     - [Maintaining querystring parameters](#maintaining-querystring-parameters)
     - [Escaping colons in URLs](#escaping-colons-in-urls)
+  - [Redirections and JWT authentication](#redirections-and-jwt-authentication)
   - [Inspecting redirections](#inspecting-redirections)
 
 > [!WARNING]
@@ -149,6 +150,20 @@ Since colons (`:`) play such an important part of the redirection engine, using 
 
 This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
+## Redirections and JWT authentication
+
+When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself:
+
+* A redirection to a location that starts with a single `/` stays on the site. It keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
+* Any other redirection leaves the site, and the token is removed from it. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or querystring parameter that contains the token is removed as a whole.
+* `http-server` will not start if a rule captures the `token` parameter and its new location leaves the site, like this one:
+
+```bash
+/go?token=:t https://www.example.com/?session=:t temporary
+```
+
+Without JWT authentication, `token` is a parameter like any other.
+
 ## Inspecting redirections
 
 `http-server` logs will report redirections. Consider the following redirections file:
@@ -176,3 +191,5 @@ And the `http-server` logs will report the redirection:
 ```bash
 2024/09/27 22:35:59 REDIR "/foo/bar/baz" -> "https://www.patrickdap.com/foo/bar/baz" (status: 302)
 ```
+
+The value of the `token` querystring parameter is shown as `REDACTED`, and so is any other place where that value appears.

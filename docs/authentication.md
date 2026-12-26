@@ -17,3 +17,9 @@ The way JWT tokens authenticate is, provided you pass the signing key to `http-s
 Additionally, you can enable time validation for JWT claims `exp` and `nbf` by using the `--ensure-unexpired-jwt` flag. This will ensure that the token is not expired and that it's not used before its `nbf` claim. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
 
 Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
+
+If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
+
+### Caching
+
+When authentication is enabled, everything it protects is sent with the header `Cache-Control: private, no-cache`: a browser can keep a copy, but it checks with the server before using it again, and shared caches such as proxies and CDNs must not store it. With JWT authentication, redirections that involve a token are sent with `Cache-Control: no-store`. Static assets from `http-server` itself are not affected.
