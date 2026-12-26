@@ -34,8 +34,10 @@ func (s *Server) ListenAndServe() error {
 
 	// Set up an initial server
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.Port),
-		Handler: s.router(),
+		Addr:              fmt.Sprintf(":%d", s.Port),
+		Handler:           s.router(),
+		ReadHeaderTimeout: requestHeaderTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 
 	// Create a signal to wait for an error
