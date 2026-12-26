@@ -449,6 +449,12 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a title that swallows a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
 		{"a path prefix that swallows a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
 		{"a title that swallows a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a setting without its dashes after the short path flag", []string{"-d", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes after the path flag", []string{"--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a misspelled setting without its dashes after the path flag", []string{"--path", "pasword=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting and a colon after the path flag", []string{"--path", "jwt-key: hunter2-fake"}, []string{"path", "\"--jwt-key\""}},
+		{"a setting joined to the short path flag", []string{"-dpassword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"a flag written with one dash that starts like the short path flag", []string{"-disable-etag"}, []string{"\"--disable-etag\"", "two dashes"}},
 	}
 
 	for _, tt := range tests {
@@ -612,6 +618,24 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		out := settingsRun{Args: []string{"--pathprefix", "no-slashes-here"}}.start(t, bin).refused(t)
 
 		settingsExpectContains(t, out, "pathprefix", "no-slashes-here")
+	})
+
+	t.Run("a path that is not a folder still shows", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--path", "missing-fake"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "path", "missing-fake")
+	})
+
+	t.Run("a folder named like a setting is served", func(t *testing.T) {
+		s := settingsRun{
+			Files: map[string]string{"title=fake/page.txt": "fake page"},
+			Args:  []string{"--path", "title=fake"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/page.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 for a file in the folder, got %d", got.Status)
+		}
 	})
 }
 
