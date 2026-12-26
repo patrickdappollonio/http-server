@@ -140,6 +140,10 @@ func run() error {
 	flags.BoolVar(&srv.FullMarkdownRender, "render-all-markdown", false, "if enabled, all Markdown files will be rendered using the same rendering as the directory listing READMEs")
 	flags.StringSliceVar(&srv.ForceDownloadExtensions, "force-download-extensions", nil, "file extensions that should be downloaded instead of displayed in browser")
 
+	rootCmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return flagError(knownSettings(cmd.Flags()), err)
+	})
+
 	//nolint:wrapcheck // no need to wrap this error
 	return rootCmd.Execute()
 }
@@ -264,19 +268,21 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	flags := rootCommand.Flags()
 
-	var known []string
-	flags.VisitAll(func(f *pflag.Flag) {
-		if _, ok := ignoredFlags[f.Name]; !ok {
-			known = append(known, f.Name)
-		}
-	})
-
+	known := knownSettings(flags)
 	problems := unknownSettings(v, known, settingsFile)
 
 	flags.VisitAll(func(f *pflag.Flag) {
-		// Skip those flags that don't need to be bound, and those given
-		// in the command line, which take precedence over everything else
-		if _, ok := ignoredFlags[f.Name]; ok || f.Changed {
+		// Skip those flags that don't need to be bound
+		if _, ok := ignoredFlags[f.Name]; ok {
+			return
+		}
+
+		// Flags given in the command line take precedence over everything else
+		if f.Changed {
+			if next := swallowedFlag(f, known); next != "" {
+				problems = append(problems, fmt.Errorf("the %q flag has no value: it is followed by the %q flag", "--"+f.Name, "--"+next))
+			}
+
 			return
 		}
 
@@ -300,6 +306,140 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	})
 
 	return errors.Join(problems...)
+}
+
+// knownSettings returns the names of the flags that are settings.
+func knownSettings(flags *pflag.FlagSet) []string {
+	var known []string
+	flags.VisitAll(func(f *pflag.Flag) {
+		if _, ok := ignoredFlags[f.Name]; !ok {
+			known = append(known, f.Name)
+		}
+	})
+
+	return known
+}
+
+// swallowedFlag returns the name of the flag that was taken as the value of
+// f, or an empty string. It happens when f is given without a value, such as
+// an unquoted shell variable that is empty.
+func swallowedFlag(f *pflag.Flag, known []string) string {
+	value := f.Value.String()
+	if list, ok := f.Value.(pflag.SliceValue); ok && len(list.GetSlice()) > 0 {
+		value = list.GetSlice()[0]
+	}
+
+	if !strings.HasPrefix(value, "-") {
+		return ""
+	}
+
+	name, _, _ := strings.Cut(strings.TrimLeft(value, "-"), "=")
+	if !slices.Contains(known, name) {
+		return ""
+	}
+
+	return name
+}
+
+// flagError rewrites an error from parsing the command line so that it never
+// includes a value, since a mistyped flag can carry a password or a key.
+func flagError(known []string, err error) error {
+	if missing, ok := errors.AsType[*pflag.ValueRequiredError](err); ok {
+		return missing
+	}
+
+	if invalid, ok := errors.AsType[*pflag.InvalidValueError](err); ok {
+		f := invalid.GetFlag()
+		msg := fmt.Sprintf("invalid value for the %q flag", "--"+f.Name)
+
+		switch f.Value.Type() {
+		case "bool":
+			msg += ": must be true or false"
+		case "int":
+			msg += ": must be a whole number"
+		}
+
+		// With one dash, -password is the -p flag with the value "assword"
+		if guess := intendedSetting(f.Shorthand+invalid.GetValue(), known); f.Shorthand != "" && guess != "" {
+			msg += fmt.Sprintf("; if you meant %q, write it with two dashes", "--"+guess)
+		}
+
+		return errors.New(msg)
+	}
+
+	var written string
+	if unknown, ok := errors.AsType[*pflag.NotExistError](err); ok {
+		written = unknown.GetSpecifiedShortnames()
+
+		switch len(written) {
+		case 0:
+			return unknownFlagError(unknown.GetSpecifiedName(), known)
+		case 1:
+			return fmt.Errorf("unknown flag %q", "-"+written)
+		}
+	} else if syntax, ok := errors.AsType[*pflag.InvalidSyntaxError](err); ok {
+		written = strings.TrimLeft(syntax.GetSpecifiedFlag(), "-")
+	}
+
+	msg := "invalid flag: names longer than one letter are written with two dashes"
+	if guess := intendedSetting(written, known); guess != "" {
+		msg += fmt.Sprintf(", did you mean %q?", "--"+guess)
+	}
+
+	return errors.New(msg)
+}
+
+// unknownFlagError describes a flag written with two dashes that does not exist.
+func unknownFlagError(name string, known []string) error {
+	msg := "unknown flag"
+	if printableName(name) {
+		msg += fmt.Sprintf(" %q", "--"+name)
+	} else {
+		msg += ", not shown because it may include a value (separate them with a space or an equals sign)"
+	}
+
+	if guess := intendedSetting(name, known); guess != "" {
+		msg += fmt.Sprintf(": did you mean %q?", "--"+guess)
+	}
+
+	return errors.New(msg)
+}
+
+// secretSettings are the settings whose value is never printed.
+var secretSettings = []string{usernameSetting, passwordSetting, "jwt-key"}
+
+// reSettingName matches text that looks like the name of a setting.
+var reSettingName = regexp.MustCompile(`^[A-Za-z._-]+$`)
+
+// printableName reports whether an unknown name can be printed. A mistyped
+// separator leaves the value in the name, as in "password:secret" or
+// "passwordsecret".
+func printableName(name string) bool {
+	if !reSettingName.MatchString(name) {
+		return false
+	}
+
+	likelySecret := closestSetting(name, secretSettings) != ""
+	for i := range name {
+		start := name[:i]
+		guess := closestSetting(start, secretSettings)
+
+		if guess != "" && (!likelySecret || len(start) >= len(guess)) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// intendedSetting returns the known setting that text most likely starts
+// with, leaving out a value written after it, or an empty string.
+func intendedSetting(text string, known []string) string {
+	if i := strings.IndexAny(text, "=: "); i >= 0 {
+		text = text[:i]
+	}
+
+	return closestSetting(text, known)
 }
 
 // settingEnvNames lists the environment variables a flag can be set from,
@@ -390,8 +530,8 @@ func unknownSettings(v *viper.Viper, known []string, settingsFile string) []erro
 // closestSetting returns the known setting that name is most likely a
 // misspelling of, or an empty string if none is close enough.
 func closestSetting(name string, known []string) string {
-	// Names are written with dashes, and underscores are an easy mistake
-	name = strings.ReplaceAll(name, "_", "-")
+	// Names are lowercase with dashes, and capitals and underscores are an easy mistake
+	name = strings.ReplaceAll(strings.ToLower(name), "_", "-")
 
 	best, bestDistance := "", 0
 	for _, candidate := range known {
