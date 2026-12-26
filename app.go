@@ -61,6 +61,14 @@ func run() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 
+		Args: func(_ *cobra.Command, words []string) error {
+			if len(words) > 0 {
+				return errStrayWord
+			}
+
+			return nil
+		},
+
 		// Bind viper settings against the root command
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			return bindCobraAndViper(cmd, &srv)
@@ -147,6 +155,13 @@ func run() error {
 	//nolint:wrapcheck // no need to wrap this error
 	return rootCmd.Execute()
 }
+
+// errStrayWord leaves the word out: it can be a setting written without its
+// dashes, with a password after it.
+var errStrayWord = errors.New("the command line has a word that is not a flag, not shown because it may hold a secret: " +
+	"the folder to serve is set with \"--path\"; a flag starts with two plain dashes, not a long dash; " +
+	"its value follows a space or comes right after an equals sign, and a true or false flag only takes a value " +
+	"with an equals sign, as in \"--gzip=false\"; \"--help\" lists every flag")
 
 // sendPipeToLogger reads from the pipe and sends the output to the logger
 func sendPipeToLogger(logger *log.Logger, pipe io.Reader) {
