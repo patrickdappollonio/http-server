@@ -1196,6 +1196,14 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, s.refused(t), file)
 	})
 
+	for _, name := range []string{file, ".http-server.yml", ".http-server"} {
+		t.Run("a link named "+name+" to a file that does not exist stops startup", func(t *testing.T) {
+			s := settingsRun{Setup: settingsLink("missing-fake.yaml", name)}.start(t, bin)
+
+			settingsExpectContains(t, s.refused(t), name, "link", "does not exist")
+		})
+	}
+
 	loads := []struct {
 		name string
 		run  settingsRun
