@@ -105,6 +105,13 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 					return
 				}
 
+				// The jwt library returns no date for a claim that is zero.
+				if exp == nil {
+					warnFunctionf("JWT token validation failed: zero 'exp' claim for url: %s", r.URL.Path)
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+
 				// Now compare the time directly
 				if now.After(exp.Time) {
 					warnFunctionf("JWT token validation failed: token expired for url: %s", r.URL.Path)
@@ -123,6 +130,12 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				iss, err := claims.GetIssuedAt()
 				if err != nil {
 					warnFunctionf("JWT token validation failed: invalid 'iat' claim value for url: %s: %s", r.URL.Path, err.Error())
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+
+				if iss == nil {
+					warnFunctionf("JWT token validation failed: zero 'iat' claim for url: %s", r.URL.Path)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
