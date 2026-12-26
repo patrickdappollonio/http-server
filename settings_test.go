@@ -290,6 +290,48 @@ func TestSettings(t *testing.T) {
 	t.Run("login", func(t *testing.T) { settingsLoginJourneys(t, bin) })
 	t.Run("secrets", func(t *testing.T) { settingsSecretJourneys(t, bin) })
 	t.Run("precedence", func(t *testing.T) { settingsPrecedenceJourneys(t, bin) })
+	t.Run("flags", func(t *testing.T) { settingsFlagJourneys(t, bin) })
+}
+
+// settingsFlagJourneys covers mistakes in the command line, which can hold
+// the password or the JWT key.
+func settingsFlagJourneys(t *testing.T, bin string) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the password flag with one dash", []string{"-password=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"the password flag with one dash and a space", []string{"-password", "hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"the username flag with one dash", []string{"-username=hunter2-fake"}, []string{"\"--username\"", "two dashes"}},
+		{"the JWT key flag with one dash", []string{"-jwt-key=hunter2-fake"}, []string{"\"--jwt-key\"", "two dashes"}},
+		{"a misspelled flag with one dash", []string{"-pasword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"an unknown flag with one dash", []string{"-secret=hunter2-fake"}, []string{"two dashes"}},
+		{"the password flag with three dashes", []string{"---password=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"a misspelled flag", []string{"--pasword=hunter2-fake"}, []string{"\"--pasword\"", "\"--password\""}},
+		{"a misspelled flag in capitals", []string{"--PASWORD=hunter2-fake"}, []string{"\"--PASWORD\"", "\"--password\""}},
+		{"a misspelled flag and a space", []string{"--jwt_key", "hunter2-fake"}, []string{"\"--jwt_key\"", "\"--jwt-key\""}},
+		{"an unknown flag", []string{"--unheard-of=hunter2-fake"}, []string{"\"--unheard-of\""}},
+		{"a colon after the flag", []string{"--password:hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
+		{"a flag and its value in one argument", []string{"--password hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
+		{"a value run into the flag", []string{"--passwordhunter-fake"}, []string{"unknown flag"}},
+		{"a value run into a misspelled flag", []string{"--paswordhunter-fake"}, []string{"unknown flag"}},
+		{"a value that is not a number", []string{"--port=hunter2-fake"}, []string{"\"--port\"", "whole number"}},
+		{"a value that is not true or false", []string{"--gzip=hunter2-fake"}, []string{"\"--gzip\"", "true or false"}},
+		{"a value that is not a list", []string{"--force-download-extensions", "hunter2-fake\""}, []string{"\"--force-download-extensions\""}},
+		{"a path prefix that swallows the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
+		{"a title that swallows the password flag", []string{"--title", "--password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a list that swallows the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, []string{"\"--force-download-extensions\"", "\"--password\""}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+" stops startup without printing the value", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "hunter", "\"assword", "assword=")
+		})
+	}
 }
 
 // settingsPrecedenceJourneys covers which value is used when a setting is
