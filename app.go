@@ -402,8 +402,8 @@ const dashes = "-\u2013\u2014"
 // starts with a dash.
 var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
 
-// valueMistakes reports, without the value, each value in args that its flag
-// accepts and that is a mistake all the same.
+// valueMistakes reports each value in args that its flag accepts and that is
+// a mistake all the same, without the value when it may hold a secret.
 func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	var problems []error
 
@@ -580,8 +580,8 @@ func intendedSetting(text string, known []string) string {
 	return closestSetting(text, known)
 }
 
-// pathMistake describes, without the path, a path given to a flag as written
-// that is not a directory and may be a mistyped setting, or returns nil.
+// pathMistake describes a path given to a flag as written that is not a
+// directory, leaving the path out when it may hold a secret, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	if f.Name != pathSetting {
 		return nil
@@ -598,7 +598,12 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	}
 
 	if !server.MayHoldSecret(path) {
-		return nil
+		flag := "--" + f.Name
+		if !strings.HasPrefix(written, "--") {
+			flag = short
+		}
+
+		return fmt.Errorf("the path %q given to the %q flag is not a directory", path, flag)
 	}
 
 	msg := fmt.Sprintf("the %q setting given in the command line is not a directory, and is not shown because it may hold a secret", f.Name)
