@@ -93,8 +93,7 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens []string) (str
 		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
 			destination := rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams)
 			if e.keepTokenOnSite && !rule.staysOnSite() {
-				withholdTokens(params, tokens)
-				destination = rule.buildDestination(params, queryWithoutTokens(requestQueryParams, tokens), rule.KeepQueryParams)
+				destination = rule.destinationWithoutTokens(params, requestQueryParams, tokens)
 			}
 
 			return destination, rule.StatusCode, nil
@@ -113,6 +112,23 @@ func (rule *RedirectRule) staysOnSite() bool {
 func (rule *RedirectRule) capturesToken() bool {
 	value := strings.ReplaceAll(rule.FromParams[middlewares.TokenParam], colonPlaceholder, ":")
 	return strings.HasPrefix(value, ":")
+}
+
+// destinationWithoutTokens returns the destination with none of tokens in what
+// comes from the request: the captured values in params, and rawQuery.
+func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens []string) string {
+	withholdTokens(params, tokens)
+	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens), rule.KeepQueryParams)
+	if !middlewares.HoldsToken(destination, tokens) {
+		return destination
+	}
+
+	// Values that hold no token alone make one side by side.
+	for name := range params {
+		params[name] = ""
+	}
+
+	return rule.buildDestination(params, "", rule.KeepQueryParams)
 }
 
 // withholdTokens empties the captured values that hold one of tokens.
