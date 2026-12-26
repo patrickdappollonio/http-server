@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -493,4 +494,42 @@ func TestOrdinaryFilesKeepTheirAnswers(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o755) })
 	wantBody(t, addr, "/locked/page.txt", "page")
+}
+
+// Kubernetes deletes the old version of a mount right after switching to the
+// new one. A visitor who asks at that moment gets one of the two, never a 404.
+func TestRequestsDuringAMountSwapAreAnswered(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	served := newSite(t, map[string]string{"..v0/page.txt": "page"})
+	link(t, "..v0", served, "..data")
+	link(t, "..data/page.txt", served, "page.txt")
+	addr := startSite(t, &Server{Path: served})
+
+	for i := 1; i <= 300; i++ {
+		writeFiles(t, served, map[string]string{fmt.Sprintf("..v%d/page.txt", i): "page"})
+
+		var visitors sync.WaitGroup
+		for range 8 {
+			visitors.Go(func() {
+				resp, err := http.Get("http://" + addr + "/page.txt")
+				if err != nil {
+					t.Errorf("GET /page.txt during swap %d: %v", i, err)
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("GET /page.txt during swap %d = %d, want 200", i, resp.StatusCode)
+				}
+			})
+		}
+
+		relink(t, fmt.Sprintf("..v%d", i), served, "..data")
+		if err := os.RemoveAll(filepath.Join(served, fmt.Sprintf("..v%d", i-1))); err != nil {
+			t.Fatal(err)
+		}
+		visitors.Wait()
+	}
 }
