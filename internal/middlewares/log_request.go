@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type logResponseWriter struct {
@@ -34,6 +36,31 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	lrw.statusCode = statusCode
 }
 
+// EscapeLogText returns text with every control character written as an
+// escape sequence such as \n or \x1b, so text from a request cannot start a
+// new log line or drive a terminal.
+func EscapeLogText(text string) string {
+	if !strings.ContainsFunc(text, unicode.IsControl) {
+		return text
+	}
+
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+
+		if unicode.IsControl(r) {
+			quoted := strconv.QuoteRune(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		} else {
+			b.WriteString(text[i : i+size])
+		}
+
+		i += size
+	}
+
+	return b.String()
+}
+
 // LogRequest middleware
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -59,6 +86,8 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 				}
 				urlpath = r.URL.Path + "?" + querystrings.Encode()
 			}
+
+			urlpath = EscapeLogText(urlpath)
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode

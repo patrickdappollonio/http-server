@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-playground/validator/v10"
 	"github.com/patrickdappollonio/http-server/internal/common"
+	"github.com/patrickdappollonio/http-server/internal/middlewares"
 )
 
 const warnPrefix = "[WARNING] >>> "
@@ -134,6 +135,6 @@ func validateIsFileInPath(basepath, file string) bool {
 
 func (s *Server) printWarningf(format string, args ...interface{}) {
 	if s.LogOutput != nil {
-		fmt.Fprintf(s.LogOutput, warnPrefix+format+"\n", args...)
+		fmt.Fprintln(s.LogOutput, warnPrefix+middlewares.EscapeLogText(fmt.Sprintf(format, args...)))
 	}
 }
