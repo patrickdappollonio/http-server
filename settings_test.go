@@ -1208,6 +1208,25 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		settingsExpectAbsent(t, out, "hunter2-fake", "bobfake")
 	})
 
+	documents := []struct {
+		name    string
+		content string
+	}{
+		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
+		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
+		{"an empty second document", "username: bobfake\npassword: hunter2-fake\n---\n"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n"},
+	}
+
+	for _, tt := range documents {
+		t.Run("a file with "+tt.name+" stops startup", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "more than one YAML document")
+			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
+
 	for _, name := range []string{
 		".http-server", ".http-server.yml", ".http-server.json", ".http-server.toml", ".http-server.ini",
 		".http-server.env", ".http-server.dotenv", ".http-server.hcl", ".http-server.tfvars",
