@@ -240,6 +240,9 @@ func TestLoggingEscapesURLText(t *testing.T) {
 		"/gone%00FORGED",
 		"/gone%7fFORGED",
 		"/gone%c2%85FORGED",
+		"/gone%e2%80%a8FORGED",
+		"/gone%e2%80%aeFORGED",
+		"/gone%ffFORGED",
 	}
 
 	for _, target := range targets {
@@ -267,6 +270,12 @@ func TestLoggingEscapesURLText(t *testing.T) {
 	for _, r := range output {
 		if (r < 0x20 && r != '\n') || (r >= 0x7f && r < 0xa0) {
 			t.Errorf("log holds the raw control character %q", r)
+		}
+	}
+
+	for _, raw := range []string{"\u2028", "\u202e", "\xff"} {
+		if strings.Contains(output, raw) {
+			t.Errorf("log holds %+q as it was sent, want it escaped", raw)
 		}
 	}
 
