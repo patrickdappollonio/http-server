@@ -232,62 +232,64 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 	}
 	names = append(names, configFilePrefix)
 
-	for _, name := range names {
+	found := slices.IndexFunc(names, func(name string) bool {
 		// Lstat doesn't follow links, so only a name that isn't there is skipped
-		if _, err := os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-
-		path, err := filepath.Abs(name)
-		if err != nil {
-			path = name
-		}
-
-		info, err := os.Stat(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
-		}
-
-		if err != nil {
-			return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
-		}
-
-		// Reading a pipe or a device would wait for data that may never come
-		if !info.Mode().IsRegular() {
-			return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
-		}
-
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
-		}
-
-		var contents, next yaml.Node
-
-		documents := yaml.NewDecoder(bytes.NewReader(data))
-
-		err = documents.Decode(&contents)
-		if err == nil {
-			err = v.ReadConfig(bytes.NewReader(data))
-		}
-
-		// An empty file has no document to read
-		if err != nil && !errors.Is(err, io.EOF) {
-			return "", nil, invalidYAML(path, err)
-		}
-
-		// Only the first document is loaded, and the rest would be ignored
-		switch err := documents.Decode(&next); {
-		case err == nil:
-			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
-		case !errors.Is(err, io.EOF):
-			return "", nil, invalidYAML(path, err)
-		}
-
-		return path, &contents, nil
+		_, err := os.Lstat(name)
+		return !errors.Is(err, fs.ErrNotExist)
+	})
+	if found < 0 {
+		return "", nil, nil
 	}
 
-	return "", nil, nil
+	name := names[found]
+
+	path, err := filepath.Abs(name)
+	if err != nil {
+		path = name
+	}
+
+	info, err := os.Stat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
+	}
+
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+	}
+
+	// Reading a pipe or a device would wait for data that may never come
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+	}
+
+	var contents, next yaml.Node
+
+	documents := yaml.NewDecoder(bytes.NewReader(data))
+
+	err = documents.Decode(&contents)
+	if err == nil {
+		err = v.ReadConfig(bytes.NewReader(data))
+	}
+
+	// An empty file has no document to read
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", nil, invalidYAML(path, err)
+	}
+
+	// Only the first document is loaded, and the rest would be ignored
+	switch err := documents.Decode(&next); {
+	case err == nil:
+		return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+	case !errors.Is(err, io.EOF):
+		return "", nil, invalidYAML(path, err)
+	}
+
+	return path, &contents, nil
 }
 
 // invalidYAML describes a parse error of the settings file by its line alone.
