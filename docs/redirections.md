@@ -155,7 +155,7 @@ This will redirect `/tech:articles/123` to `/articles/tech/123`.
 When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself:
 
 * A redirection to a location that starts with a single `/` stays on the site. It keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
-* Any other redirection leaves the site, and every token of the request is removed from it: the one in the `Authorization` header and the value of each `token` querystring parameter. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or querystring parameter that contains a token is removed as a whole. If the new location would still contain a token, because captured values make one up together, all captured values and maintained querystring parameters are removed. What the rule itself writes in the new location is never changed.
+* Any other redirection leaves the site, and every token of the request is removed from it: the one in the `Authorization` header and the value of each `token` querystring parameter. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or another querystring parameter that contains a copy of one of those tokens is removed as a whole, if the token has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is kept. If the new location would still contain a token, because captured values make one up together, all captured values and maintained querystring parameters are removed. What the rule itself writes in the new location is never changed.
 * `http-server` will not start if a rule captures the `token` parameter and its new location leaves the site, like this one:
 
 ```bash
@@ -192,4 +192,4 @@ And the `http-server` logs will report the redirection:
 2024/09/27 22:35:59 REDIR "/foo/bar/baz" -> "https://www.patrickdap.com/foo/bar/baz" (status: 302)
 ```
 
-The value of every `token` querystring parameter is shown as `REDACTED`, and so is any other place where one of those values, or the token of the `Authorization` header, appears.
+The value of every `token` querystring parameter is shown as `REDACTED`. Any other place where one of those values, or the token of the `Authorization` header, appears is shown as `REDACTED` too, if the value has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is shown as it is.

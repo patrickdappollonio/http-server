@@ -20,7 +20,9 @@ Additionally, you can require dated tokens by using the `--ensure-unexpired-jwt`
 
 Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
 
-In the request, sign-in and redirection lines of the logs, the token of the `Authorization` header and the value of every `token` querystring parameter are written as `REDACTED` wherever the URL of the request holds them, including its path and other parameters.
+In the request, sign-in and redirection lines of the logs, the value of every `token` querystring parameter is written as `REDACTED`, whatever it holds. A token sent in the `Authorization` header or in a `token` parameter is also written as `REDACTED` wherever else the URL of the request holds a copy of it, including its path and other parameters.
+
+Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token.
 
 If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
 
