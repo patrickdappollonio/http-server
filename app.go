@@ -232,19 +232,27 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 			return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 		}
 
-		var contents yaml.Node
+		var contents, next yaml.Node
 
-		err = v.ReadConfig(bytes.NewReader(data))
+		documents := yaml.NewDecoder(bytes.NewReader(data))
+
+		err = documents.Decode(&contents)
 		if err == nil {
-			err = yaml.Unmarshal(data, &contents)
+			err = v.ReadConfig(bytes.NewReader(data))
 		}
 
-		if err != nil {
+		// An empty file has no document to read
+		if err != nil && !errors.Is(err, io.EOF) {
 			if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
 				return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
 			}
 
 			return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+		}
+
+		// Only the first document is loaded, and the rest would be ignored
+		if err := documents.Decode(&next); !errors.Is(err, io.EOF) {
+			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 
 		return path, &contents, nil
