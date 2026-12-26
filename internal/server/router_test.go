@@ -239,6 +239,37 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/?l=",
 		},
 		{
+			name:         "token cut in two captured path parts with a tab between them is dropped",
+			rule:         "/go/:a/:b https://example.test/:a:b temporary",
+			target:       "/go/" + first + "%09/" + second + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token with a tab inside one captured parameter is dropped",
+			rule:         "/go?next=:next https://example.test/x?t=:next temporary",
+			target:       "/go?next=" + first + "%09" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?t=",
+		},
+		{
+			name:         "encoded token with tabs inside its escapes is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + url.PathEscape(strings.ReplaceAll(encoded, "%", "%\t")) + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token cut in two captured parameters with a new line between them is dropped",
+			rule:         "/go?a=:a&b=:b https://example.test/x?t=:a:b temporary",
+			target:       "/go?a=" + first + "%0A&b=%0D" + second + "&token=" + token,
+			wantLocation: "https://example.test/x?t=",
+		},
+		{
+			name:         "captured parts with an encoded tab between them are kept",
+			rule:         "/go/:a/:b https://example.test/:a:b temporary",
+			target:       "/go/" + first + "%2509/" + second + "?token=" + token,
+			wantLocation: "https://example.test/" + first + "%09" + second,
+		},
+		{
 			name:         "captured parts that make no token are kept",
 			rule:         "/go/:a/:b https://example.test/:a:b temporary",
 			target:       "/go/" + first + "/x" + second + "?token=" + token,
