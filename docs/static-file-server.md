@@ -13,7 +13,7 @@ The files served are type-hinted and their `Content-Type` header set through thi
 
 ## Slow and idle connections
 
-A visitor has 10 seconds to send a request, including its body if it has one, and the connection is closed if the request is not complete by then. A connection that is kept open between requests is closed after 2 minutes without one. These limits can't be changed. Downloads have no time limit, however slow or large they are.
+A visitor has 10 seconds to send a request, including its body if it has one, and the connection is closed if the request is not complete by then. A connection that is kept open between requests is closed after 11 minutes without one. These limits can't be changed. Downloads have no time limit, however slow or large they are.
 
 ## Logs
 

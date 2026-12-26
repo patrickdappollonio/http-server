@@ -16,8 +16,9 @@ var shutdownTimeout = 5 * time.Minute
 // requestTimeout is how long a visitor has to send a whole request, body included.
 var requestTimeout = 10 * time.Second
 
-// idleTimeout is how long a connection stays open between requests.
-var idleTimeout = 2 * time.Minute
+// idleTimeout is how long a connection stays open between requests. Google Cloud's
+// application load balancer reuses connections that have been idle for up to 10 minutes.
+var idleTimeout = 11 * time.Minute
 
 func (s *Server) ListenAndServe() error {
 	// Generate the appropriate templates for the entire server
