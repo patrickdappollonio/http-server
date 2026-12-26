@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime, timezone
 import errno
 import http.client
 import os
@@ -89,15 +90,61 @@ def check_request(process, address, port):
     raise RuntimeError(f"server exited with status {process.returncode} before responding on {address}")
 
 
+def check_listing_dates(port, stamps):
+    names = ("UTC", "UTC")
+    if os.name == "nt":
+        import winreg
+
+        path = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as settings:
+            key = winreg.QueryValueEx(settings, "TimeZoneKeyName")[0].rstrip("\0")
+        names = {
+            "UTC": ("UTC", "UTC"),
+            "Eastern Standard Time": ("EST", "EDT"),
+            "Central Standard Time": ("CST", "CDT"),
+            "Mountain Standard Time": ("MST", "MDT"),
+            "Pacific Standard Time": ("PST", "PDT"),
+            "GMT Standard Time": ("GMT", "BST"),
+        }.get(key)
+    for output in ("html", "json", "terminal"):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
+        try:
+            connection.request("GET", f"/?output={output}")
+            with connection.getresponse() as response:
+                body = response.read().decode()
+                if response.status != 200:
+                    raise ValueError(f"{output} listing returned HTTP {response.status}")
+        finally:
+            connection.close()
+        for stamp in stamps:
+            date = datetime.fromtimestamp(stamp, timezone.utc)
+            if os.name == "nt":
+                date = date.astimezone()
+            if output == "html":
+                hour = date.hour % 12 or 12
+                expected = f"{date:%b} {date.day}, {date.year} {hour}:{date:%M}{date.strftime('%p').lower()} "
+                if names:
+                    expected += names[time.localtime(stamp).tm_isdst > 0]
+            else:
+                expected = date.isoformat().replace("+00:00", "Z")
+            if expected not in body:
+                raise ValueError(f"{output} listing missing {expected!r}")
+
+
 def check_server(binary, root):
     site = root / "site"
     site.mkdir()
-    (site / "probe.txt").write_bytes(PAYLOAD)
+    stamps = (1704067200, 1719792000)
+    for filename, stamp in zip(("probe.txt", "summer.txt"), stamps):
+        path = site / filename
+        path.write_bytes(PAYLOAD)
+        os.utime(path, (stamp, stamp))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     env = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
-    env["TZ"] = "UTC"
+    if os.name != "nt":
+        env["TZ"] = "UTC"
     with tempfile.TemporaryFile(dir=root) as log:
         process = subprocess.Popen(
             [binary, "-d", "site", "-p", str(port)], cwd=root, env=env,
@@ -107,6 +154,7 @@ def check_server(binary, root):
             for address in loopback_addresses():
                 check_request(process, address, port)
                 print(f"HTTP loopback smoke check passed on {address}")
+            check_listing_dates(port, stamps)
         except (OSError, RuntimeError, ValueError) as error:
             log.seek(0)
             raise RuntimeError(f"{error}\n{log.read().decode(errors='replace')}") from error

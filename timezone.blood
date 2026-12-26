@@ -1,0 +1,228 @@
+namespace fileserver
+
+@repr(C)
+priv struct WindowsYear {
+    bias: i32 = 0,
+    standard_name: [u16; 32] = [0; 32],
+    standard_date: [u16; 8] = [0; 8],
+    standard_bias: i32 = 0,
+    daylight_name: [u16; 32] = [0; 32],
+    daylight_date: [u16; 8] = [0; 8],
+    daylight_bias: i32 = 0,
+}
+
+@repr(C)
+priv struct WindowsZone {
+    rules: WindowsYear = WindowsYear {},
+    key: [u16; 128] = [0; 128],
+    disabled: u8 = 0,
+}
+
+@target(os: "windows")
+priv shareable extern service WindowsTime {
+    fn local(mut zone: WindowsZone) -> u32 = "GetDynamicTimeZoneInformation";
+    fn rules(year: u16, zone: WindowsZone, mut rules: WindowsYear) -> i32 = "GetTimeZoneInformationForYear";
+    fn years(zone: WindowsZone, @ptr mut first: [u32], @ptr mut last: [u32]) -> u32 = "GetDynamicTimeZoneInformationEffectiveYears";
+}
+
+@derive(Copy)
+priv struct ZoneBias {
+    standard: i64 = 0,
+    daylight: i64 = 0,
+}
+
+priv struct ListingZone {
+    key: str = "",
+    current: ZoneBias = ZoneBias {},
+    first: i32 = 0,
+    years: Vec<ZoneBias> = [],
+}
+
+priv fn zone_bias(rules: WindowsYear) -> ZoneBias {
+    // Windows biases are minutes west of UTC. The clock reports seconds east.
+    ZoneBias {
+        standard: -(rules.bias.to_i64() + rules.standard_bias.to_i64()) * 60,
+        daylight: -(rules.bias.to_i64() + rules.daylight_bias.to_i64()) * 60,
+    }
+}
+
+priv fn windows_listing_zone() -> ListingZone needs { WindowsTime } {
+    if !(std.os.target() is .Windows) { return ListingZone {} }
+    let zone = WindowsZone {}
+    if WindowsTime.local(mut zone) == std.u32.MAX { return ListingZone {} }
+    let end: u64 = 0
+    while end < zone.key.len() && zone.key[end] != 0 { end += 1 }
+    let key = std.sys.utf16_slice_to_utf8(zone.key[0..end]) ?? return ListingZone {}
+    let result = ListingZone { key, current: zone_bias(zone.rules) }
+    if zone.disabled != 0 { return result }
+    let first: [u32; 1] = [0]
+    let last: [u32; 1] = [0]
+    if WindowsTime.years(zone, mut first, mut last) != 0 { return result }
+    if first[0] < 1601 || last[0] > 2262 || first[0] > last[0] { return result }
+    result.first = first[0].to_i32()
+    for year in first[0].to_u64()..=last[0].to_u64() {
+        let rules = WindowsYear {}
+        if WindowsTime.rules(year.to_u16(), zone, mut rules) == 0 {
+            result.years.clear()
+            return result
+        }
+        result.years.push(zone_bias(rules))
+    }
+    result
+}
+
+priv fn zone_abbreviation(zone: ListingZone, year: i32, offset: i64) -> str {
+    if zone.key.is_empty() { return "" }
+    if zone.years.is_empty() { return windows_abbreviation(zone.key, zone.current, offset) }
+    let index = if year <= zone.first { 0u64 } else { (year - zone.first).to_u64() }
+    windows_abbreviation(zone.key, zone.years[std.num.min(index, zone.years.len() - 1)], offset)
+}
+
+priv fn windows_abbreviation(key: str, bias: ZoneBias, offset: i64) -> str {
+    if offset != bias.standard && offset != bias.daylight { return "" }
+    let summer = offset != bias.standard
+    // Unicode CLDR common/supplemental/windowsZones.xml (territory 001), paired with
+    // IANA tzdata 2026f standard and daylight abbreviations for 2024.
+    match key {
+        "AUS Central Standard Time" => "ACST",
+        "AUS Eastern Standard Time" => if summer { "AEDT" } else { "AEST" },
+        "Afghanistan Standard Time" => "+0430",
+        "Alaskan Standard Time" => if summer { "AKDT" } else { "AKST" },
+        "Aleutian Standard Time" => if summer { "HDT" } else { "HST" },
+        "Altai Standard Time" => "+07",
+        "Arab Standard Time" => "+03",
+        "Arabian Standard Time" => "+04",
+        "Arabic Standard Time" => "+03",
+        "Argentina Standard Time" => "-03",
+        "Astrakhan Standard Time" => "+04",
+        "Atlantic Standard Time" => if summer { "ADT" } else { "AST" },
+        "Aus Central W. Standard Time" => "+0845",
+        "Azerbaijan Standard Time" => "+04",
+        "Azores Standard Time" => if summer { "+00" } else { "-01" },
+        "Bahia Standard Time" => "-03",
+        "Bangladesh Standard Time" => "+06",
+        "Belarus Standard Time" => "+03",
+        "Bougainville Standard Time" => "+11",
+        "Canada Central Standard Time" => "CST",
+        "Cape Verde Standard Time" => "-01",
+        "Caucasus Standard Time" => "+04",
+        "Cen. Australia Standard Time" => if summer { "ACDT" } else { "ACST" },
+        "Central America Standard Time" => "CST",
+        "Central Asia Standard Time" => "+06",
+        "Central Brazilian Standard Time" => "-04",
+        "Central Europe Standard Time" => if summer { "CEST" } else { "CET" },
+        "Central European Standard Time" => if summer { "CEST" } else { "CET" },
+        "Central Pacific Standard Time" => "+11",
+        "Central Standard Time" => if summer { "CDT" } else { "CST" },
+        "Central Standard Time (Mexico)" => "CST",
+        "Chatham Islands Standard Time" => if summer { "+1345" } else { "+1245" },
+        "China Standard Time" => "CST",
+        "Cuba Standard Time" => if summer { "CDT" } else { "CST" },
+        "Dateline Standard Time" => "-12",
+        "E. Africa Standard Time" => "EAT",
+        "E. Australia Standard Time" => "AEST",
+        "E. Europe Standard Time" => if summer { "EEST" } else { "EET" },
+        "E. South America Standard Time" => "-03",
+        "Easter Island Standard Time" => if summer { "-05" } else { "-06" },
+        "Eastern Standard Time" => if summer { "EDT" } else { "EST" },
+        "Eastern Standard Time (Mexico)" => "EST",
+        "Egypt Standard Time" => if summer { "EEST" } else { "EET" },
+        "Ekaterinburg Standard Time" => "+05",
+        "FLE Standard Time" => if summer { "EEST" } else { "EET" },
+        "Fiji Standard Time" => "+12",
+        "GMT Standard Time" => if summer { "BST" } else { "GMT" },
+        "GTB Standard Time" => if summer { "EEST" } else { "EET" },
+        "Georgian Standard Time" => "+04",
+        "Greenland Standard Time" => if summer { "-01" } else { "-02" },
+        "Greenwich Standard Time" => "GMT",
+        "Haiti Standard Time" => if summer { "EDT" } else { "EST" },
+        "Hawaiian Standard Time" => "HST",
+        "India Standard Time" => "IST",
+        "Iran Standard Time" => "+0330",
+        "Israel Standard Time" => if summer { "IDT" } else { "IST" },
+        "Jordan Standard Time" => "+03",
+        "Kaliningrad Standard Time" => "EET",
+        "Korea Standard Time" => "KST",
+        "Libya Standard Time" => "EET",
+        "Line Islands Standard Time" => "+14",
+        "Lord Howe Standard Time" => if summer { "+11" } else { "+1030" },
+        "Magadan Standard Time" => "+11",
+        "Magallanes Standard Time" => "-03",
+        "Marquesas Standard Time" => "-0930",
+        "Mauritius Standard Time" => "+04",
+        "Middle East Standard Time" => if summer { "EEST" } else { "EET" },
+        "Montevideo Standard Time" => "-03",
+        "Morocco Standard Time" => if summer { "+01" } else { "+00" },
+        "Mountain Standard Time" => if summer { "MDT" } else { "MST" },
+        "Mountain Standard Time (Mexico)" => "MST",
+        "Myanmar Standard Time" => "+0630",
+        "N. Central Asia Standard Time" => "+07",
+        "Namibia Standard Time" => "CAT",
+        "Nepal Standard Time" => "+0545",
+        "New Zealand Standard Time" => if summer { "NZDT" } else { "NZST" },
+        "Newfoundland Standard Time" => if summer { "NDT" } else { "NST" },
+        "Norfolk Standard Time" => if summer { "+12" } else { "+11" },
+        "North Asia East Standard Time" => "+08",
+        "North Asia Standard Time" => "+07",
+        "North Korea Standard Time" => "KST",
+        "Omsk Standard Time" => "+06",
+        "Pacific SA Standard Time" => if summer { "-03" } else { "-04" },
+        "Pacific Standard Time" => if summer { "PDT" } else { "PST" },
+        "Pacific Standard Time (Mexico)" => if summer { "PDT" } else { "PST" },
+        "Pakistan Standard Time" => "PKT",
+        "Paraguay Standard Time" => if summer { "-03" } else { "-04" },
+        "Qyzylorda Standard Time" => "+05",
+        "Romance Standard Time" => if summer { "CEST" } else { "CET" },
+        "Russia Time Zone 10" => "+11",
+        "Russia Time Zone 11" => "+12",
+        "Russia Time Zone 3" => "+04",
+        "Russian Standard Time" => "MSK",
+        "SA Eastern Standard Time" => "-03",
+        "SA Pacific Standard Time" => "-05",
+        "SA Western Standard Time" => "-04",
+        "SE Asia Standard Time" => "+07",
+        "Saint Pierre Standard Time" => if summer { "-02" } else { "-03" },
+        "Sakhalin Standard Time" => "+11",
+        "Samoa Standard Time" => "+13",
+        "Sao Tome Standard Time" => "GMT",
+        "Saratov Standard Time" => "+04",
+        "Singapore Standard Time" => "+08",
+        "South Africa Standard Time" => "SAST",
+        "South Sudan Standard Time" => "CAT",
+        "Sri Lanka Standard Time" => "+0530",
+        "Sudan Standard Time" => "CAT",
+        "Syria Standard Time" => "+03",
+        "Taipei Standard Time" => "CST",
+        "Tasmania Standard Time" => if summer { "AEDT" } else { "AEST" },
+        "Tocantins Standard Time" => "-03",
+        "Tokyo Standard Time" => "JST",
+        "Tomsk Standard Time" => "+07",
+        "Tonga Standard Time" => "+13",
+        "Transbaikal Standard Time" => "+09",
+        "Turkey Standard Time" => "+03",
+        "Turks And Caicos Standard Time" => if summer { "EDT" } else { "EST" },
+        "US Eastern Standard Time" => if summer { "EDT" } else { "EST" },
+        "US Mountain Standard Time" => "MST",
+        "UTC" => "UTC",
+        "UTC+12" => "+12",
+        "UTC+13" => "+13",
+        "UTC-02" => "-02",
+        "UTC-08" => "-08",
+        "UTC-09" => "-09",
+        "UTC-11" => "-11",
+        "Ulaanbaatar Standard Time" => "+08",
+        "Venezuela Standard Time" => "-04",
+        "Vladivostok Standard Time" => "+10",
+        "Volgograd Standard Time" => "MSK",
+        "W. Australia Standard Time" => "AWST",
+        "W. Central Africa Standard Time" => "WAT",
+        "W. Europe Standard Time" => if summer { "CEST" } else { "CET" },
+        "W. Mongolia Standard Time" => "+07",
+        "West Asia Standard Time" => "+05",
+        "West Bank Standard Time" => if summer { "EEST" } else { "EET" },
+        "West Pacific Standard Time" => "+10",
+        "Yakutsk Standard Time" => "+09",
+        "Yukon Standard Time" => "MST",
+        _ => "",
+    }
+}

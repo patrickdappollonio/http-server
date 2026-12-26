@@ -18,7 +18,7 @@ priv fn listing_size(bytes: u64) -> str {
     if decimal { "${rounded / 10}.${rounded % 10} ${units[i]}" } else { "$rounded ${units[i]}" }
 }
 
-priv fn listing_date(zone: Option<time.TimeZone>, t: std.time.Timestamp, pretty: bool) -> str needs { std.sys.Clock } {
+priv fn listing_date(zone: Option<time.TimeZone>, t: std.time.Timestamp, pretty: bool, windows: ListingZone = ListingZone {}) -> str needs { std.sys.Clock } {
     let offset: i64 = 0
     let abbrev = ""
     if zone is .Some(tz) {
@@ -27,10 +27,13 @@ priv fn listing_date(zone: Option<time.TimeZone>, t: std.time.Timestamp, pretty:
         abbrev = info.abbrev
     } else {
         offset = std.sys.Clock.zone_offset(t) ?? 0
-        if pretty { abbrev = if offset == 0 { "UTC" } else { listing_offset(offset, "") } }
     }
     let dt = std.time.at_offset(t, offset)
     if pretty {
+        if zone.is_none() {
+            abbrev = zone_abbreviation(windows, dt.date.year, offset)
+            if abbrev.is_empty() { abbrev = if offset == 0 { "UTC" } else { listing_offset(offset, "") } }
+        }
         let month = std.time.format_civil(dt, "%b")
         let hour = dt.time.hour.to_u64()
         let clock = (hour + 11) % 12 + 1

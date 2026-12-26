@@ -122,21 +122,6 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
     .Ok(files)
 }
 
-pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
-    let root = serving_root(c) catch {
-        std.sys.IoError { kind, .. } => return page_failure("resolve serving directory", c.path, kind),
-    }
-    let resolved = std.sys.Fs.resolve(disk) catch {
-        std.sys.IoError { kind, .. } => return page_failure("resolve path", disk, kind),
-    }
-    let stat = std.sys.Fs.stat(resolved) catch {
-        std.sys.IoError { kind, .. } => return page_failure("stat path", disk, kind),
-    }
-    if single != (stat.kind is .File) { return listing_text(404, "404 not found") }
-    checked_page(c, url, root, resolved, output, stat)
-}
-
 priv fn checked_page(c: Config, url: str, root: str, disk: str, output: str, stat: std.sys.Stat) -> Page
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let files: Vec<ListingEntry> = []
@@ -176,7 +161,7 @@ priv fn checked_page(c: Config, url: str, root: str, disk: str, output: str, sta
     let body = listing_header(c, assets)
     if c.markdown_before_dir { listing_card(mut body, markdown) }
     if !single && !c.hide_files_in_markdown {
-        listing_table(mut body, url, parent, files, listing_zone(c.timezone))
+        listing_table(mut body, url, parent, files, listing_zone(c.timezone), c.windows_zone)
     }
     if !c.markdown_before_dir { listing_card(mut body, markdown) }
     body.push(listing_footer(c, assets))

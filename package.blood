@@ -2,7 +2,7 @@ Package {
     name: "fileserver"
     entry: "fileserver.main"
     toolchain: "0.0.23"
-    ffi: .Some { value: Ffi { symbols: [] } }
+    ffi: .Some { value: Ffi { symbols: ["GetDynamicTimeZoneInformation", "GetTimeZoneInformationForYear", "GetDynamicTimeZoneInformationEffectiveYears"] } }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "yaml", source: .Blood, caps: [] }

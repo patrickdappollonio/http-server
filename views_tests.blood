@@ -1,5 +1,20 @@
 namespace fileserver
 
+priv fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let root = serving_root(c) catch {
+        std.sys.IoError { kind, .. } => return page_failure("resolve serving directory", c.path, kind),
+    }
+    let resolved = std.sys.Fs.resolve(disk) catch {
+        std.sys.IoError { kind, .. } => return page_failure("resolve path", disk, kind),
+    }
+    let stat = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, .. } => return page_failure("stat path", disk, kind),
+    }
+    assert single == (stat.kind is .File)
+    checked_page(c, url, root, resolved, output, stat)
+}
+
 test "directory URLs and titles escape by context while machine views keep raw names" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
         std.sys.Fs.make_dir_all("site/z")?
@@ -177,6 +192,10 @@ test "host listing offsets follow file dates when no local zone file exists" {
         let html = render_page(c, "/", "site", "", false).body
         assert html.contains("Dec 31, 2023 7:00pm -0500")
         assert html.contains("Jun 30, 2024 8:00pm -0400")
+        c.windows_zone = ListingZone { key: "Eastern Standard Time", current: ZoneBias { standard: -18000, daylight: -14400 } }
+        let eastern = render_page(c, "/", "site", "", false).body
+        assert eastern.contains("Dec 31, 2023 7:00pm EST")
+        assert eastern.contains("Jun 30, 2024 8:00pm EDT")
         let utc_html = render_page(Config { timezone: "UTC" }, "/", "site", "", false).body
         assert utc_html.contains("Jan 1, 2024 12:00am UTC")
         assert utc_html.contains("Jul 1, 2024 12:00am UTC")

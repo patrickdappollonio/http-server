@@ -90,7 +90,7 @@ priv fn listing_header(c: Config, assets: str) -> str needs { std.sys.Fs } {
     out
 }
 
-priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) needs { std.sys.Clock } {
+priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>, windows: ListingZone) needs { std.sys.Clock } {
     out.push("""
 
             <div class="card-large">
@@ -119,7 +119,7 @@ priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEnt
         let name = listing_escape(file.name)
         let href = listing_href(listing_path(url, file))
         let size = if file.directory { "-" } else { listing_size(file.size) }
-        let date = listing_escape(listing_date(zone, file.modified, true))
+        let date = listing_escape(listing_date(zone, file.modified, true, windows))
         out.push("""
 
                     <li class="file">

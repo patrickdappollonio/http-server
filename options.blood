@@ -7,6 +7,7 @@ pub struct Config {
     root_id: Option<std.sys.FileId> = .None,
     pub port: u64 = 5000,
     pub path: str = "./",
+    windows_zone: ListingZone = ListingZone {},
     pub timezone: str = ":local",
     pub prefix: str = "/",
     pub cors: bool = false,
