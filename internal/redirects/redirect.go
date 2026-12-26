@@ -91,12 +91,11 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 		requestQueryParams := u.RawQuery
 
 		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
-			destination := rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams)
 			if e.keepTokenOnSite && !rule.staysOnSite() {
-				destination = rule.destinationWithoutTokens(params, requestQueryParams, tokens)
+				return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
 			}
 
-			return destination, rule.StatusCode, nil
+			return rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams), rule.StatusCode, nil
 		}
 	}
 	return "", 0, ErrNoMatchingRule
