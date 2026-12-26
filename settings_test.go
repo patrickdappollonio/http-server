@@ -672,6 +672,69 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, out, "path", "titles")
 	})
 
+	// A setting typed where a path goes can bring its secret along. Such a value
+	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
+	withheld := []struct {
+		name    string
+		run     settingsRun
+		setting string
+	}{
+		{"a path typed as a flag with a long dash", settingsRun{Args: []string{"--path=\u2013password=hunter2-fake"}}, "path"},
+		{"a path that is a setting run into its value", settingsRun{Args: []string{"-d", "passwordhunter2-fake"}}, "path"},
+		{"a path in capitals in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=Passwordhunter2-fake"}}, "path"},
+		{"a path in the settings file", settingsRun{Files: map[string]string{file: "path: JWT-hunter2-fake\n"}}, "path"},
+		{"a custom 404 page that does not exist", settingsRun{Args: []string{"--custom-404", "password=hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page that is a folder", settingsRun{
+			Args:  []string{"--custom-404", "PASS-hunter2-fake"},
+			Files: map[string]string{"PASS-hunter2-fake/": ""},
+		}, "custom-404"},
+		{"a custom 404 page inside a file", settingsRun{
+			Args:  []string{"--custom-404", "plain.txt/jwt-hunter2-fake"},
+			Files: map[string]string{"plain.txt": "fake text"},
+		}, "custom-404"},
+		{"a custom 404 page in the environment", settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page in the settings file", settingsRun{Files: map[string]string{file: "custom-404: hunter2-fake=1\n"}}, "custom-404"},
+		{"a stylesheet that does not exist", settingsRun{Args: []string{"--custom-css-file", "password=hunter2-fake"}}, "custom-css-file"},
+		{"a stylesheet outside the served folder", settingsRun{
+			Args:  []string{"--path", "site-fake", "--custom-css-file", "bypass-hunter2-fake.css"},
+			Files: map[string]string{"site-fake/": "", "bypass-hunter2-fake.css": "body {}"},
+		}, "custom-css-file"},
+		{"a served folder that leaves the stylesheet outside", settingsRun{
+			Args:  []string{"--path", "jwt=hunter2-fake", "--custom-css-file", "style.css"},
+			Files: map[string]string{"jwt=hunter2-fake/": "", "style.css": "body {}"},
+		}, "path"},
+		{"a path prefix", settingsRun{Args: []string{"--pathprefix", "password=hunter2-fake"}}, "pathprefix"},
+		{"a path prefix in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH_PREFIX=/jwt=hunter2-fake/"}}, "pathprefix"},
+		{"a path prefix in the settings file", settingsRun{Files: map[string]string{file: "pathprefix: /PassWord hunter2-fake/\n"}}, "pathprefix"},
+	}
+
+	for _, tt := range withheld {
+		t.Run(tt.name+" that may hold a secret stops startup without printing it", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\""+tt.setting+"\"", "not shown", "secret")
+			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
+	shown := []struct {
+		name  string
+		args  []string
+		value string
+	}{
+		{"a path with a space, close to the name of a setting", []string{"--path", "titles 2024"}, "titles 2024"},
+		{"a path with the name of a setting, a colon and a space", []string{"--path", "title: fake"}, "title: fake"},
+		{"a custom 404 page with a space", []string{"--custom-404", "missing page.html"}, "missing page.html"},
+		{"a stylesheet with a space", []string{"--custom-css-file", "my style.css"}, "my style.css"},
+		{"a path prefix with a space", []string{"--pathprefix", "/a b/"}, "/a b/"},
+	}
+
+	for _, tt := range shown {
+		t.Run(tt.name+" that cannot be used still shows", func(t *testing.T) {
+			settingsExpectContains(t, settingsRun{Args: tt.args}.start(t, bin).refused(t), tt.value)
+		})
+	}
+
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
 		s := settingsRun{
 			Files: map[string]string{"title=fake/page.txt": "fake page"},
