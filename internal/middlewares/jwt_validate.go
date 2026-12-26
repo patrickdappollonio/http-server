@@ -26,20 +26,22 @@ func signMethod(signingKey []byte) func(*jwt.Token) (interface{}, error) {
 // TokenParam is the query parameter a request can carry its JWT token in.
 const TokenParam = "token"
 
-// RequestTokens returns the JWT tokens r carries, first the one it is
-// authenticated with.
+// RequestTokens returns every JWT token r carries: the one in its
+// Authorization header and the value of each of its token parameters.
 func RequestTokens(r *http.Request) []string {
 	var tokens []string
-	for _, token := range []string{
-		strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
-		r.URL.Query().Get(TokenParam),
-	} {
+	for _, token := range append([]string{bearerToken(r)}, r.URL.Query()[TokenParam]...) {
 		if token = strings.TrimSpace(token); token != "" {
 			tokens = append(tokens, token)
 		}
 	}
 
 	return tokens
+}
+
+// bearerToken returns the JWT token in the Authorization header of r.
+func bearerToken(r *http.Request) string {
+	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
 
 // IsTokenParam reports whether pair, a "key=value" part of a raw query, is the
@@ -60,7 +62,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 			var claims jwt.MapClaims
 
 			// Get the token from the "Authorization" header or from the "token" query parameter
-			token := firstNonEmpty(RequestTokens(r)...)
+			token := firstNonEmpty(bearerToken(r), r.URL.Query().Get(TokenParam))
 
 			// Check if the token is not empty
 			if token == "" {
