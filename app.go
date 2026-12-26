@@ -664,7 +664,7 @@ func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) 
 		return false
 	}
 
-	if v.IsSet(usernameSetting) && v.GetString(usernameSetting) != "" {
+	if v.GetString(usernameSetting) != "" {
 		return false
 	}
 
