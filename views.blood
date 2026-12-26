@@ -4,9 +4,16 @@ pub struct Page {
     pub status: u64,
     pub content_type: str,
     pub body: str,
+    diagnostic: str = "",
+}
+
+priv struct PageSource {
+    path: str,
+    stat: std.sys.Stat,
 }
 
 priv struct ListingEntry {
+    markdown: Option<PageSource> = .None,
     name: str,
     sort_key: str,
     size: u64,
@@ -25,7 +32,7 @@ priv fn listing_index(name: str) -> bool {
 
 pub fn is_markdown_page(c: Config, disk: str) -> bool {
     if c.disable_markdown { return false }
-    let name = std.path.file_name(disk) ?? ""
+    let name = disk_name(disk)
     if !c.render_all_markdown { return listing_index(name) }
     let lower = std.text.lower(name)
     lower.ends_with(".md") || lower.ends_with(".markdown")
@@ -54,23 +61,48 @@ priv fn listing_zone(tz: str) -> time.TimeZone needs { std.sys.Fs } {
     time.load_system(name) ?? time.TimeZone.utc()
 }
 
-priv fn listing_files(c: Config, disk: str) -> Result<Vec<ListingEntry>, Page> needs { std.sys.Fs } {
-    let entries = try std.sys.Fs.list(disk)
-    if entries is .Err(err) {
-        if err.kind is .NotFound { return .Err(listing_text(404, "404 not found")) }
-        let operation = if err.kind is .Denied { "open" } else { "read" }
-        return .Err(listing_text(500, "unable to $operation directory -- see application logs for more information"))
+priv fn page_failure(operation: str, path: str, kind: std.sys.IoKind) -> Page {
+    if kind is .NotFound { return listing_text(404, "404 not found") }
+    let page = listing_text(500, "unable to $operation -- see application logs for more information")
+    page.diagnostic = access_diagnostic(operation, path, kind)
+    page
+}
+
+priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Result<Vec<ListingEntry>, Page>
+    needs { std.sys.Fs, std.os.Libc } {
+    let dir = open_checked(c, root, disk, stat) catch {
+        std.sys.IoError { kind, .. } => return .Err(page_failure("open directory", disk, kind)),
+    }
+    let entries = read_entries(move dir, disk) catch {
+        std.sys.IoError { kind, path } => return .Err(page_failure("read directory", path, kind)),
     }
     let files: Vec<ListingEntry> = []
-    for entry in entries.ok() ?? [] {
-        if filtered(entry.name) { continue }
-        let path = std.path.join(disk, entry.name)
-        let meta = std.sys.Fs.stat(path) ?? {
-            return .Err(listing_text(500, "unable to stat file ${std.text.fmt_quoted(entry.name)} -- see application logs for more information"))
-        }
+    for entry in entries {
+        let path = disk_join(disk, entry.name)
+        let meta = entry.stat
         if meta.kind is .Other { continue }
-        if meta.kind is .Symlink && served_path(c, path).is_none() { continue }
+        let source = PageSource { path: path.clone(), stat: meta }
+        if meta.kind is .Symlink {
+            let .Some(resolved) = served_path(c, path) else { continue }
+            let target = std.sys.Fs.stat(resolved) catch {
+                std.sys.IoError { kind, .. } => return .Err(page_failure("stat file", path, kind)),
+            }
+            let fd = open_checked(c, root, resolved, target) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => return .Err(page_failure("open file", path, kind)),
+            }
+            std.sys.close_quiet(move fd)
+            source = PageSource { path: resolved, stat: target }
+        }
+        let hidden = private_input(c, source.stat) catch {
+            std.sys.IoError { kind, .. } => return .Err(page_failure("check file", path, kind)),
+        }
+        if hidden { continue }
+        let markdown: Option<PageSource> = if source.stat.kind is .File && listing_index(entry.name) {
+            .Some(move source)
+        } else { .None }
         files.push(ListingEntry {
+            markdown,
             name: entry.name.clone(),
             sort_key: std.text.lower(entry.name),
             directory: meta.kind is .Dir,
@@ -85,14 +117,31 @@ priv fn listing_files(c: Config, disk: str) -> Result<Vec<ListingEntry>, Page> n
     .Ok(files)
 }
 
-pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page needs { std.sys.Fs } {
+pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page
+    needs { std.sys.Fs, std.os.Libc } {
+    let root = serving_root(c) catch {
+        std.sys.IoError { kind, .. } => return page_failure("resolve serving directory", c.path, kind),
+    }
+    let resolved = std.sys.Fs.resolve(disk) catch {
+        std.sys.IoError { kind, .. } => return page_failure("resolve path", disk, kind),
+    }
+    let stat = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, .. } => return page_failure("stat path", disk, kind),
+    }
+    if single != (stat.kind is .File) { return listing_text(404, "404 not found") }
+    checked_page(c, url, root, resolved, output, stat)
+}
+
+priv fn checked_page(c: Config, url: str, root: str, disk: str, output: str, stat: std.sys.Stat) -> Page
+    needs { std.sys.Fs, std.os.Libc } {
     let files: Vec<ListingEntry> = []
-    let markdown_file = ""
+    let source: Option<PageSource> = .None
     let parent = listing_parent(c.prefix, url)
+    let single = stat.kind is .File
     if single {
-        markdown_file = disk.clone()
+        source = .Some(PageSource { path: disk.clone(), stat })
     } else {
-        files = match listing_files(c, disk) {
+        files = match listing_files(c, root, disk, stat) {
             .Ok(list) => list,
             .Err(page) => return page,
         }
@@ -101,19 +150,19 @@ pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) ->
         }
         if !c.disable_markdown {
             for file in files {
-                if !file.directory && listing_index(file.name) {
-                    if regular_file(c, std.path.join(disk, file.name)) is .Some(resolved) {
-                        markdown_file = resolved
-                    }
-                }
+                if file.markdown.is_some() { source = file.markdown.clone() }
             }
         }
     }
     let assets = assets_base(c)
     let markdown = ""
-    if !markdown_file.is_empty() {
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(markdown_file, std.u64.MAX) ?? {
-            return listing_text(500, "unable to generate markdown for current directory -- see application logs for more information")
+    if source is .Some(input) {
+        let fd = open_checked(c, root, input.path, input.stat) catch {
+            std.sys.IoError { kind, .. } => return page_failure("open Markdown file", input.path, kind),
+        }
+        defer std.sys.close_quiet(move fd)
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX) catch {
+            std.sys.IoError { kind, .. } => return page_failure("read Markdown file", input.path, kind),
         }
         markdown = markdown_html(bytes.into_str_lossy(), assets)
     }

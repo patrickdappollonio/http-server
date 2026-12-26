@@ -12,7 +12,7 @@ priv enum ConfigSetting {
     Extensions(Vec<str>),
 }
 
-priv fn config_settings() -> Result<Map<str, ConfigSetting>, str> needs { std.sys.Fs } {
+priv fn config_settings(mut c: Config) -> Result<Map<str, ConfigSetting>, str> needs { std.sys.Fs } {
     let extensions: Vec<str> = [".json", ".toml", ".yaml", ".yml", ".properties", ".props", ".prop", ".hcl", ".tfvars", ".dotenv", ".env", ".ini", ""]
     for suffix in extensions {
         let file = ".http-server$suffix"
@@ -20,12 +20,18 @@ priv fn config_settings() -> Result<Map<str, ConfigSetting>, str> needs { std.sy
             std.sys.IoError { kind: .NotFound, .. } => continue,
             std.sys.IoError { .. } => return .Err("unable to inspect configuration file $file"),
         }
-        let kind = if stat.kind == .Symlink {
-            config_kind(file) ?? return .Err("unable to resolve configuration file $file")
-        } else { stat.kind }
-        if kind == .Dir { continue }
-        if kind != .File { return .Err("expected a regular configuration file $file") }
-        let contents = std.sys.Fs.read_text(file) ?? return .Err("unable to read configuration file $file")
+        let target = if stat.kind == .Symlink {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? return .Err("unable to resolve configuration file $file")
+        } else { stat }
+        if target.kind == .Dir { continue }
+        if target.kind != .File { return .Err("expected a regular configuration file $file") }
+        let bytes = try {
+            let fd = std.sys.Fs.open(file, .ReadNonBlock)?
+            read_private(mut c, file, move fd, target.file_id())?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("unable to read configuration file $file: ${kind.message()}"),
+        }
+        let contents = std.text.from_utf8(bytes) ?? return .Err("unable to read configuration file $file")
         return match config_yaml(contents) {
             .Ok(settings) => .Ok(settings),
             .Err(reason) => .Err("invalid configuration file $file: $reason"),

@@ -1,7 +1,7 @@
 namespace fileserver
 
 test "directory URLs and titles escape by context while machine views keep raw names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site/z")?
         std.sys.write_text("site/_redirects", "")?
         std.sys.write_text("site/b", "")?
@@ -30,7 +30,7 @@ test "directory URLs and titles escape by context while machine views keep raw n
 }
 
 test "empty lists expose only supported output names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("empty")?
         let c = Config {}
         let html = render_page(c, "/", "empty", "", false)
@@ -51,7 +51,7 @@ test "empty lists expose only supported output names" {
 }
 
 test "the last index name wins and a single Markdown file bypasses output selection" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("site/index.md", "First")?
         std.sys.write_text("site/README.md", "Second")?
@@ -93,7 +93,7 @@ test "size units round ties to even and dates use the applicable local offset" {
 }
 
 test "directory listings and readmes stay within the served tree" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("outside", "private")?
         std.sys.write_text("site/content", "visible")?
@@ -108,7 +108,7 @@ test "directory listings and readmes stay within the served tree" {
 }
 
 test "terminal columns respect tabs and newlines in filenames" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("site/left\tright", "")?
         std.sys.write_text("site/new\nline", "")?
@@ -120,7 +120,7 @@ test "terminal columns respect tabs and newlines in filenames" {
 }
 
 test "up links escape URL delimiters and file icons prefer exact names and prefixes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site")?
         for name in ["go.mod", "LICENSE", "Dockerfile.json", "main.js", "archive.tar.gz", ".env", "Pipfile.lock"] {
             std.sys.write_text("site/$name", "")?

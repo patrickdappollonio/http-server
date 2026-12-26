@@ -72,7 +72,7 @@ priv fn duration_text(ns: u64) -> str {
 }
 
 priv fn prepare_request(c: Config, rules: Vec<Rule>, mut client: Client)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let limits = http.ConnLimits { max_head: 1048576, max_headers: 16384 }
     let r = Request {}
     let reply = Reply {}
@@ -107,7 +107,7 @@ priv fn prepare_request(c: Config, rules: Vec<Rule>, mut client: Client)
 }
 
 priv fn advance_client(c: Config, rules: Vec<Rule>, mut client: Client, draining: bool) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
     if client.tx.is_empty() {
         if draining || std.sys.Net.recv_upto(client.socket, mut client.rx, 16384)? == 0 { return false }
     } else {
@@ -142,7 +142,7 @@ priv fn accept_client(listener: std.os.Fd, token: std.sys.Token, mut poller: std
 
 priv fn handle_event(c: Config, rules: Vec<Rule>, event: std.sys.PollEvent, draining: bool,
     mut poller: std.sys.Poller, mut peers: Vec<Client>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     for i in 0..peers.len_linear() {
         if peers.view_linear()[i].token.raw != event.token.raw { continue }
         let client = peers.swap_remove(i) ?? return
@@ -162,7 +162,7 @@ priv fn handle_event(c: Config, rules: Vec<Rule>, event: std.sys.PollEvent, drai
 }
 
 priv fn accept_connections(c: Config, rules: Vec<Rule>, mut poller: std.sys.Poller, mut peers: Vec<Client>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals) ?? ()
@@ -191,7 +191,7 @@ priv fn accept_connections(c: Config, rules: Vec<Rule>, mut poller: std.sys.Poll
 }
 
 priv fn serve(c: Config, rules: Vec<Rule>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()

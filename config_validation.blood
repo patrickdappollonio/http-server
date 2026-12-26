@@ -74,18 +74,20 @@ priv fn config_fields(c: Config, port: i64) -> Result<(), str> needs { std.sys.F
 pub fn custom_page_path(c: Config) -> Option<str> needs { std.sys.Fs } {
     if c.custom_404.is_empty() { return .None }
     let cwd = std.sys.Fs.resolve(".") ?? return .None
-    let file = std.path.normalize(std.path.join(cwd, c.custom_404))
-    let disk = std.sys.Fs.resolve(c.custom_404) ?? return .None
-    for path in [file.clone(), disk.clone()] {
-        for part in path.replace("\\", "/").split("/") {
-            if filtered(part) { return .None }
-        }
-    }
-    let base = std.path.normalize(std.path.join(cwd, c.path))
-    if file != disk || std.path.is_under_in(std.path.host_flavor(), file, base) {
+    let flavor = std.path.host_flavor()
+    let file = absolute_in(flavor, cwd, c.custom_404)
+    let disk = std.path.normalize_in(flavor, std.sys.Fs.resolve(c.custom_404) ?? return .None)
+    let base = absolute_in(flavor, cwd, c.path)
+    if std.path.is_under_in(flavor, file, base) {
+        if hidden_spelling(base, std.path.relative_in(flavor, base, file)) ?? true { return .None }
         return regular_file(c, disk)
     }
-    if config_kind(disk) == .Some(.File) { .Some(move disk) } else { .None }
+    for part in disk_parts(flavor, file) {
+        if filtered(part) { return .None }
+    }
+    if file != disk { return regular_file(c, disk) }
+    let stat = std.sys.Fs.stat(disk) ?? return .None
+    if stat.kind is .File && !(private_input(c, stat) ?? true) { .Some(move disk) } else { .None }
 }
 
 priv fn config_custom_page(c: Config) -> Result<(), str> needs { std.sys.Fs } {
@@ -123,9 +125,9 @@ priv fn validate_options(mut opts: ParsedOptions) -> Result<(), str> needs { std
     let css = opts.config.custom_css_file
     let path = opts.config.path
     if !css.is_empty() {
-        let cwd = std.sys.Fs.resolve(".") ?? "/"
-        let base = std.path.normalize(std.path.join(cwd, path))
-        let file = std.path.normalize(std.path.join(cwd, css))
+        let cwd = std.sys.Fs.resolve(".") ?? return .Err("unable to resolve working directory")
+        let base = absolute_in(std.path.host_flavor(), cwd, path)
+        let file = absolute_in(std.path.host_flavor(), cwd, css)
         if file != base && !std.path.is_under_in(std.path.host_flavor(), file, base) {
             return .Err("css file path ${std.text.fmt_quoted(css)} is outside the server's path ${std.text.fmt_quoted(path)}: it must be served from the server itself")
         }
@@ -136,7 +138,10 @@ priv fn validate_options(mut opts: ParsedOptions) -> Result<(), str> needs { std
     }
     if opts.config.prefix.is_empty() { opts.config.prefix = "/" }
     config_fields(opts.config, opts.port)?
+    let root = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .Err("unable to inspect serving directory")
+    if root.file_id().is_none() { return .Err("unable to identify serving directory") }
+    opts.config.root_id = root.file_id()
     opts.config.port = opts.port.to_u64()
-    opts.config.has_redirections = !opts.config.disable_redirects && config_kind(std.path.join(path, "_redirections")).is_some()
+    opts.config.has_redirections = !opts.config.disable_redirects && config_kind(disk_join(path, "_redirections")).is_some()
     .Ok(())
 }

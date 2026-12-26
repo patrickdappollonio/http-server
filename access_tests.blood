@@ -1,0 +1,235 @@
+namespace fileserver
+
+test "access logs a failed root and keeps the response generic" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("missing")?
+        let c = Config { path: root.clone() }
+        provide { std.sys.Stdio.Capture } {
+            let reply = server_get(c, "/")
+            assert reply.status == 500
+            assert !(std.text.from_utf8(reply.bytes) ?? "").contains(root)
+            let output = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert output.contains(std.text.fmt_quoted(root)) && output.contains("No such file")
+            assert server_get(c, "/_/health").status == 200
+        }
+    }
+}
+
+test "access keeps stylesheet aliases inline and downloads unrelated names" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("css")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join(".http-server-web")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/style.css", "one")?
+        std.sys.write_text("$root/sub/style.css", "two")?
+        std.os.link("$root/style.css", "$root/alias.css")?
+        let c = Config { path: root.clone(), custom_css_file: "$root/style.css", force_download_extensions: ["css"] }
+        let listing = server_get(c, "/")
+        assert listing.status == 200 && (std.text.from_utf8(listing.bytes) ?? "").contains("href=\"/style.css\"")
+        assert !server_get(c, "/style.css").headers.contains("attachment")
+        assert !server_get(c, "/alias.css").headers.contains("attachment")
+        assert server_get(c, "/sub/style.css").headers.contains("filename=\"style.css\"")
+    }
+}
+
+test "access filters the filesystem spelling and hard links to private entries" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/.http-server-test", "fixture")?
+        std.os.link("$root/.http-server-test", "$root/README.md")?
+        let c = Config { path: root.clone() }
+        assert server_get(c, "/README.md").status == 404
+        let page = server_get(c, "/")
+        assert page.status == 200 && !(std.text.from_utf8(page.bytes) ?? "").contains("README.md")
+        if std.sys.Fs.exists("$root/.HTTP-SERVER-TEST")? {
+            assert server_get(c, "/.HTTP-SERVER-TEST").status == 404
+        } else {
+            std.sys.write_text("$root/.HTTP-SERVER-TEST", "different")?
+            assert server_get(c, "/.HTTP-SERVER-TEST").status == 200
+        }
+    }
+}
+
+test "access protects loaded settings, their original identity and replacements" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text("site/README.md", "path: site")?
+        std.sys.Fs.symlink("site/README.md", ".http-server.yaml")?
+        let .Ok(.Some(c)) = configure() else { assert false; return }
+        assert regular_file(c, "site/README.md").is_none()
+        assert !render_page(c, "/", "site", "", false).body.contains("README.md")
+        std.sys.Fs.rename("site/README.md", "site/old")?
+        std.sys.write_text("site/README.md", "title: test")?
+        assert regular_file(c, "site/old").is_none()
+        assert regular_file(c, "site/README.md").is_none()
+        c.custom_404 = "site/old"
+        assert custom_page_path(c).is_none()
+    }
+}
+
+test "access rejects a replacement serving directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("switch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all(root)?
+        let opts = ParsedOptions {}
+        opts.config.path = root.clone()
+        assert validate_options(mut opts).is_ok()
+        std.sys.Fs.rename(root, dir.join("old")?)?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/README.md", "replacement")?
+        for url in ["/", "/README.md"] {
+            assert server_get(opts.config, url).status == 500
+        }
+    }
+}
+
+test "access checks resolved identities relative to the opened root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("replaced")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all("$root/posts")?
+        std.sys.write_text("$root/posts/README.md", "original")?
+        let c = Config { path: root.clone() }
+        let base = serving_root(c)?
+        let path = disk_join(base, "posts")
+        let file = disk_join(path, "README.md")
+        let expected = std.sys.Fs.stat(file)?
+        let fd = open_checked(c, base, file, expected)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.rename(path, dir.join("old")?)?
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text(file, "replacement")?
+        let rejected = try {
+            let other = open_checked(c, base, file, expected)?
+            std.sys.close_quiet(move other)
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert rejected
+        assert std.sys.Fs.read_regular_bounded_fd(fd, 32)?.to_str()? == "original"
+    }
+}
+
+test "access uses native roots for absolute paths and exclusions" {
+    let cwd = r"C:\work\.http-server-web"
+    let root = absolute_in(.Windows, cwd, cwd)
+    let css = absolute_in(.Windows, cwd, "theme.css")
+    assert root == cwd
+    assert css == r"C:\work\.http-server-web\theme.css"
+    assert within_root_in(.Windows, root, css)
+    assert !within_root_in(.Windows, root, r"C:\work\.http-server-web\.http-server-dir\theme.css")
+    let outside = r"Z:\fixtures\missing.html"
+    assert absolute_in(.Windows, cwd, outside) == outside
+    assert !within_root_in(.Windows, root, outside)
+    assert within_root_in(.Posix, "/site", r"/site/name\_redirects")
+}
+
+test "access keeps loaded rules private across indexes, pages, aliases and replacements" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("rules")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all("$root/files")?
+        let c = Config { path: root.clone(), custom_404: "$root/files/copy" }
+        assert load_private_rules(mut c).is_ok()
+        let rules = "$root/_redirections"
+        std.sys.write_text(rules, "/from /to temporary")?
+        std.os.link(rules, "$root/files/copy")?
+        std.os.link(rules, "$root/files/index.html")?
+        std.os.link(rules, "$root/files/README.md")?
+        assert load_private_rules(mut c).is_ok()
+        std.sys.Fs.rename(rules, "$root/original")?
+        std.sys.write_text(rules, "/replaced /other temporary")?
+        std.os.link(rules, "$root/files/new")?
+        for url in ["/original", "/files/new", "/files/copy", "/files/README.md", "/missing"] {
+            let reply = server_get(c, url)
+            assert reply.status == 404
+            assert !std.text.from_utf8_lossy(reply.bytes).contains("/from")
+        }
+        let reply = server_get(c, "/files/")
+        let body = std.text.from_utf8_lossy(reply.bytes)
+        assert reply.status == 200
+        assert !body.contains("/from") && !body.contains("README.md") && !body.contains("index.html")
+    }
+}
+
+test "access logs file and Markdown permission failures only on the server" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("unreadable")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        let c = Config { path: root.clone() }
+        std.sys.Fs.make_dir_all(root)?
+        let folder = disk_join(root, "folder")
+        std.sys.Fs.make_dir_all(folder)?
+        let handle = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move handle)
+        std.os.fchmod(handle.raw_fd(), 64)?
+        provide { std.sys.Stdio.Capture } {
+            if (try std.sys.Fs.list(folder)).is_err() {
+                let denied = server_get(c, "/folder/")
+                assert denied.status == 500 && !std.text.from_utf8_lossy(denied.bytes).contains(folder)
+                let output = std.sys.Stdio.CaptureControl.stdout_text()?
+                assert output.contains("directory") && output.contains("folder") && output.contains("Permission denied")
+            }
+        }
+        std.os.fchmod(handle.raw_fd(), 448)?
+        for name in ["blocked.txt", "README.md"] {
+            let file = disk_join(root, name)
+            std.sys.write_text(file, "fixture")?
+            let fd = std.sys.Fs.open(file, .Read)?
+            defer std.sys.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 0)?
+            let can_read = try {
+                let other = std.sys.Fs.open(file, .Read)?
+                std.sys.close_quiet(move other)
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if can_read { continue }
+            provide { std.sys.Stdio.Capture } {
+                let reply = server_get(c, "/$name")
+                assert reply.status == 500
+                assert !std.text.from_utf8_lossy(reply.bytes).contains(file)
+                let log = std.sys.Stdio.CaptureControl.stdout_text()?
+                assert log.contains("open") && log.contains(name) && log.contains("Permission denied")
+                if name == "README.md" {
+                    std.sys.Stdio.CaptureControl.clear_stdout()
+                    assert server_get(c, "/").status == 500
+                    assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("README.md")
+                }
+                assert server_get(c, "/_/health").status == 200
+            }
+        }
+    }
+}
+
+test "access requires a regular settings descriptor matching the inspected file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("settings", "title: first")?
+        let expected = std.sys.Fs.stat("settings")?.file_id()
+        std.sys.Fs.rename("settings", "older")?
+        std.sys.write_text("settings", "title: second")?
+        let c = Config {}
+        let original = std.sys.Fs.open("older", .ReadNonBlock)?
+        let bytes = read_private(mut c, "settings", move original, expected)?
+        assert std.text.from_utf8(bytes)? == "title: first"
+        let replacement = std.sys.Fs.open("settings", .ReadNonBlock)?
+        assert (try read_private(mut c, "settings", move replacement, expected)).is_err()
+        std.sys.Fs.make_dir_all("folder")?
+        let directory = std.sys.Fs.open("folder", .ReadNonBlock)?
+        assert (try read_private(mut c, "settings", move directory, .None)).is_err()
+    }
+}
