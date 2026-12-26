@@ -674,3 +674,76 @@ func TestCustomNotFoundPage(t *testing.T) {
 		})
 	}
 }
+
+// Someone who can write to the served folder keeps exchanging a folder in it
+// with a link to a folder outside. A request that arrives in between gets the
+// folder, a 404 or an error, never anything from outside.
+func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
+	served := newSite(t, map[string]string{"d/f.txt": "inside"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{
+		"private/f.txt":      outsideContent,
+		"private/secret.txt": outsideContent,
+	})
+	link(t, "../private", served, "l")
+	addr := startSite(t, &Server{Path: served})
+
+	stop := make(chan struct{})
+	var swapper sync.WaitGroup
+	swapper.Go(func() {
+		at := func(name string) string { return filepath.Join(served, name) }
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			// Each state lasts long enough for requests to start in it.
+			time.Sleep(100 * time.Microsecond)
+			os.Rename(at("d"), at("kept"))
+			os.Rename(at("l"), at("d"))
+			time.Sleep(100 * time.Microsecond)
+			os.Rename(at("d"), at("l"))
+			os.Rename(at("kept"), at("d"))
+		}
+	})
+	t.Cleanup(func() {
+		close(stop)
+		swapper.Wait()
+	})
+
+	visit := func(target string) (int, string) {
+		resp, err := http.Get("http://" + addr + target)
+		if err != nil {
+			t.Errorf("GET %s: %v", target, err)
+			return 0, ""
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("unable to read the answer to GET %s: %v", target, err)
+		}
+		return resp.StatusCode, string(body)
+	}
+
+	outsideSize := fmt.Sprintf(`"size":%d,`, len(outsideContent))
+	deadline := time.Now().Add(2 * time.Second)
+
+	var visitors sync.WaitGroup
+	for range 8 {
+		visitors.Go(func() {
+			for time.Now().Before(deadline) && !t.Failed() {
+				if status, body := visit("/d/f.txt"); strings.Contains(body, outsideContent) || status == http.StatusOK && body != "inside" {
+					t.Errorf("GET /d/f.txt = %d %q, want nothing but the file in the served folder", status, body)
+				}
+
+				if _, body := visit("/d/?output=json"); strings.Contains(body, "secret.txt") || strings.Contains(body, outsideSize) {
+					t.Errorf("GET /d/?output=json = %q, which describes the folder outside", body)
+				}
+			}
+		})
+	}
+	visitors.Wait()
+}
