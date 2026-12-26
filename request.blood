@@ -4,6 +4,7 @@ priv struct Request {
     method: str = "GET"
     proto: str = "HTTP/1.1"
     path: str = "/"
+    escaped_path: str = "/"
     query: str = ""
     auth: str = ""
     encoding: str = ""
@@ -22,8 +23,9 @@ priv fn request_field(rx: [u8], h: http.RequestHead, key: str) -> str {
 }
 
 priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
+    let escaped_path = http.path(rx, h)
     let path = ""
-    std.enc.push_percent_decode(mut path, http.path(rx, h)) ?? return .None
+    std.enc.push_percent_decode(mut path, escaped_path) ?? return .None
     if path.is_empty() || path.contains("\\") { return .None }
     for i in 0..path.len() {
         if path.byte(i) < 32 || path.byte(i) == 127 { return .None }
@@ -32,6 +34,7 @@ priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
         method: http.method_name(h.method)
         proto: if h.minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
         path
+        escaped_path
         query: http.query_text(rx, h)
         auth: request_field(rx, h, "Authorization")
         encoding: request_field(rx, h, "Accept-Encoding")

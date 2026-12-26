@@ -45,6 +45,8 @@ Where:
 
 Any value in the URL not covered by a match expression will be removed from the URL when redirecting. The same applies for querystring parameters.
 
+The server matches the decoded request path. It resolves a relative destination against the original escaped directory, so a redirect from `/chapter%3Fnotes/old` to `new` leads to `/chapter%3Fnotes/new`. A destination with a URI scheme, such as `mailto:example@example.org`, remains absolute.
+
 ### Exact match
 
 The following example will redirect an exact match from `/old` to `/new`:
@@ -86,6 +88,8 @@ To match a path parameter and redirect to a new location, you can name the given
 > The parameter `:splat` is reserved for splat matching, so you can't use it as a parameter name.
 
 ### Querystring parameter match
+
+With [JWT authentication](authentication.md#jwt-authentication) enabled, the server reserves the query parameter `token`. Redirect rules cannot match, capture or forward any occurrence of that name, including encoded spellings such as `%74oken`. This also applies to `?!`. Clients following a redirect to protected content must supply credentials again.
 
 There are two things you can do with querystring parameters: first, you can redirect a querystring parameter to a path parameter. The following example will redirect `/posts?id=123` to `/articles/123`:
 

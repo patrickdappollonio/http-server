@@ -15,6 +15,8 @@ Basic authentication sends credentials in a form that anyone who can read the HT
 
 Set `--jwt-key` to the shared signing key for HS256 JSON Web Tokens. Send the token in the `Authorization: Bearer <token>` header or in the `token` query parameter. The server uses the header value first when both are supplied. Leave the key unset or empty to disable JWT authentication.
 
+Responses from JWT-protected content carry `Cache-Control: private, no-store`, including directory redirects, partial downloads and errors. [Redirect rules](redirections.md#querystring-parameter-match) run before authentication and never forward the incoming `token` parameter when JWT is enabled.
+
 The server verifies the signature and checks the `exp` and `nbf` claims when supplied. With `--ensure-unexpired-jwt`, a token must also include numeric `exp` (expiration) and `iat` (issued at) claims. The expiration must be in the future and the issue time must be at or before the current time. The optional `nbf` (not before) claim delays when the token becomes valid. These values are seconds since the Unix epoch.
 
 To enable these checks in a configuration file, set `ensure-unexpired-jwt: true`. In the environment, set `ENSURE_UNEXPIRED_JWT=true`. If the effective value is an invalid boolean, the server exits before listening and reports the setting name without printing its value.
