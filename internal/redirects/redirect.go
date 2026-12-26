@@ -114,12 +114,16 @@ func (rule *RedirectRule) capturesToken() bool {
 	return strings.HasPrefix(value, ":")
 }
 
+// droppedByBrowsers removes the characters that browsers drop from a URL
+// before they read it.
+var droppedByBrowsers = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // destinationWithoutTokens returns the destination with none of tokens in what
 // comes from the request: the captured values in params, and rawQuery.
 func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
 	withholdTokens(params, tokens)
 	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens), rule.KeepQueryParams)
-	if !tokens.In(destination) {
+	if !tokens.In(droppedByBrowsers.Replace(destination)) {
 		return destination
 	}
 
