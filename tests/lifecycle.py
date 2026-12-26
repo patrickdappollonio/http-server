@@ -6,11 +6,12 @@ import socket
 import subprocess
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
 from parity import (
-    NETWORK_TIMEOUT, PROCESS_TIMEOUT, environment, free_port, send_request, stop_server,
+    NETWORK_TIMEOUT, PROCESS_TIMEOUT, environment, etag, free_port, send_request, stop_server,
     wait_for_server,
 )
 
@@ -132,12 +133,67 @@ def run(binary, root):
             raise SystemExit(f"lifecycle checks failed: {error}\n{log.read().decode(errors='replace')}") from error
 
 
+def gzip_payload(port, path, status, tagged, fields):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=NETWORK_TIMEOUT)
+    try:
+        connection.request("GET", path, headers={"Accept-Encoding": "gzip", **fields})
+        with connection.getresponse() as response:
+            assert response.status == status
+            assert response.getheader("Content-Encoding") == "gzip"
+            assert response.chunked
+            encoded = response.read()
+            assert response.getheader("ETag") == (etag(encoded) if tagged else None)
+            decoder = zlib.decompressobj(31)
+            decoded = decoder.decompress(encoded)
+            assert decoder.eof and not decoder.unused_data, (path, status, len(decoded))
+            return decoded, response.headers.get_boundary(), encoded
+    finally:
+        connection.close()
+
+
+def check_gzip(binary, root):
+    source = b"abcdefgh" * 16384 + random.Random(7).randbytes(6 * 1024 * 1024) + b"z" * 131089
+    (root / "page.txt").write_bytes(source)
+    first = None
+    for code, options, tagged in [
+        (404, ["--disable-etag"], False),
+        (200, ["--etag-max-size", "8M"], True),
+        (200, ["--etag-max-size", "4K"], False),
+    ]:
+        port = free_port()
+        process = subprocess.Popen(
+            [binary, "-p", str(port), "--gzip", "--custom-404", "page.txt", "--custom-404-code", str(code), *options],
+            cwd=root, env=environment(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            wait_for_server(process, port)
+            decoded, _, encoded = gzip_payload(port, "/page.txt", 200, tagged, {})
+            assert decoded == source
+            if first is None:
+                first = encoded
+            assert encoded == first
+
+            fields = {"Range": "bytes=100-900,140000-300000"}
+            decoded, boundary, _ = gzip_payload(port, "/missing", code, tagged, fields)
+            marker = b"--" + boundary.encode()
+            expected = b"".join(
+                marker + f"\r\nContent-Range: bytes {lo}-{hi}/{len(source)}\r\n".encode()
+                + b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + source[lo:hi + 1] + b"\r\n"
+                for lo, hi in [(100, 900), (140000, 300000)]
+            ) + marker + b"--\r\n"
+            assert decoded == expected
+        finally:
+            stop_server(process)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check concurrent clients and graceful shutdown over HTTP.")
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="http-server-lifecycle-") as root:
         run(args.binary.resolve(), Path(root))
+        check_gzip(args.binary.resolve(), Path(root))
     print("Lifecycle checks passed")
 
 

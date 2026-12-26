@@ -147,7 +147,8 @@ test "a blocked file read discards both multipart prefix and partial data" {
     provide { std.sys.Host, BlockedRead } {
         let response = transfer()
         response.files.push_linear(std.os.from_raw(99))
-        response.sections = [Section { start: 0, length: 8, prefix: "--part" }]
+        response.sections = [Section { start: 0, length: 8 }]
+        response.parts = Multipart { boundary: "part", kind: "text/plain", size: 8 }
         assert (try prepare_section(mut response)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
         assert response.tx.is_empty() && response.offset == 0
         let Transfer { files, .. } = move response

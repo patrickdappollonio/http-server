@@ -14,6 +14,7 @@ priv struct Reply {
     parts: Multipart = Multipart {}
     embedded: Vec<u8> = []
     gzip: bool = false
+    stream: GzipStream = GzipStream {}
     file: bool = false
     omit_length: bool = false
 }
