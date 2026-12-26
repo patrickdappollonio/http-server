@@ -1057,6 +1057,12 @@ func TestJWTSignIn(t *testing.T) {
 	zeroExpiry := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": 0, "iat": hourAgo})
 	zeroIssueTime := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": 0})
 	zeroDates := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": 0, "iat": 0})
+	noIssueTime := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour})
+
+	otherKey, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "alice"}).SignedString([]byte("a key this server does not have"))
+	if err != nil {
+		t.Fatalf("failed to sign test token: %v", err)
+	}
 
 	tests := []struct {
 		name        string
@@ -1084,6 +1090,14 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "zero issue time with date checks", target: "/a.txt?token=" + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /a.txt"},
 		{name: "zero expiry and issue time with date checks", target: "/a.txt", header: "Authorization: Bearer " + zeroDates, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /a.txt"},
 		{name: "zero expiry and issue time without date checks", target: "/a.txt?token=" + zeroDates, wantStatus: 200},
+
+		{name: "token signed with another key, copied into the path", target: "/" + otherKey + "/a.txt?token=" + otherKey, wantStatus: 401, wantWarning: `error parsing token for URL "/REDACTED/a.txt": `},
+		{name: "expired token copied into the path", target: "/" + expired + "/a.txt?token=" + expired, timed: true, wantStatus: 401, wantWarning: `error parsing token for URL "/REDACTED/a.txt": `},
+		{name: "token issued later copied into the path", target: "/" + issuedLater + "/a.txt?token=" + issuedLater, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: token issued in the future for url: /REDACTED/a.txt"},
+		{name: "token without expiry copied into the path", target: "/" + noExpiry + "/a.txt?token=" + noExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'exp' claim for url: /REDACTED/a.txt"},
+		{name: "token without issue time copied into the path", target: "/" + noIssueTime + "/a.txt?token=" + noIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'iat' claim for url: /REDACTED/a.txt"},
+		{name: "zero expiry copied into the path", target: "/" + zeroExpiry + "/a.txt?token=" + zeroExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /REDACTED/a.txt"},
+		{name: "zero issue time in the Authorization header, copied into the path encoded", target: "/" + percentEncode(zeroIssueTime) + "/a.txt", header: "Authorization: Bearer " + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /REDACTED/a.txt"},
 	}
 
 	for _, tt := range tests {
