@@ -1,6 +1,18 @@
 namespace fileserver
 
+priv const BODY_LIMIT: u64 = 256 * 1024
+priv const BODY_TIMEOUT: u64 = 10_000_000_000
+
+priv struct RequestBody {
+    request: Option<Request> = .None
+    head_bytes: u64 = 0
+    remaining: u64 = 0
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    wire: u64 = 0
+}
+
 priv linear struct Client {
+    body: RequestBody = RequestBody {}
     socket: std.os.Fd
     token: std.sys.Token
     rx: std.bytes.Bytes
@@ -25,6 +37,8 @@ priv struct Waiting {
 priv linear struct Clients {
     peers: Vec<Client>
     indices: Map<u64, u64>
+    next_check: u64 = 0
+    monitored: u64 = 0
     busy: u64 = 0
     waiting: std.VecDeque<Waiting> = std.VecDeque.new()
     queued_bytes: u64 = 0
@@ -33,7 +47,8 @@ priv linear struct Clients {
 }
 
 priv fn add_client(mut clients: Clients, move client: Client) {
-    clients.buffered_bytes += client.response.tx.cap()
+    if client.body.request.is_some() || !client.registered { clients.monitored += 1 }
+    clients.buffered_bytes += client.response.tx.cap() + client.body.head_bytes
     clients.indices.insert(client.token.raw, clients.peers.len_linear())
     clients.peers.push_linear(move client)
 }
@@ -41,7 +56,8 @@ priv fn add_client(mut clients: Clients, move client: Client) {
 priv fn take_client(mut clients: Clients, token: u64) -> Client fails { NotFound } {
     let i = clients.indices.get(token)?
     let client = clients.peers.swap_remove(i)?
-    clients.buffered_bytes -= client.response.tx.cap()
+    if client.body.request.is_some() || !client.registered { clients.monitored -= 1 }
+    clients.buffered_bytes -= client.response.tx.cap() + client.body.head_bytes
     let _ = clients.indices.remove(token)
     if i < clients.peers.len_linear() {
         clients.indices.insert(clients.peers.view_linear()[i].token.raw, i)
@@ -122,33 +138,108 @@ priv fn schedule(jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: 
     }
 }
 
+priv enum DrainResult { More, Complete, Invalid, Oversized }
+
+priv fn drain_body(mut body: RequestBody, mut rx: std.bytes.Bytes) -> DrainResult {
+    if body.remaining > 0 {
+        if body.remaining > BODY_LIMIT { return .Oversized }
+        let n = std.num.min(body.remaining, rx.len())
+        body.remaining -= n
+        rx.consume(n)
+        return if body.remaining == 0 { .Complete } else { .More }
+    }
+    let data = std.bytes.Bytes.new()
+    let n = body.decoder.feed_bounded(rx.view_of(), mut data, BODY_LIMIT - body.wire) catch {
+        http.BadReply { .. } => return .Invalid,
+        http.BodyTooLarge { .. } => return .Oversized,
+    }
+    rx.consume(n)
+    body.wire += n
+    if body.wire > BODY_LIMIT { return .Oversized }
+    if body.decoder.is_done() { return .Complete }
+    .More
+}
+
+priv fn rejected_request(rx: [u8], limit: u64) -> Request {
+    let end = std.num.min(rx.len, limit)
+    let line = 0u64
+    while line < end && rx[line] != '\r' && rx[line] != '\n' { line += 1 }
+    let start = 0u64
+    let method = http.parse_method(rx, line, mut start) ?? .Get
+    let legacy = line + 1 < end && rx[line] == '\r' && rx[line + 1] == '\n' &&
+        std.bytes.ends_with(rx[0..line], " HTTP/1.0")
+    Request {
+        method: http.method_name(method)
+        proto: if legacy { "HTTP/1.0" } else { "HTTP/1.1" }
+    }
+}
+
 priv fn prepare_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let limits = http.ConnLimits { max_head: 1048576, max_headers: 16384 }
-    match http.next_head(client.rx.view_of(), mut client.scan, limits) {
-        .More => return,
-        .Refused { status, .. } => {
-            if status == 501 { reject(mut client, mut clients.rejection, Request {}, 405, "unsupported method") }
-            else { reject(mut client, mut clients.rejection, Request {}, status.to_u64(), "invalid header") }
-        },
-        .Whole { head, end } => {
-            let .Some(r) = read_request(client.rx.view_of(), head) else {
-                reject(mut client, mut clients.rejection, Request {}, 400, "invalid request target")
+    let expect = false
+    if client.body.request.is_none() {
+        let limits = http.ConnLimits { max_head: 1048576, max_headers: 16384 }
+        match http.next_head(client.rx.view_of(), mut client.scan, limits) {
+            .More => return,
+            .Refused { status, .. } => {
+                let invalid = rejected_request(client.rx.view_of(), limits.max_head)
+                if status == 501 { reject(mut client, mut clients.rejection, invalid, 405, "unsupported method") }
+                else { reject(mut client, mut clients.rejection, invalid, status.to_u64(), "invalid header") }
                 return
-            }
-            client.rx.consume(end)
-            client.scan = 0
-            client.response.close = !head.keep_alive || head.chunked || head.content_length > 0
-            client.response.started = std.sys.Clock.now()
-            if r.path == "${c.prefix}_/health" {
-                prepare_response(c, rules, r, mut client.response)
-            } else if clients.waiting.len() >= MAX_WAITING || clients.queued_bytes + end > MAX_QUEUED_BYTES ||
-                clients.buffered_bytes >= MAX_BUFFERED_BYTES {
-                reject(mut client, mut clients.rejection, r, 503, "worker queue full")
-            } else {
-                schedule(jobs, mut clients, mut client, .Some(move r), end)
-            }
+            },
+            .Whole { head, end } => {
+                let .Some(r) = read_request(client.rx.view_of(), head) else {
+                    let invalid = Request {
+                        method: http.method_name(head.method)
+                        proto: if head.minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
+                    }
+                    reject(mut client, mut clients.rejection, invalid, 400, "invalid request target")
+                    return
+                }
+                client.rx.consume(end)
+                client.scan = 0
+                client.response.close = !head.keep_alive
+                client.response.started = std.sys.Clock.now()
+                if (head.chunked || head.content_length > 0) && clients.buffered_bytes + end > MAX_BUFFERED_BYTES {
+                    reject(mut client, mut clients.rejection, r, 503, "request buffers full")
+                    return
+                }
+                client.body = RequestBody { request: .Some(move r), head_bytes: end, remaining: head.content_length }
+                expect = head.expect_continue && head.minor == 1
+                if !head.chunked && head.content_length == 0 {
+                    dispatch_request(c, rules, jobs, mut clients, mut client)
+                    return
+                }
+            },
+        }
+    }
+    match drain_body(mut client.body, mut client.rx) {
+        .More => {
+            if expect { client.response.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+            return
         },
+        .Invalid => {
+            let body = std.mem.replace(mut client.body, RequestBody {})
+            if body.request is .Some(r) { reject(mut client, mut clients.rejection, r, 400, "invalid request body") }
+            return
+        },
+        .Oversized => client.response.close = true,
+        .Complete => (),
+    }
+    dispatch_request(c, rules, jobs, mut clients, mut client)
+}
+
+priv fn dispatch_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let body = std.mem.replace(mut client.body, RequestBody {})
+    let .Some(r) = body.request else { return }
+    if r.path == "${c.prefix}_/health" {
+        prepare_response(c, rules, r, mut client.response)
+    } else if clients.waiting.len() >= MAX_WAITING || clients.queued_bytes + body.head_bytes > MAX_QUEUED_BYTES ||
+        clients.buffered_bytes >= MAX_BUFFERED_BYTES {
+        reject(mut client, mut clients.rejection, r, 503, "worker queue full")
+    } else {
+        schedule(jobs, mut clients, mut client, .Some(move r), body.head_bytes)
     }
 }
 
@@ -175,6 +266,11 @@ priv fn advance_client(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>,
         }
         sent_bytes(mut client.response, n)
         if client.response.sent < client.response.tx.len() { return true }
+        if client.body.request.is_some() {
+            client.response.tx.clear()
+            client.response.sent = 0
+            return !draining
+        }
         if client.response.current < client.response.sections.len() {
             client.response.sent = 0
             client.response.tx = std.bytes.Bytes.new()
@@ -193,6 +289,7 @@ priv fn advance_client(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>,
 }
 
 priv fn arm_client(mut poller: std.sys.Poller, client: Client) -> bool needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let sent = if client.pending { client.body_sent } else { client.response.size }
     let fd = client.socket.borrow()
     let interest = if client.pending && !(std.os.target() is .Windows) {
         std.sys.Interest.of(.Readable).with(.Edge)
@@ -200,14 +297,14 @@ priv fn arm_client(mut poller: std.sys.Poller, client: Client) -> bool needs { s
     if client.registered {
         std.sys.Poll.modify_fd(mut poller, fd, client.token, interest) catch {
             std.sys.IoError { kind, .. } => {
-                log_line("[ERROR] modify client registration: ${kind.message()} after ${client.response.size} bytes")
+                log_line("[ERROR] modify client registration: ${kind.message()} after $sent bytes")
                 return false
             },
         }
     } else {
         std.sys.Poll.register_fd(mut poller, fd, client.token, interest) catch {
             std.sys.IoError { kind, .. } => {
-                log_line("[ERROR] register client response: ${kind.message()} after ${client.response.size} bytes")
+                log_line("[ERROR] register client response: ${kind.message()} after $sent bytes")
                 return false
             },
         }
@@ -226,17 +323,38 @@ priv fn retain_client(mut poller: std.sys.Poller, mut clients: Clients, move cli
     }
 }
 
+priv fn pending_error(client: Client, error: bool) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let code = std.os.get_option(client.socket, std.os.SOL_SOCKET, std.os.SO_ERROR) catch {
+        std.os.Errno { code } => code,
+    }
+    if !error && code == 0 { return false }
+    let kind = if code == 0 { "poll error" } else { std.sys.io_of(code, "").kind.message() }
+    log_line("[ERROR] pending transfer: $kind after ${client.body_sent} bytes")
+    true
+}
+
+priv fn check_clients(mut poller: std.sys.Poller, mut clients: Clients, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if clients.monitored == 0 || now < clients.next_check { return }
+    clients.next_check = now + 50_000_000
+    let i = clients.peers.len_linear()
+    while i > 0 {
+        i -= 1
+        let peer = clients.peers.view_linear()[i]
+        if peer.body.request.is_some() && now >= peer.response.started + BODY_TIMEOUT {
+            log_line("[ERROR] receive request body: timed out")
+        } else if peer.registered || !pending_error(peer, false) { continue }
+        let client = take_client(mut clients, peer.token.raw) ?? continue
+        retain_client(mut poller, mut clients, move client, false)
+    }
+}
+
 priv fn handle_event(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, event: std.sys.PollEvent, draining: bool,
     mut poller: std.sys.Poller, mut clients: Clients)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let client = take_client(mut clients, event.token.raw) ?? return
     if client.pending {
-        let code = std.os.get_option(client.socket, std.os.SOL_SOCKET, std.os.SO_ERROR) catch {
-            std.os.Errno { code } => code,
-        }
-        if event.error || code != 0 {
-            let kind = if code == 0 { "poll error" } else { std.sys.io_of(code, "").kind.message() }
-            log_line("[ERROR] pending transfer: $kind after ${client.body_sent} bytes")
+        if pending_error(client, event.error) {
             retain_client(mut poller, mut clients, move client, false)
         } else if !(std.os.target() is .Windows) {
             add_client(mut clients, move client)
@@ -254,7 +372,7 @@ priv fn handle_event(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, e
             }
             std.sys.Poll.deregister_fd(mut poller, client.socket.borrow()) catch {
                 std.sys.IoError { kind, .. } => {
-                    log_line("[ERROR] suspend client registration: ${kind.message()}")
+                    log_line("[ERROR] suspend client registration: ${kind.message()} after ${client.body_sent} bytes")
                     retain_client(mut poller, mut clients, move client, false)
                     return
                 },
@@ -431,6 +549,7 @@ priv fn accept_connections(c: Config, rules: Vec<Rule>, signals: std.sys.SignalW
                 handle_event(c, rules, jobs, event, false, mut poller, mut clients)
             }
         }
+        check_clients(mut poller, mut clients, std.sys.Clock.now())
         receive_results(jobs, results, mut poller, mut clients)
     }
     for i in 0..listeners.len() {
@@ -477,6 +596,7 @@ priv fn run_loop(c: Config, rules: Vec<Rule>, signals: std.sys.SignalWatcher, jo
                 handle_event(c, rules, jobs, event, true, mut poller, mut clients)
             }
         }
+        check_clients(mut poller, mut clients, std.sys.Clock.now())
         receive_results(jobs, results, mut poller, mut clients)
     }
     0
