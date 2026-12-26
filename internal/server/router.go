@@ -26,7 +26,7 @@ func (s *Server) router() http.Handler {
 	r.Use(middlewares.VerbsAllowed("GET", "HEAD"))
 
 	// Disable access to specific files
-	r.Use(middlewares.DisableAccessToFile(s.isFiltered, http.StatusNotFound))
+	r.Use(middlewares.DisableAccessToFile(s.PathPrefix, s.isFiltered, http.StatusNotFound))
 
 	// Enable basic authentication if needed
 	basicAuth := func(next http.Handler) http.Handler { return next }

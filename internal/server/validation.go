@@ -41,6 +41,11 @@ func (s *Server) Validate() error {
 		return fld.Tag.Get("flagName")
 	})
 
+	// Remember the settings file in use before anything re-points its path
+	if info, err := os.Stat(s.SettingsFile); err == nil {
+		s.loadedSettings = info
+	}
+
 	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
 		return errors.New("unable to set custom 404 status code if no custom page was set")
@@ -48,9 +53,13 @@ func (s *Server) Validate() error {
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
-		if _, err := os.Stat(s.CustomNotFoundPage); err != nil {
+		if _, err := s.resolveNotFoundPage(); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("custom not found file %q does not exist", s.CustomNotFoundPage)
+			}
+
+			if errors.Is(err, errNotPublic) {
+				return fmt.Errorf("custom not found file %q must be a regular file other than the configuration or redirections file", s.CustomNotFoundPage)
 			}
 
 			return fmt.Errorf("unable to process custom 404 page at %q: %w", s.CustomNotFoundPage, err)

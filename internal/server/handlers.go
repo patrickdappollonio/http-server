@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -29,10 +30,14 @@ const (
 // showOrRender is the main handler for the server. It will either render the
 // content requested or show a directory listing.
 func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
-	relpath := filepath.Join(s.Path, strings.TrimPrefix(r.URL.Path, s.PathPrefix))
+	name, ok := localName(strings.TrimPrefix(r.URL.Path, s.PathPrefix))
+	if !ok {
+		s.serveNotFound(w, r)
+		return
+	}
 
 	// Generate an absolute path off a relative one
-	currentPath, err := filepath.Abs(relpath)
+	currentPath, err := filepath.Abs(filepath.Join(s.Path, name))
 	if err != nil {
 		fmt.Fprintln(s.LogOutput, "error generating absolute path:", err)
 		httpErrorf(http.StatusInternalServerError, w, "internal error generating full paths -- see application logs for details")
@@ -40,25 +45,13 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stat the current path
-	info, err := os.Stat(currentPath) //nolint:gosec // path is sanitized via filepath.Abs and constrained to the serving root
+	info, err := s.statPublic(name)
 	if err != nil {
 		// If the path doesn't exist, return the 404 error but also print in the log
 		// of the app the full path to the given location
-		if os.IsNotExist(err) {
+		if isMissing(err) {
 			s.printWarningf("attempted to access non-existent path: %s", currentPath)
-
-			// Overwrite custom page if one was set
-			if s.CustomNotFoundPage != "" {
-				// Check if the status code was generated
-				statusCode := s.CustomNotFoundStatusCode
-				if statusCode == 0 {
-					statusCode = http.StatusNotFound
-				}
-
-				s.serveFile(statusCode, s.CustomNotFoundPage, w, r)
-				return
-			}
-			httpErrorf(http.StatusNotFound, w, "404 not found")
+			s.serveNotFound(w, r)
 			return
 		}
 
@@ -85,38 +78,89 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		s.walk(currentPath, w, r)
+		s.walk(name, currentPath, w, r)
 		return
 	}
+
+	f, err := s.openPublic(name)
+	if err != nil {
+		s.serveOpenError(err, currentPath, w, r)
+		return
+	}
+	defer f.Close()
 
 	// If the path is not a directory, then it's a file, so we can render it,
 	// let's check first if it's a markdown file
 	if ext := strings.ToLower(filepath.Ext(currentPath)); ext == ".md" || ext == ".markdown" {
 		// Check FullMarkdownRender first to avoid unnecessary filename extraction
 		if s.FullMarkdownRender {
-			s.serveMarkdown(currentPath, w, r)
+			s.serveMarkdown(f, currentPath, w, r)
 			return
 		}
 
 		// Not rendering all markdown, check if this is an index-like file
 		filename := filepath.Base(currentPath)
 		if slices.Contains(allowedIndexFiles, filename) {
-			s.serveMarkdown(currentPath, w, r)
+			s.serveMarkdown(f, currentPath, w, r)
 			return
 		}
 
 		// If not an index file and FullMarkdownRender is disabled, serve as plain text
-		s.serveFile(0, currentPath, w, r)
+		s.serveFile(0, f, currentPath, w, r)
 		return
 	}
 
-	s.serveFile(0, currentPath, w, r)
+	s.serveFile(0, f, currentPath, w, r)
 }
 
-func (s *Server) serveMarkdown(requestedPath string, w http.ResponseWriter, r *http.Request) {
+// serveNotFound answers with the custom "not found" page, if there is one.
+func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
+	if s.CustomNotFoundPage == "" {
+		httpErrorf(http.StatusNotFound, w, "404 not found")
+		return
+	}
+
+	statusCode := s.CustomNotFoundStatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusNotFound
+	}
+
+	var f *os.File
+	location, err := s.resolveNotFoundPage()
+	if err == nil {
+		f, err = s.openChecked(os.Stat, os.Open, location)
+	}
+	if err != nil {
+		s.printWarningf("unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
+		httpErrorf(http.StatusNotFound, w, "404 not found")
+		return
+	}
+	defer f.Close()
+
+	s.serveFile(statusCode, f, s.CustomNotFoundPage, w, r)
+}
+
+// isMissing returns true for errors that visitors see as "not found".
+func isMissing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPublic)
+}
+
+// serveOpenError answers a request for a file that could not be opened.
+func (s *Server) serveOpenError(err error, location string, w http.ResponseWriter, r *http.Request) {
+	if isMissing(err) {
+		s.printWarningf("attempted to access non-existent path: %s", location)
+		s.serveNotFound(w, r)
+		return
+	}
+
+	s.printWarningf("unable to open %q: %s", location, err)
+	httpErrorf(http.StatusInternalServerError, w, "unable to open file -- see application logs for more information")
+}
+
+func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	if err := s.renderMarkdownFile(requestedPath, &markdownContent); err != nil {
+	if err := s.renderMarkdownFile(f, &markdownContent); err != nil {
 		s.printWarningf("unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
@@ -159,15 +203,23 @@ type FileInfo struct {
 	Path        string `json:"path"`
 }
 
-func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Request) {
+func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Append index.html or index.htm to the path and see if the index
 	// file exists, if so, return it instead
 	for _, index := range []string{"index.html", "index.htm"} {
 		indexPath := filepath.Join(requestedPath, index)
-		if _, err := os.Stat(indexPath); err == nil { //nolint:gosec // index filename is hardcoded, not user-controlled
-			s.serveFile(0, indexPath, w, r)
+		f, err := s.openPublic(filepath.Join(name, index))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			s.serveOpenError(err, indexPath, w, r)
 			return
 		}
+		defer f.Close()
+
+		s.serveFile(0, f, indexPath, w, r)
+		return
 	}
 
 	// Check if directory listing is disabled, if so,
@@ -178,10 +230,10 @@ func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Reque
 	}
 
 	// Open the directory path and read all files
-	dir, err := os.Open(requestedPath) //nolint:gosec // file server: serving user-requested paths is the core purpose
+	dir, err := s.openPublicFolder(name)
 	if err != nil {
 		// If the directory doesn't exist, render an appropriate message
-		if os.IsNotExist(err) {
+		if isMissing(err) {
 			s.printWarningf("attempted to access non-existent path: %s", requestedPath)
 			httpErrorf(http.StatusNotFound, w, "404 not found")
 			return
@@ -193,9 +245,10 @@ func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Read all files in the directory then close the directory
-	list, err := dir.ReadDir(-1)
-	dir.Close()
+	defer dir.Close()
+
+	// Read all files in the directory
+	list, err := fs.ReadDir(dir.FS(), ".")
 
 	// Handle error on readdir call
 	if err != nil {
@@ -207,10 +260,12 @@ func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Reque
 	// Render the directory listing
 	sort.Sort(isort.FoldersFirst(list))
 
+	privateFiles := s.privateFiles()
+
 	// Generate a list of FileInfo objects
 	files := make([]os.FileInfo, 0, len(list))
 	for _, f := range list {
-		fi, err := f.Info()
+		fi, err := dir.Lstat(f.Name())
 		if err != nil {
 			s.printWarningf("unable to stat file %q: %s", f.Name(), err)
 			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
@@ -218,8 +273,16 @@ func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Reque
 		}
 
 		// Check if file starts with config prefix
-		if s.isFiltered(fi.Name()) {
+		if s.isFiltered(fi.Name()) || isAnyOf(fi, privateFiles) {
 			continue
+		}
+
+		// List anything other than plain files and folders only if visitors
+		// can open it, which leaves out links leading outside
+		if !fi.Mode().IsRegular() && !fi.IsDir() {
+			if _, err := s.statPublic(filepath.Join(name, fi.Name())); err != nil {
+				continue
+			}
 		}
 
 		files = append(files, fi)
@@ -255,7 +318,7 @@ func (s *Server) walk(requestedPath string, w http.ResponseWriter, r *http.Reque
 
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	if err := s.findAndGenerateMarkdown(requestedPath, files, &markdownContent); err != nil {
+	if err := s.findAndGenerateMarkdown(name, files, &markdownContent); err != nil {
 		s.printWarningf("unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
@@ -303,20 +366,9 @@ func (s *statusCodeHijacker) WriteHeader(code int) {
 // serveFile serves a file with the appropriate headers, including support
 // for ETag and Last-Modified headers, as well as range requests.
 // If the status code is not 0, the status code provided will be used
-// when serving the file in the given path.
-func (s *Server) serveFile(statusCode int, location string, w http.ResponseWriter, r *http.Request) {
-	f, err := os.Open(location) //nolint:gosec // file server: location is derived from the serving root, not raw user input
-	if err != nil {
-		if os.IsNotExist(err) {
-			httpErrorf(http.StatusNotFound, w, "404 not found")
-			return
-		}
-
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
-
+// when serving the file. The name and type sent come from location, the path
+// the file was requested by.
+func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -379,7 +431,7 @@ func (s *Server) serveFile(statusCode int, location string, w http.ResponseWrite
 	// Check if the caller changed the status code, if not, simply call
 	// the appropriate handler/
 	if statusCode == 0 {
-		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), f)
 		return
 	}
 
@@ -388,7 +440,7 @@ func (s *Server) serveFile(statusCode int, location string, w http.ResponseWrite
 
 	// Call serve content with the hijacked response writer, which won't
 	// be able to overwrite the status code.
-	http.ServeContent(&statusCodeHijacker{ResponseWriter: w}, r, fi.Name(), fi.ModTime(), f)
+	http.ServeContent(&statusCodeHijacker{ResponseWriter: w}, r, filepath.Base(location), fi.ModTime(), f)
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK

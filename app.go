@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -66,7 +67,11 @@ func run() error {
 
 			// Add custom CSS file to skip force download list if specified
 			if srv.CustomCSS != "" {
-				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, srv.CustomCSS)
+				stylesheet, err := filepath.Abs(srv.CustomCSS)
+				if err != nil {
+					return fmt.Errorf("unable to find custom CSS file %q: %w", srv.CustomCSS, err)
+				}
+				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, stylesheet)
 			}
 
 			// Load redirections file if enabled
