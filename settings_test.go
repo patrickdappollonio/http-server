@@ -400,6 +400,55 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a path prefix that swallows the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
 		{"a title that swallows the password flag", []string{"--title", "--password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
 		{"a list that swallows the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, []string{"\"--force-download-extensions\"", "\"--password\""}},
+		{"the short path flag that swallows a flag", []string{"-d", "--gzip"}, []string{"\"--path\"", "\"--gzip\""}},
+		{
+			"a password that swallows the short path flag",
+			[]string{"--username", "bobfake", "--password", "-d", "site-fake"},
+			[]string{"\"--password\"", "\"-d\"", "equals sign"},
+		},
+		{
+			"a password that swallows a short flag and its value",
+			[]string{"--username", "bobfake", "--password", "-p8080"},
+			[]string{"\"--password\"", "\"-p\""},
+		},
+		{
+			"a password that swallows the help flag",
+			[]string{"--username", "bobfake", "--password", "--help"},
+			[]string{"\"--password\"", "\"--help\""},
+		},
+		{
+			"a password that swallows the short help flag",
+			[]string{"--username", "bobfake", "--password", "-h"},
+			[]string{"\"--password\"", "\"-h\""},
+		},
+		{
+			"a password that swallows the version flag",
+			[]string{"--username", "bobfake", "--password", "--version"},
+			[]string{"\"--password\"", "\"--version\""},
+		},
+		{
+			"a password that swallows the short version flag",
+			[]string{"--username", "bobfake", "--password", "-v"},
+			[]string{"\"--password\"", "\"-v\""},
+		},
+		{
+			"a password that swallows a flag before it is given again",
+			[]string{"--username", "bobfake", "--password", "--gzip", "--password", "second-fake"},
+			[]string{"\"--password\"", "\"--gzip\""},
+		},
+		{
+			"a list that swallows a flag the second time it is given",
+			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
+			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
+		},
+		{
+			"a list with a later item that is a flag",
+			[]string{"--force-download-extensions", "jpg,--gzip"},
+			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
+		},
+		{"a title that swallows a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a path prefix that swallows a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
+		{"a title that swallows a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
 	}
 
 	for _, tt := range tests {
@@ -651,6 +700,16 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		s.serving(t)
 
 		if got := s.get(t, "/hello.txt", "bobfake", "--hunter2-fake", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the login, got %d", got.Status)
+		}
+	})
+
+	// Nothing can go missing between a flag and a value joined by an equals sign
+	t.Run("a password after an equals sign may be spelled like a flag", func(t *testing.T) {
+		s := settingsRun{Args: []string{"--username", "bobfake", "--password=--gzip"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "--gzip", ""); got.Status != http.StatusOK {
 			t.Errorf("expected status 200 with the login, got %d", got.Status)
 		}
 	})
