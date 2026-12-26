@@ -2,11 +2,15 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
@@ -175,26 +179,85 @@ var bindingAliases = map[string][]string{
 	"title":      {envVarPrefix + "page_title"},
 }
 
+// reYAMLLine finds the line a YAML parse error points at. The parser
+// quotes the offending text after it, so only the first match is used.
+var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
+
+// readSettingsFile loads the settings file from the working directory
+// into v and returns its absolute path, or an empty path if there is no
+// settings file. A file that exists but cannot be used is an error, and
+// the error never quotes the file's contents.
+func readSettingsFile(v *viper.Viper) (string, error) {
+	// Same names, in the same order, viper itself would try
+	names := make([]string, 0, len(viper.SupportedExts)+1)
+	for _, ext := range viper.SupportedExts {
+		names = append(names, configFilePrefix+"."+ext)
+	}
+	names = append(names, configFilePrefix)
+
+	for _, name := range names {
+		info, err := os.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		path, absErr := filepath.Abs(name)
+		if absErr != nil {
+			path = name
+		}
+
+		if err != nil {
+			return "", fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		}
+
+		// Reading a pipe or a device would wait for data that may never come
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("settings file %q is not a regular file", path)
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		}
+
+		if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+			if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
+				return "", fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
+			}
+
+			return "", fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+		}
+
+		return path, nil
+	}
+
+	return "", nil
+}
+
+// withoutPath drops the operation and path a file system error carries,
+// since callers name the file themselves.
+func withoutPath(err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+
+	return err
+}
+
 // binds the cobra command flags against the viper configuration
 func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	v := viper.New()
 
-	// Attempt to read settings from a config file from multiple
-	// different file types
-	v.SetConfigName(configFilePrefix)
+	// Settings files are always parsed as YAML, whatever their extension
 	v.SetConfigType("yaml")
 
-	// Look for the config file in these locations
-	v.AddConfigPath(".")
-
-	// Try to read the config file from any of the locations
-	if err := v.ReadInConfig(); err != nil {
-		// If the configuration file was not found, it's all good, we ignore
-		// the failure and proceed with the default settings
-		if f := (&viper.ConfigFileNotFoundError{}); errors.As(err, &f) {
-			return fmt.Errorf("unable to read configuration file: %w", err)
-		}
+	settingsFile, err := readSettingsFile(v)
+	if err != nil {
+		return err
 	}
+
+	srv.SettingsFile = settingsFile
 
 	// Anonymous function to potentially log when we bind an
 	// environment variable to a cobra flag
