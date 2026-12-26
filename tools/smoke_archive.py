@@ -1,10 +1,13 @@
 import argparse
 from datetime import datetime, timezone
 import errno
+import html
 import http.client
+import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import struct
 import subprocess
@@ -90,22 +93,63 @@ def check_request(process, address, port):
     raise RuntimeError(f"server exited with status {process.returncode} before responding on {address}")
 
 
+def listing_dates(output, body):
+    if output == "json":
+        return {entry["name"]: entry["mod_time"] for entry in json.loads(body)["files"]}
+    if output == "terminal":
+        return {fields[1]: fields[3] for line in body.splitlines()
+                if (fields := line.split()) and fields[0] == "FILE" and len(fields) == 4}
+    dates = {}
+    for row in body.split("</li>"):
+        name = re.search(r'data-name="([^"]+)"', row)
+        date = re.search(r'<span class="date">([^<]+)</span>', row)
+        if name and date:
+            dates[html.unescape(name[1])] = html.unescape(date[1])
+    return dates
+
+
+def windows_local_time(utc):
+    import ctypes
+
+    system_time = ctypes.c_ushort * 8
+    source = system_time(utc.year, utc.month, 0, utc.day, utc.hour, utc.minute, utc.second, 0)
+    result = system_time()
+    if not ctypes.windll.kernel32.SystemTimeToTzSpecificLocalTimeEx(None, source, result):
+        raise ctypes.WinError()
+    local = datetime(result[0], result[1], result[3], result[4], result[5], result[6])
+    return local.replace(tzinfo=timezone(local - utc.replace(tzinfo=None)))
+
+
+def listing_label(key, date, actual):
+    names = {
+        "UTC": {"+0000": "UTC"},
+        "Eastern Standard Time": {"-0500": "EST", "-0400": "EDT"},
+        "Central Standard Time": {"-0600": "CST", "-0500": "CDT"},
+        "Mountain Standard Time": {"-0700": "MST", "-0600": "MDT"},
+        "Pacific Standard Time": {"-0800": "PST", "-0700": "PDT"},
+        "GMT Standard Time": {"+0000": "GMT", "+0100": "BST"},
+    }
+    offset = date.strftime("%z")
+    if key in names:
+        return names[key][offset]
+    numeric = {"E. South America Standard Time", "Lord Howe Standard Time",
+               "Nepal Standard Time", "Marquesas Standard Time", "Azores Standard Time"}
+    label = actual.rsplit(" ", 1)[-1]
+    if key in numeric or label.startswith(("+", "-")):
+        return offset[:-2] if offset.endswith("00") else offset
+    if not label.isalpha():
+        raise ValueError(f"invalid {key} listing label {label!r}")
+    return label
+
+
 def check_listing_dates(port, stamps):
-    names = ("UTC", "UTC")
+    key = "UTC"
     if os.name == "nt":
         import winreg
 
         path = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as settings:
             key = winreg.QueryValueEx(settings, "TimeZoneKeyName")[0].rstrip("\0")
-        names = {
-            "UTC": ("UTC", "UTC"),
-            "Eastern Standard Time": ("EST", "EDT"),
-            "Central Standard Time": ("CST", "CDT"),
-            "Mountain Standard Time": ("MST", "MDT"),
-            "Pacific Standard Time": ("PST", "PDT"),
-            "GMT Standard Time": ("GMT", "BST"),
-        }.get(key)
     for output in ("html", "json", "terminal"):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
         try:
@@ -116,26 +160,27 @@ def check_listing_dates(port, stamps):
                     raise ValueError(f"{output} listing returned HTTP {response.status}")
         finally:
             connection.close()
-        for stamp in stamps:
+        dates = listing_dates(output, body)
+        for filename, stamp in stamps.items():
+            actual = dates.get(filename, "")
             date = datetime.fromtimestamp(stamp, timezone.utc)
             if os.name == "nt":
-                date = date.astimezone()
+                date = windows_local_time(date)
             if output == "html":
                 hour = date.hour % 12 or 12
                 expected = f"{date:%b} {date.day}, {date.year} {hour}:{date:%M}{date.strftime('%p').lower()} "
-                if names:
-                    expected += names[time.localtime(stamp).tm_isdst > 0]
+                expected += listing_label(key, date, actual)
             else:
                 expected = date.isoformat().replace("+00:00", "Z")
-            if expected not in body:
-                raise ValueError(f"{output} listing missing {expected!r}")
+            if actual != expected:
+                raise ValueError(f"{output} {filename} expected {expected!r}, got {actual!r}")
 
 
 def check_server(binary, root):
     site = root / "site"
     site.mkdir()
-    stamps = (1704067200, 1719792000)
-    for filename, stamp in zip(("probe.txt", "summer.txt"), stamps):
+    stamps = {"probe.txt": 1704067200, "summer.txt": 1719792000, "historic.txt": 1514808000}
+    for filename, stamp in stamps.items():
         path = site / filename
         path.write_bytes(PAYLOAD)
         os.utime(path, (stamp, stamp))

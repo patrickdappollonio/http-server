@@ -10,10 +10,20 @@ test "Windows listing abbreviations distinguish zone identities and per-file sea
     let lord_howe = zone_bias(WindowsYear { bias: -630, daylight_bias: -30 })
     assert windows_abbreviation("Lord Howe Standard Time", lord_howe, 37800) == "+1030"
     assert windows_abbreviation("Lord Howe Standard Time", lord_howe, 39600) == "+11"
+    assert windows_abbreviation("Marquesas Standard Time", ZoneBias { standard: -34200 }, -34200) == "-0930"
+    assert windows_abbreviation("Nepal Standard Time", ZoneBias { standard: 20700 }, 20700) == "+0545"
+    assert windows_abbreviation("Azores Standard Time", ZoneBias { standard: -3600 }, 0) == "+00"
     assert windows_abbreviation("GMT Standard Time", zone_bias(WindowsYear { daylight_bias: -60 }), 0) == "GMT"
 }
 
 test "Windows listing dates use the effective local year across changes in base bias" {
+    let sao_paulo = ListingZone {
+        key: "E. South America Standard Time",
+        first: 2018,
+        years: [zone_bias(WindowsYear { bias: 180, daylight_bias: -60 })],
+    }
+    assert zone_abbreviation(sao_paulo, 2018, -7200) == "-02"
+    assert zone_abbreviation(sao_paulo, 2018, -10800) == "-03"
     let zone = ListingZone {
         key: "Eastern Standard Time",
         first: 2023,
