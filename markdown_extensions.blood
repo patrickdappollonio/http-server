@@ -33,13 +33,18 @@ priv struct MdDescription {
     priv indent: u64
 }
 
-priv fn md_description_blocks(mut doc: MdDocument, mut parser: md.Inlines, source: str, span: md.Span, description: MdDescription) -> bool {
+priv fn md_description_blocks(mut doc: MdDocument, mut parser: md.Inlines, source: str, span: md.Span, description: MdDescription, quote_depth: u64, paragraph: bool) -> bool {
     let end = span.end
     if end < source.len() && source.byte(end) == '\r' { end += 1 }
     if end < source.len() && source.byte(end) == '\n' { end += 1 }
     let body = ""
     let offset = span.start
     while offset < end {
+        let lazy = paragraph && offset > span.start
+        if quote_depth > 0 {
+            let (prefix, depth) = md_quote_prefix(source[offset..end])
+            if depth == quote_depth { offset += prefix }
+        }
         let width: u64 = 0
         while offset < end && width < description.indent {
             if source.byte(offset) == ' ' { width += 1 }
@@ -47,7 +52,7 @@ priv fn md_description_blocks(mut doc: MdDocument, mut parser: md.Inlines, sourc
             else { break }
             offset += 1
         }
-        if width < description.indent && offset < end && !(source.byte(offset) is '\n' | '\r') { return false }
+        if !lazy && width < description.indent && offset < end && !(source.byte(offset) is '\n' | '\r') { return false }
         while width > description.indent {
             body.push(" ")
             width -= 1

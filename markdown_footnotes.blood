@@ -15,16 +15,27 @@ priv fn md_quote_prefix(line: str) -> (u64, u64) {
         while marker < line.len() && marker - cursor < 3 && line.byte(marker) == ' ' { marker += 1 }
         if marker == line.len() || line.byte(marker) != '>' { break }
         cursor = marker + 1
-        if cursor < line.len() && line.byte(cursor) == ' ' { cursor += 1 }
+        if cursor < line.len() && line.byte(cursor) is ' ' | '\t' { cursor += 1 }
         depth += 1
     }
     (cursor, depth)
 }
 
+priv fn md_note_marker(line: str) -> Option<u64> {
+    if !line.starts_with("[^") { return .None }
+    let close = line.find("]") ?? { return .None }
+    if close <= 2 || close + 1 >= line.len() || line.byte(close + 1) != ':' { return .None }
+    .Some(close)
+}
+
 priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
+    let interrupts = Set.new<u64>()
     let skip: Vec<md.Span> = []
     md.parse_events(source, .Gfm) { batch, mut _ =>
         for i in 0..batch.events.len {
+            if batch.events[i] is .Item { .. } | .Heading { .. } | .Rule | .Raw { .. } | .Code { .. } | .Table { .. } {
+                let _ = interrupts.insert(batch.sources[i].start)
+            }
             if batch.events[i] is .Code { .. } | .Raw { .. } {
                 skip.push(batch.sources[i])
             }
@@ -43,9 +54,8 @@ priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
         offset += lines[i].len() + 1
         let current = i
         i += 1
-        if protected || !line.starts_with("[^") { continue }
-        let close = line.find("]:") ?? { continue }
-        if close <= 2 || (line.find("]") ?? line.len()) != close { continue }
+        if protected { continue }
+        let close = md_note_marker(line) ?? { continue }
         let key = line[2..close].clone()
         let body = line[close + 2..line.len()].clone()
         if i < lines.len() { body.push("\n") }
@@ -65,7 +75,10 @@ priv fn md_collect_notes(mut notes: MdFootnotes, source: str) -> str {
                 else { break }
                 margin += 1
             }
-            if !empty && (indent == 0 || (blank && indent < 4)) { break }
+            if !empty && indent < 4 {
+                if blank || interrupts.contains(offset + quote_end + margin) ||
+                    md_note_marker(next[margin..next.len()]).is_some() { break }
+            }
             offset += lines[i].len() + 1
             if empty {
                 blank = true

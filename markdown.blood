@@ -222,7 +222,7 @@ priv fn md_batch(mut doc: MdDocument, mut parser: md.Inlines, batch: md.Batch, s
             if events[i] is .Para { .. } {
                 while start > 0 && !(source.byte(start - 1) is '\n' | '\r') { start -= 1 }
             }
-            if md_description_blocks(mut doc, mut parser, source, md.Span { start, end: span.end }, description) { continue }
+            if md_description_blocks(mut doc, mut parser, source, md.Span { start, end: span.end }, description, quotes.len(), events[i] is .Para { .. }) { continue }
         }
         md_close_description(mut doc)
         if !(events[i] is .Para { .. }) { md_close_definitions(mut doc) }

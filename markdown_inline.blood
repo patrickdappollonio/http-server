@@ -60,6 +60,16 @@ priv fn md_locate(mut state: MdInline, source: [u8], text: [u8]) -> u64 {
     at
 }
 
+priv fn md_entity_width(raw: [u8]) -> u64 {
+    let width: u64 = 0
+    md.parse_events("x", .CommonMark) { _, mut parser =>
+        parser.parse(raw) { event =>
+            if event is .Text { text } { width += text.len }
+        }
+    }
+    width
+}
+
 priv fn md_skip_text(mut state: MdInline, source: [u8], text: str) {
     let at = state.cursor
     let i: u64 = 0
@@ -85,9 +95,14 @@ priv fn md_skip_text(mut state: MdInline, source: [u8], text: str) {
             while end < limit && std.text.is_ascii_alnum(source[end]) { end += 1 }
             if end < limit && end > name && source[end] == ';' &&
                !std.bytes.starts_with(bytes[i..bytes.len], source[at..end + 1]) {
-                at = end + 1
+                let first = i
                 i += 1
                 while i < bytes.len && bytes[i] & 192 == 128 { i += 1 }
+                if i < bytes.len && (end + 1 == source.len || bytes[i] != source[end + 1]) {
+                    let width = md_entity_width(source[at..end + 1])
+                    i = first + std.num.min(width, bytes.len - first)
+                }
+                at = end + 1
                 continue
             }
         }
@@ -169,27 +184,28 @@ priv fn md_skip_link_target(mut state: MdInline, source: [u8]) {
     }
 }
 
-priv fn md_angle_link(mut state: MdInline, source: [u8], text: [u8]) -> bool {
+priv fn md_angle_link(mut state: MdInline, source: [u8], text: [u8]) -> Option<md.Span> {
     let at = state.cursor
     if at < source.len && source[at] == '<' {
         let end = std.bytes.find_byte(source, at + 1, source.len, '>')
         if end < source.len && md.is_angle_autolink(source[at + 1..end]) {
             state.cursor = end + 1
-            return true
+            return .Some(md.Span { start: at + 1, end })
         }
     }
     let start = md_locate(mut state, source, text)
     if start > at && start < source.len && source[start - 1] == '<' {
         if state.cursor < source.len && source[state.cursor] == '>' { state.cursor += 1 }
-        return true
+        return .Some(md.Span { start, end: start + text.len })
     }
-    false
+    .None
 }
 
 priv fn md_auto_length(text: [u8], kind: md.AutoKind) -> u64 {
     if kind is .Address { return 0 }
     if kind is .Email { return text.len }
-    if kind is .Uri && !std.bytes.starts_with(text, b"http://") && !std.bytes.starts_with(text, b"https://") { return 0 }
+    if kind is .Uri && !std.bytes.starts_with(text, b"http://") && !std.bytes.starts_with(text, b"https://") &&
+       !std.bytes.starts_with(text, b"ftp://") { return 0 }
     let start = if kind is .Www { 0 } else {
         let sep = std.bytes.find(text, 0, text.len, b"://")
         if sep == text.len { return text.len }
@@ -254,7 +270,8 @@ priv fn md_inline_event(mut doc: MdDocument, mut state: MdInline, ev: md.Inline,
         },
         .Autolink { kind, text, .. } => {
             let angle = md_angle_link(mut state, source, text)
-            let len = if alt { 0 } else if angle || state.banner { text.len } else { md_auto_length(text, kind) }
+            let text = if angle is .Some(span) && !state.banner { span.slice(source) } else { text }
+            let len = if alt { 0 } else if angle.is_some() || state.banner { text.len } else { md_auto_length(text, kind) }
             if len > 0 {
                 let label = std.text.from_utf8_lossy(text[0..len])
                 let prefix = match kind {

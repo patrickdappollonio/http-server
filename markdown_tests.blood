@@ -117,6 +117,9 @@ test "quoted footnote definitions preserve their quote and backlinks" {
     let html = markdown_html("> Note[^id] inside a quote.\n>\n> [^id]: Source text for the footnote.\n\nNormal paragraph.\n", "/")?
     assert html.starts_with("<blockquote>\n<p>Note<sup id=\"fnref:1\"><a href=\"#fn:1\" class=\"footnote-ref\" role=\"doc-noteref\">1</a></sup> inside a quote.</p>\n</blockquote>\n<p>Normal paragraph.</p>\n")
     assert html.contains("<li id=\"fn:1\">\n<p>Source text for the footnote.&#160;<a href=\"#fnref:1\"")
+    let nested = markdown_html(">\t> Cited[^a].\n>\t>\n>\t> [^a]: note\n", "/")?
+    assert nested.starts_with("<blockquote>\n<blockquote>\n<p>Cited<sup id=\"fnref:1\">")
+    assert nested.contains("</blockquote>\n</blockquote>\n<div class=\"footnotes\"")
 }
 
 test "repeated inline literals use the source position of their own event" {
@@ -126,6 +129,10 @@ test "repeated inline literals use the source position of their own event" {
     let repeated = markdown_html("**bold** &amp; `` [^a]\n repeated ``  \n<span title='[^a]'>raw</span> [link](https://example.test/[^a]) \\[^a] [^a]\n\n[^a]: note", "/")?
     assert repeated.starts_with("<p><strong>bold</strong> &amp; <code>[^a] repeated</code><br>\n<span title='[^a]'>raw</span> <a href=\"https://example.test/%5B%5Ea%5D\">link</a> [^a] <sup id=\"fnref:1\">")
     assert !repeated.contains("fnref1:1")
+    let entity = markdown_html("&NotEqualTilde; intact [^a]\n\n[^a]: note", "/")?
+    assert entity.starts_with("<p>≂̸ intact <sup id=\"fnref:1\">")
+    let angle = markdown_html("<http://example.test/a&amp;b> [^a]\n\n[^a]: note", "/")?
+    assert angle.starts_with("<p><a href=\"http://example.test/a&amp;amp;b\">http://example.test/a&amp;amp;b</a> <sup id=\"fnref:1\">")
 }
 
 test "lightly indented lines continue the footnote paragraph" {
@@ -133,11 +140,19 @@ test "lightly indented lines continue the footnote paragraph" {
     assert !html.contains("<p>y</p>")
     assert html.contains("<p>Outside.</p>\n<div class=\"footnotes\"")
     assert html.contains("<li id=\"fn:1\">\n<p>x\ny</p>\n<p>A separate paragraph.&#160;")
+    let adjacent = markdown_html("Cited[^a] and [^b].\n\n[^a]: First\nSecond\n [^b]: other\n  - extra\n", "/")?
+    assert adjacent.contains("<p>First\nSecond&#160;")
+    assert adjacent.contains("<li id=\"fn:2\">\n<p>other&#160;")
+    assert adjacent.contains("<ul>\n<li>extra</li>\n</ul>\n<div class=\"footnotes\"")
 }
 
 test "an indented paragraph stays inside its open definition" {
     let html = markdown_html("Term\n: First line\n  Second line\n\n  Extra paragraph\n\n: Next definition\n", "/")?
     assert html == "<dl>\n<dt>Term</dt>\n<dd>First line\nSecond line\n<p>Extra paragraph</p>\n</dd>\n<dd>\n<p>Next definition</p>\n</dd>\n</dl>\n"
+    let quoted = markdown_html("> Term\n> : First\n>\n>   Second\n>\n> : Next\n", "/")?
+    assert quoted == "<blockquote>\n<dl>\n<dt>Term</dt>\n<dd>First\n<p>Second</p>\n</dd>\n<dd>\n<p>Next</p>\n</dd>\n</dl>\n</blockquote>\n"
+    let lazy = markdown_html("Term\n: First\n\n  Second\nThird\n", "/")?
+    assert lazy == "<dl>\n<dt>Term</dt>\n<dd>First\n<p>Second\nThird</p>\n</dd>\n</dl>\n"
 }
 
 test "an admonition inside an open quote keeps its inner blockquote" {
@@ -149,4 +164,6 @@ test "an admonition inside an open quote keeps its inner blockquote" {
 test "bare HTTP links require lowercase schemes" {
     let html = markdown_html("HTTP://example.com. HTTPS://example.com. WWW.example.com. hTtPs://example.com. <HTTP://example.com> [explicit](HTTPS://example.com).", "/")?
     assert html == "<p>HTTP://example.com. HTTPS://example.com. WWW.example.com. hTtPs://example.com. <a href=\"HTTP://example.com\">HTTP://example.com</a> <a href=\"HTTPS://example.com\">explicit</a>.</p>\n"
+    let ftp = markdown_html("ftp://example.test FTP://example.test", "/")?
+    assert ftp == "<p><a href=\"ftp://example.test\">ftp://example.test</a> FTP://example.test</p>\n"
 }
