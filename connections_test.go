@@ -122,6 +122,23 @@ func TestUnfinishedHeadersAreClosedByDefault(t *testing.T) {
 	wantDisconnected(t, conn, 15*time.Second)
 }
 
+// Some load balancers reuse a connection that has been idle for up to 10
+// minutes, and their visitors get an error if the program closed it first.
+func TestConnectionsIdleForTenMinutesCanBeReused(t *testing.T) {
+	// A minute of the idle limit lasts a second in this build.
+	bin := loggingBuildWithInit(t, "idleTimeout /= 60")
+	p := loggingStartBuilt(t, bin, io.Discard, io.Discard)
+
+	reused := visitorConnect(t, p)
+	visitorSend(t, reused, visitorRequest, 1)
+	abandoned := visitorConnect(t, p)
+	visitorSend(t, abandoned, visitorRequest, 1)
+
+	time.Sleep(10 * time.Second)
+	visitorSend(t, reused, visitorRequest, 1)
+	wantDisconnected(t, abandoned, 5*time.Second)
+}
+
 func TestUnfinishedBodiesDoNotHoldAConnection(t *testing.T) {
 	bin := loggingBuildWithInit(t, fmt.Sprintf(
 		"requestTimeout, idleTimeout = %d, %d", time.Second, time.Minute))
