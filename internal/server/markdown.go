@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/mdrendering"
@@ -22,21 +22,12 @@ import (
 // in the directory listing page.
 var allowedIndexFiles = []string{"README.md", "README.markdown", "readme.md", "readme.markdown", "index.md", "index.markdown"}
 
-// renderMarkdownFile renders a markdown file from a given location
-func (s *Server) renderMarkdownFile(location string, v *bytes.Buffer) error {
-	// Generate a full path then open the file
-	f, err := os.Open(location) //nolint:gosec // file server: location is constructed from the serving root directory
-	if err != nil {
-		return fmt.Errorf("unable to open markdown file %q: %w", location, err)
-	}
-
-	// Close the file when we're done
-	defer f.Close()
-
+// renderMarkdownFile renders an open markdown file
+func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 	// Copy the file contents to an intermediate buffer
 	var buf bytes.Buffer
 	if _, err := io.Copy(&buf, f); err != nil {
-		return fmt.Errorf("unable to read markdown file %q: %w", location, err)
+		return fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
 	}
 
 	// Configure goldmark
@@ -64,7 +55,7 @@ func (s *Server) renderMarkdownFile(location string, v *bytes.Buffer) error {
 
 	// Render the markdown
 	if err := md.Convert(buf.Bytes(), v); err != nil {
-		return fmt.Errorf("unable to render markdown file %q: %w", location, err)
+		return fmt.Errorf("unable to render markdown file %q: %w", f.Name(), err)
 	}
 
 	return nil
@@ -95,9 +86,14 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 		return nil
 	}
 
-	// Generate the full path of the found file
-	fullpath := path.Join(pathLocation, foundFilename)
-	return s.renderMarkdownFile(fullpath, placeholder)
+	// Open the found file and render it
+	f, err := s.openPublic(filepath.Join(pathLocation, foundFilename))
+	if err != nil {
+		return fmt.Errorf("unable to open markdown file %q: %w", foundFilename, err)
+	}
+	defer f.Close()
+
+	return s.renderMarkdownFile(f, placeholder)
 }
 
 // generateBannerMarkdown generates the markdown needed to render the banner

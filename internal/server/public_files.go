@@ -1,10 +1,21 @@
 package server
 
 import (
+	"cmp"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
 )
+
+// maxLinks is how many links a path can go through before it counts as a loop.
+const maxLinks = 255
+
+// errNotPublic is returned for files that exist but are not for visitors.
+var errNotPublic = errors.New("file is not public")
 
 // localName converts the URL path of a file, without its path prefix, to a name
 // inside the served folder. It returns false for a path no file there can have.
@@ -25,4 +36,143 @@ func localName(urlPath string) (string, bool) {
 	}
 
 	return filepath.FromSlash(name), filepath.IsLocal(name)
+}
+
+// resolvePublic returns where name, a path relative to the served folder, leads
+// to. It returns errNotPublic if that is outside the served folder or hidden.
+func (s *Server) resolvePublic(name string) (string, error) {
+	served, err := filepath.Abs(s.Path)
+	if err != nil {
+		return "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+	}
+
+	root, err := evalLinks(served)
+	if err != nil {
+		return "", err
+	}
+
+	location, err := evalLinks(filepath.Join(root, name))
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
+			// The failure may describe something outside the served folder.
+			return "", errNotPublic
+		}
+		return "", err
+	}
+
+	inside, err := filepath.Rel(root, location)
+	if err != nil || !filepath.IsLocal(inside) {
+		return "", errNotPublic
+	}
+
+	for segment := range strings.SplitSeq(inside, string(filepath.Separator)) {
+		if s.isFiltered(segment) {
+			return "", errNotPublic
+		}
+	}
+
+	return location, nil
+}
+
+// usePublic calls fn with the location that name leads to. A missing file gets
+// a second look: a link may have been re-pointed after it was resolved.
+func usePublic[T any](s *Server, name string, fn func(location string) (T, error)) (T, error) {
+	use := func() (T, error) {
+		location, err := s.resolvePublic(name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		return fn(location)
+	}
+
+	result, err := use()
+	if errors.Is(err, fs.ErrNotExist) {
+		return use()
+	}
+	return result, err
+}
+
+// statPublic describes the file or folder that name leads to.
+func (s *Server) statPublic(name string) (os.FileInfo, error) {
+	return usePublic(s, name, os.Stat)
+}
+
+// openPublic opens the file or folder that name leads to.
+func (s *Server) openPublic(name string) (*os.File, error) {
+	return usePublic(s, name, os.Open)
+}
+
+// hasLink returns true if any segment of name, inside root, is a link.
+func hasLink(root, name string) bool {
+	for ; name != "."; name = filepath.Dir(name) {
+		if info, err := os.Lstat(filepath.Join(root, name)); err == nil && isLink(info) {
+			return true
+		}
+	}
+	return false
+}
+
+// isLink returns true for symbolic links and for Windows directory junctions,
+// which Go reports as irregular files.
+func isLink(info os.FileInfo) bool {
+	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0
+}
+
+// evalLinks resolves every link in an absolute path. Unlike
+// filepath.EvalSymlinks, it also follows Windows directory junctions.
+func evalLinks(location string) (string, error) {
+	separator := string(filepath.Separator)
+	volume := filepath.VolumeName(location)
+	resolved := volume + separator
+	pending := strings.Split(location[len(volume):], separator)
+
+	for links := 0; len(pending) > 0; {
+		segment := pending[0]
+		pending = pending[1:]
+
+		if segment == "" || segment == "." {
+			continue
+		}
+		if segment == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+
+		next := filepath.Join(resolved, segment)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", err //nolint:wrapcheck // the error already names the path
+		}
+
+		if !isLink(info) {
+			resolved = next
+			continue
+		}
+
+		target, err := os.Readlink(next)
+		if err != nil {
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return "", err //nolint:wrapcheck // the error already names the path
+			}
+
+			// Windows also reports files that are not links as irregular.
+			resolved = next
+			continue
+		}
+
+		if links++; links > maxLinks {
+			return "", fmt.Errorf("too many links in %q", location)
+		}
+
+		target = filepath.FromSlash(target)
+		volume := filepath.VolumeName(target)
+		if volume != "" || strings.HasPrefix(target, separator) {
+			resolved = cmp.Or(volume, filepath.VolumeName(resolved)) + separator
+		}
+		pending = append(strings.Split(target[len(volume):], separator), pending...)
+	}
+
+	// Give Windows short names and other spellings their one true form.
+	return filepath.EvalSymlinks(resolved) //nolint:wrapcheck // the error already names the path
 }
