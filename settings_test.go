@@ -741,13 +741,12 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	t.Run("a password may start with a dash", func(t *testing.T) {
-		s := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin)
-		s.serving(t)
+	// A flag that lost its own value takes the next flag as one, so the two can't be told apart
+	t.Run("a password after a space that starts with a dash stops startup without printing it", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin).refused(t)
 
-		if got := s.get(t, "/hello.txt", "bobfake", "--hunter2-fake", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 with the login, got %d", got.Status)
-		}
+		settingsExpectContains(t, out, "\"--password\"", "equals sign")
+		settingsExpectAbsent(t, out, "hunter2-fake")
 	})
 
 	// Nothing can go missing between a flag and a value joined by an equals sign
