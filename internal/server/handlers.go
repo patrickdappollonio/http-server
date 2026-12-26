@@ -85,7 +85,7 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 
 	// If the path is not a directory, then it's a file, so we can render it,
 	// let's check first if it's a markdown file
-	if ext := strings.ToLower(filepath.Ext(currentPath)); ext == ".md" || ext == ".markdown" {
+	if ext := strings.ToLower(filepath.Ext(currentPath)); !s.DisableMarkdown && (ext == ".md" || ext == ".markdown") {
 		// Check FullMarkdownRender first to avoid unnecessary filename extraction
 		if s.FullMarkdownRender {
 			s.serveMarkdown(f, currentPath, w, r)

@@ -31,6 +31,15 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 		return fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
 	}
 
+	rendererOptions := []renderer.Option{
+		renderer.WithNodeRenderers(
+			util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
+		),
+	}
+	if s.MarkdownAllowHTML {
+		rendererOptions = append(rendererOptions, html.WithUnsafe())
+	}
+
 	// Configure goldmark
 	md := goldmark.New(
 		goldmark.WithExtensions(
@@ -39,19 +48,14 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 			extension.DefinitionList,
 			&mermaid.Extender{
 				RenderMode: mermaid.RenderModeClient,
-				MermaidURL: s.assetpath("mermaid-11.6.0.min.js"),
+				MermaidURL: s.assetpath("mermaid-11.17.2.min.js"),
 			},
 			&mdrendering.AdmonitionExtension{},
 		),
 		goldmark.WithParserOptions(
 			parser.WithAutoHeadingID(),
 		),
-		goldmark.WithRendererOptions(
-			renderer.WithNodeRenderers(
-				util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
-			),
-			html.WithUnsafe(),
-		),
+		goldmark.WithRendererOptions(rendererOptions...),
 	)
 
 	// Render the markdown
