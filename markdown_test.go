@@ -54,3 +54,56 @@ func TestMarkdownHTMLNeedsItsSetting(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupSaysWhenMarkdownRenders(t *testing.T) {
+	bin := settingsBuild(t)
+
+	const (
+		rendered = "Welcome <em>visitor</em>."
+		all      = "All markdown file rendering enabled"
+		off      = "Markdown rendering disabled"
+		named    = "README.md, README.markdown, readme.md, readme.markdown, index.md, index.markdown"
+		first    = "Markdown rendering before directory listing enabled"
+		html     = "Raw HTML in rendered markdown enabled"
+	)
+
+	tests := []struct {
+		name   string
+		args   []string
+		says   []string
+		silent []string
+		readme bool
+		notes  bool
+	}{
+		{name: "defaults", says: []string{named}, silent: []string{all, off, first, html}, readme: true},
+		{name: "directory listing disabled", args: []string{"--disable-directory-listing"}, says: []string{"Directory listing disabled\n", named}, silent: []string{off}, readme: true},
+		{name: "every page", args: []string{"--disable-directory-listing", "--render-all-markdown"}, says: []string{"Directory listing disabled\n", all}, silent: []string{named, off}, readme: true, notes: true},
+		{name: "raw HTML", args: []string{"--markdown-allow-html"}, says: []string{named, html}, silent: []string{off}, readme: true},
+		{
+			name:   "markdown disabled over everything else",
+			args:   []string{"--disable-markdown", "--render-all-markdown", "--markdown-before-dir", "--markdown-allow-html"},
+			says:   []string{off},
+			silent: []string{all, named, first, html},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := settingsRun{
+				Files: map[string]string{"README.md": "Welcome *visitor*.\n", "notes.md": "Welcome *visitor*.\n"},
+				Args:  tt.args,
+			}.start(t, bin)
+			s.serving(t)
+
+			for target, want := range map[string]bool{"/README.md": tt.readme, "/notes.md": tt.notes} {
+				if got := strings.Contains(s.get(t, target, "", "", "").Body, rendered); got != want {
+					t.Errorf("GET %s rendered = %v, want %v", target, got, want)
+				}
+			}
+
+			out := s.output()
+			settingsExpectContains(t, out, tt.says...)
+			settingsExpectAbsent(t, out, tt.silent...)
+		})
+	}
+}
