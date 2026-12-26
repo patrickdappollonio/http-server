@@ -90,7 +90,9 @@ priv fn config_nodes(doc: yaml.Doc, root: yaml.NodeId) -> Result<Map<str, yaml.N
             child = doc.next_child(source, node)
             let .Some(key_id) = doc.resolve(key) else { return .Err("invalid YAML key alias") }
             let name = std.text.ascii_lower_str(doc.as_str(key_id) ?? return .Err("expected scalar setting names"))
-            if !keys.insert(name.clone()) { return .Err("duplicate setting") }
+            if !keys.insert(name.clone()) {
+                return .Err("duplicate setting at mapping entry ${keys.len() + 1}")
+            }
             let .Some(id) = doc.resolve(node) else { return .Err("invalid YAML alias in server configuration") }
             if name == "<<" && config_merge_key(doc, key_id) {
                 pending.push(.Source(id))
@@ -126,6 +128,10 @@ priv fn config_extensions(doc: yaml.Doc, id: yaml.NodeId) -> Result<Vec<str>, st
     let extensions: Vec<str> = []
     let next = doc.first_child(id)
     let expected = "a sequence of strings"
+    let sequence_tag = config_tag(doc, id)
+    if !sequence_tag.is_empty() && sequence_tag != "!" && sequence_tag != "tag:yaml.org,2002:seq" {
+        return .Err(expected)
+    }
     while next is .Some(item) {
         next = doc.next_child(id, item)
         let target = doc.resolve(item) ?? return .Err(expected)
@@ -147,11 +153,27 @@ priv fn config_extensions(doc: yaml.Doc, id: yaml.NodeId) -> Result<Vec<str>, st
     .Ok(move extensions)
 }
 
-priv fn config_value(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+priv fn config_value(doc: yaml.Doc, id: yaml.NodeId, kind: str) -> Option<str> {
     if doc.is_null(id) { return .None }
     let value = doc.as_str(id) ?? return .None
-    if doc.as_bool(id) is .Some(b) { return .Some("$b") }
     let tag = config_tag(doc, id)
+    if !tag.is_empty() {
+        let accepted = match tag {
+            "!" | "tag:yaml.org,2002:str" => kind == "string" || kind == "strings",
+            "tag:yaml.org,2002:bool" => kind.is_empty() || kind == "string",
+            "tag:yaml.org,2002:int" => kind == "int" || kind == "string",
+            "tag:yaml.org,2002:float" => kind == "string",
+            "tag:yaml.org,2002:binary" => {
+                if kind != "string" { return .None }
+                let encoded = value.replace("\n", "").replace("\r", "")
+                let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? return .None
+                return .Some(std.text.from_utf8(bytes) ?? return .None)
+            },
+            _ => false,
+        }
+        if !accepted { return .None }
+    }
+    if doc.as_bool(id) is .Some(b) { return .Some("$b") }
     if doc.scalar_style(id) == .Plain && (tag.is_empty() || tag == "tag:yaml.org,2002:int") {
         if option_integer(value) is .Ok(n) { return .Some("$n") }
     }
@@ -160,5 +182,6 @@ priv fn config_value(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
         if std.f64.trunc(f) == f { return .Some(std.text.fmt_f64_fixed(f, 0)) }
         return .Some("$f")
     }
+    if !tag.is_empty() && tag != "!" && tag != "tag:yaml.org,2002:str" { return .None }
     .Some(value)
 }

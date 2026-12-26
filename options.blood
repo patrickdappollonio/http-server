@@ -187,7 +187,7 @@ priv fn apply_config_option(mut opts: ParsedOptions, flag: Flag, settings: Confi
         return .Ok(())
     }
     let expected = if flag.kind == "strings" { "a CSV list or a sequence of strings" } else { option_expected(flag) }
-    let value = config_value(settings.doc, id) ?? return .Err(expected)
+    let value = config_value(settings.doc, id, flag.kind) ?? return .Err(expected)
     if apply_option(mut opts, flag, value).is_err() { return .Err(expected) }
     .Ok(())
 }
