@@ -283,6 +283,7 @@ func TestSettings(t *testing.T) {
 	t.Run("names", func(t *testing.T) { settingsNameJourneys(t, bin) })
 	t.Run("list", func(t *testing.T) { settingsListJourneys(t, bin) })
 	t.Run("ambient", func(t *testing.T) { settingsAmbientJourneys(t, bin) })
+	t.Run("login", func(t *testing.T) { settingsLoginJourneys(t, bin) })
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -299,6 +300,104 @@ func settingsToken(t *testing.T) string {
 	}
 
 	return token
+}
+
+// settingsLoginJourneys covers a username and a password, which only make
+// sense together.
+func settingsLoginJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	half := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"the username flag alone", settingsRun{Args: []string{"--username", "bobfake"}}},
+		{"the password flag alone", settingsRun{Args: []string{"--password", "hunter2-fake"}}},
+		{"a username with an empty password", settingsRun{Args: []string{"--username", "bobfake", "--password", ""}}},
+		{"a password with an empty username", settingsRun{Args: []string{"--username", "", "--password", "hunter2-fake"}}},
+		{"FILE_SERVER_USERNAME alone", settingsRun{Env: []string{"FILE_SERVER_USERNAME=bobfake"}}},
+		{"HTTP_USER alone", settingsRun{Env: []string{"HTTP_USER=bobfake"}}},
+		{"HTTP_PASS alone", settingsRun{Env: []string{"HTTP_PASS=hunter2-fake"}}},
+		{"FILE_SERVER_PASSWORD alone", settingsRun{Env: []string{"FILE_SERVER_PASSWORD=hunter2-fake"}}},
+		{"PASSWORD alone", settingsRun{Env: []string{"PASSWORD=hunter2-fake"}}},
+		{"a username alone in the settings file", settingsRun{Files: map[string]string{file: "username: bobfake\n"}}},
+		{"a password alone in the settings file", settingsRun{Files: map[string]string{file: "password: hunter2-fake\n"}}},
+		{"a password and a JWT key", settingsRun{Args: []string{"--password", "hunter2-fake", "--jwt-key", settingsJWTKey}}},
+		{"USERNAME next to HTTP_USER", settingsRun{Env: []string{"USERNAME=ambientfake", "HTTP_USER=bobfake"}}},
+		{"USERNAME next to FILE_SERVER_USERNAME", settingsRun{Env: []string{"USERNAME=ambientfake", "FILE_SERVER_USERNAME=bobfake"}}},
+		{"USERNAME next to a username in the settings file", settingsRun{
+			Env:   []string{"USERNAME=ambientfake"},
+			Files: map[string]string{file: "username: bobfake\n"},
+		}},
+		{"USERNAME next to the username flag", settingsRun{
+			Env:  []string{"USERNAME=ambientfake"},
+			Args: []string{"--username", "bobfake"},
+		}},
+	}
+
+	for _, tt := range half {
+		t.Run(tt.name+" stops startup", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "username", "password")
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "ambientfake")
+		})
+	}
+
+	// Both set, from whichever places, is a login
+	pairs := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"both flags", settingsRun{Args: []string{"--username", "bobfake", "--password", "hunter2-fake"}}},
+		{"both variables", settingsRun{Env: []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"}}},
+		{"both prefixed variables", settingsRun{Env: []string{"FILE_SERVER_USERNAME=bobfake", "FILE_SERVER_PASSWORD=hunter2-fake"}}},
+		{"both in the settings file", settingsRun{Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"}}},
+		{"a variable and the settings file", settingsRun{
+			Env:   []string{"FILE_SERVER_USERNAME=bobfake"},
+			Files: map[string]string{file: "password: hunter2-fake\n"},
+		}},
+		{"the settings file and a flag", settingsRun{
+			Args:  []string{"--password", "hunter2-fake"},
+			Files: map[string]string{file: "username: bobfake\n"},
+		}},
+	}
+
+	for _, tt := range pairs {
+		t.Run(tt.name+" is a login", func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
+
+	t.Run("an empty username and password mean no login", func(t *testing.T) {
+		s := settingsRun{
+			Args: []string{"--username", "", "--password", ""},
+			Env:  []string{"HTTP_USER=", "HTTP_PASS="},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
+	t.Run("an empty username and password in the settings file mean no login", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: \"\"\npassword:\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
 }
 
 // settingsAmbientJourneys covers the USERNAME environment variable, which
