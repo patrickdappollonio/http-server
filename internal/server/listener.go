@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// shutdownTimeout is how long a stop request waits for open connections.
+var shutdownTimeout = 5 * time.Minute
+
 func (s *Server) ListenAndServe() error {
 	// Generate the appropriate templates for the entire server
 	dltemplates, err := s.generateTemplates()
@@ -32,6 +35,12 @@ func (s *Server) ListenAndServe() error {
 	// Create a signal to wait for an error
 	done := make(chan error, 1)
 
+	// Closed once the stop request is logged, so the farewell comes after it
+	stopLogged := make(chan struct{})
+
+	// Closed once the farewell is logged, so a normal stop does not lose it
+	farewellLogged := make(chan struct{})
+
 	// Start the server asynchronously
 	go func() {
 		fmt.Fprintln(s.LogOutput, "Starting server...")
@@ -39,7 +48,9 @@ func (s *Server) ListenAndServe() error {
 			if err != http.ErrServerClosed {
 				done <- fmt.Errorf("unable to start server: %w", err)
 			} else {
+				<-stopLogged
 				fmt.Fprintln(s.LogOutput, "Server closed. Bye!")
+				close(farewellLogged)
 			}
 		}
 	}()
@@ -50,11 +61,26 @@ func (s *Server) ListenAndServe() error {
 		defer cancel()
 
 		<-ctx.Done()
-		fmt.Fprintln(s.LogOutput, "Requesting server to stop. Please wait...")
 
-		nctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		done <- srv.Shutdown(nctx)
+
+		// Logging can block when nothing reads the output, so it must not
+		// hold back closing the listener or the shutdown deadline.
+		go func() {
+			fmt.Fprintln(s.LogOutput, "Requesting server to stop. Please wait...")
+			close(stopLogged)
+		}()
+
+		err := srv.Shutdown(nctx)
+		if err == nil {
+			select {
+			case <-farewellLogged:
+			case <-nctx.Done():
+			}
+		}
+
+		done <- err
 	}()
 
 	return <-done
