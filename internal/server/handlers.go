@@ -29,10 +29,14 @@ const (
 // showOrRender is the main handler for the server. It will either render the
 // content requested or show a directory listing.
 func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
-	relpath := filepath.Join(s.Path, strings.TrimPrefix(r.URL.Path, s.PathPrefix))
+	name, ok := localName(strings.TrimPrefix(r.URL.Path, s.PathPrefix))
+	if !ok {
+		s.serveNotFound(w, r)
+		return
+	}
 
 	// Generate an absolute path off a relative one
-	currentPath, err := filepath.Abs(relpath)
+	currentPath, err := filepath.Abs(filepath.Join(s.Path, name))
 	if err != nil {
 		fmt.Fprintln(s.LogOutput, "error generating absolute path:", err)
 		httpErrorf(http.StatusInternalServerError, w, "internal error generating full paths -- see application logs for details")
@@ -40,25 +44,14 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Stat the current path
-	info, err := os.Stat(currentPath) //nolint:gosec // path is sanitized via filepath.Abs and constrained to the serving root
+	info, err := os.Stat(currentPath) //nolint:gosec // localName only returns names inside the serving root
 	if err != nil {
 		// If the path doesn't exist, return the 404 error but also print in the log
 		// of the app the full path to the given location
 		if os.IsNotExist(err) {
 			s.printWarningf("attempted to access non-existent path: %s", currentPath)
 
-			// Overwrite custom page if one was set
-			if s.CustomNotFoundPage != "" {
-				// Check if the status code was generated
-				statusCode := s.CustomNotFoundStatusCode
-				if statusCode == 0 {
-					statusCode = http.StatusNotFound
-				}
-
-				s.serveFile(statusCode, s.CustomNotFoundPage, w, r)
-				return
-			}
-			httpErrorf(http.StatusNotFound, w, "404 not found")
+			s.serveNotFound(w, r)
 			return
 		}
 
@@ -111,6 +104,21 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveFile(0, currentPath, w, r)
+}
+
+// serveNotFound answers with the custom "not found" page, if there is one.
+func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
+	if s.CustomNotFoundPage == "" {
+		httpErrorf(http.StatusNotFound, w, "404 not found")
+		return
+	}
+
+	statusCode := s.CustomNotFoundStatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusNotFound
+	}
+
+	s.serveFile(statusCode, s.CustomNotFoundPage, w, r)
 }
 
 func (s *Server) serveMarkdown(requestedPath string, w http.ResponseWriter, r *http.Request) {
