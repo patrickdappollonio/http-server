@@ -51,8 +51,9 @@ func visitorSend(t *testing.T, conn net.Conn, text string, answers int) {
 	}
 }
 
-// wantDisconnected fails unless the program closes conn within the given time.
-func wantDisconnected(t *testing.T, conn net.Conn, within time.Duration) {
+// wantClosed fails unless the program closes conn within the given time, and
+// returns how many bytes it sent before that.
+func wantClosed(t *testing.T, conn net.Conn, within time.Duration) int64 {
 	t.Helper()
 
 	conn.SetReadDeadline(time.Now().Add(within))
@@ -60,7 +61,15 @@ func wantDisconnected(t *testing.T, conn net.Conn, within time.Duration) {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("the connection was still open after %s", within)
 	}
-	if n > 0 {
+	return n
+}
+
+// wantDisconnected fails unless the program closes conn within the given time
+// without sending anything.
+func wantDisconnected(t *testing.T, conn net.Conn, within time.Duration) {
+	t.Helper()
+
+	if n := wantClosed(t, conn, within); n > 0 {
 		t.Errorf("the program sent %d bytes nobody asked for", n)
 	}
 }
@@ -111,6 +120,63 @@ func TestUnfinishedHeadersAreClosedByDefault(t *testing.T) {
 	conn := visitorConnect(t, p)
 	visitorSend(t, conn, "GET / HTTP/1.1\r\nHost: localhost\r\n", 0)
 	wantDisconnected(t, conn, 15*time.Second)
+}
+
+func TestUnfinishedBodiesDoNotHoldAConnection(t *testing.T) {
+	bin := loggingBuildWithInit(t, fmt.Sprintf(
+		"requestTimeout, idleTimeout = %d, %d", time.Second, time.Minute))
+	p := loggingStartBuilt(t, bin, io.Discard, io.Discard)
+
+	for name, tt := range map[string]struct {
+		header    string
+		bodyStart string
+	}{
+		"content length": {"Content-Length: 100", ""},
+		"chunked":        {"Transfer-Encoding: chunked", "64\r\n"},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+			headers := method + " /_/health HTTP/1.1\r\nHost: localhost\r\n" + tt.header + "\r\n\r\n"
+
+			t.Run(method+" "+name+" never sent", func(t *testing.T) {
+				t.Parallel()
+
+				conn := visitorConnect(t, p)
+				visitorSend(t, conn, headers, 0)
+				wantClosed(t, conn, 5*time.Second)
+			})
+
+			t.Run(method+" "+name+" sent a little at a time", func(t *testing.T) {
+				t.Parallel()
+
+				conn := visitorConnect(t, p)
+				visitorSend(t, conn, headers+tt.bodyStart, 0)
+				go func() {
+					for {
+						if _, err := io.WriteString(conn, "x"); err != nil {
+							return
+						}
+						time.Sleep(100 * time.Millisecond)
+					}
+				}()
+				wantClosed(t, conn, 5*time.Second)
+			})
+		}
+	}
+}
+
+func TestUnfinishedBodyDoesNotHoldBackAStop(t *testing.T) {
+	bin := loggingBuildWithInit(t, fmt.Sprintf(
+		"requestTimeout, idleTimeout = %d, %d", time.Second, time.Minute))
+	p := loggingStartBuilt(t, bin, io.Discard, io.Discard)
+
+	unfinished := visitorConnect(t, p)
+	visitorSend(t, unfinished, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n", 0)
+	idle := visitorConnect(t, p)
+	visitorSend(t, idle, visitorRequest, 1)
+
+	if !p.loggingStop(5 * time.Second) {
+		t.Error("the program was still running 5 seconds after the stop signal")
+	}
 }
 
 // A visitor may need far longer to download a file than to ask for it.
