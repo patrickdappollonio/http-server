@@ -61,3 +61,115 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wants   []string
+		leaks   []string
+	}{
+		{
+			name:    "raw HTML block",
+			content: "Before.\n\n<script>visitor()</script>\n\nAfter.\n",
+			wants:   []string{"Before.", "<!-- raw HTML omitted -->", "After."},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "raw HTML inside a line",
+			content: "Some <img src=x onerror=\"visitor()\"> text.\n",
+			wants:   []string{"Some <!-- raw HTML omitted --> text."},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "admonition name",
+			content: "> [!<img src=x onerror=visitor()>]\n> Text.\n",
+			wants:   []string{"Text."},
+			leaks:   []string{"<img src=x"},
+		},
+		{
+			name:    "admonition name with quotes",
+			content: "> [!note\" onclick=\"visitor()]\n> Text.\n",
+			wants:   []string{"Text."},
+			leaks:   []string{`" onclick="`},
+		},
+		{
+			name:    "link",
+			content: "[link](javascript:visitor())\n",
+			wants:   []string{`<a href="">link</a>`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "link in other capitals",
+			content: "[link](JavaScript:visitor())\n",
+			wants:   []string{`<a href="">link</a>`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "link with an entity",
+			content: "[link](javascript&colon;visitor())\n",
+			wants:   []string{`<a href="">link</a>`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "link defined elsewhere",
+			content: "[link][there]\n\n[there]: vbscript:visitor()\n",
+			wants:   []string{`<a href="">link</a>`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "link to a page inside the address",
+			content: "[link](data:text/html,visitor())\n",
+			wants:   []string{`<a href="">link</a>`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "bare address",
+			content: "<javascript:visitor()>\n",
+			wants:   []string{`<a href="">javascript:visitor()</a>`},
+			leaks:   []string{`href="javascript:`},
+		},
+		{
+			name:    "image",
+			content: "![photo](javascript:visitor())\n",
+			wants:   []string{`<img src="" alt="photo">`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "image with an entity",
+			content: "![photo](javascript&colon;visitor())\n",
+			wants:   []string{`<img src="" alt="photo">`},
+			leaks:   []string{"visitor()"},
+		},
+		{
+			name:    "aligned image",
+			content: "![photo](javascript:visitor()#align-right)\n",
+			wants:   []string{`<img src="" alt="photo">`},
+			leaks:   []string{"visitor()"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files, targets := markdownPages(tt.content)
+			addr := startSite(t, &Server{Path: newSite(t, files), FullMarkdownRender: true})
+
+			for _, target := range targets {
+				got := get(t, addr, target)
+				if got.status != http.StatusOK {
+					t.Fatalf("GET %s = %d %q, want 200", target, got.status, got.body)
+				}
+				for _, want := range tt.wants {
+					if !strings.Contains(got.body, want) {
+						t.Errorf("GET %s does not contain %q", target, want)
+					}
+				}
+				for _, leak := range tt.leaks {
+					if strings.Contains(got.body, leak) {
+						t.Errorf("GET %s contains %q", target, leak)
+					}
+				}
+			}
+		})
+	}
+}
