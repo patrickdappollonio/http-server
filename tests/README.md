@@ -17,7 +17,7 @@ The candidate build stamp defaults to `development` and the reference to
 
 ## Intended behavior
 
-The default run checks 238 results. It starts with the 208 observations from
+The default run checks 242 results. It starts with the 208 observations from
 the Linux amd64 v2.10.3 release (`89b4b3c74832e370ee88963ccedf4b9bd3365819`)
 or a live reference. For each intentional change it checks that the
 reference agrees with the immutable release snapshot, requires the corrected
@@ -35,7 +35,8 @@ result, and prints the matching case name. Reverting a fix fails the run.
 | CLI help and startup | Describe the required `exp` and `iat` claims in timed JWT mode. Disabling listings still allows direct Markdown rendering. |
 | CLI errors | Report upper bounds correctly and omit passwords and JWT keys from validation errors. |
 | Basic authentication | Exit with status 1 before listening when only a username is configured. |
-| Configuration | Exit with status 1 before listening for malformed YAML or a nonmapping document. The server reads the `.toml` fixture as YAML, where it parses as a scalar. |
+| JWT authentication | Send `Cache-Control: private, no-store` on protected responses, including failures. Keep the public health check and Basic authentication headers unchanged. |
+| Configuration | Exit with status 1 before listening for malformed YAML or a nonmapping document. Identify the configuration file and report the parser error and position for malformed YAML. The server reads the `.toml` fixture as YAML, where it parses as a scalar. |
 
 The listing sizes, SHA-256 digests and ETags in `parity_cases.py` come from the
 release serving the same fixture with `_redirections` moved outside the site.
@@ -46,11 +47,14 @@ from the release's `--help` output with only the `--ensure-unexpired-jwt`
 description replaced by the one in the README. The remaining corrected
 expectations use release results, exact diagnostics and fixture contents.
 
-The 30 additional candidate checks cover the lower port bound, custom CSS
+The 34 additional candidate checks cover the lower port bound, custom CSS
 containment, malformed rules, password-only Basic authentication and invalid
 `ensure-unexpired-jwt` values in the environment and configuration file. They
 also test the `--ensure-unexpired-jwt` flag against the same cases as the
-environment setting. The `safety` group checks private files,
+environment setting. Additional flag probes check the public health endpoint
+and require private caching headers on a directory redirect, a missing file
+and a partial download. Invalid file settings must name their source file.
+The `safety` group checks private files,
 symlinks, traversal, redirect escaping and token redaction in request and
 redirect logs. It also downloads a 5.5 MB file with and without gzip and checks
 that a health request succeeds on the same connection.
@@ -71,7 +75,8 @@ python3 -B tests/parity.py --strict-release --candidate-version 2.10.3 /path/to/
 ```
 
 Development builds must print their declared version for both `--version` and
-`-v`, even when comparing two copies of the same build. A missing or incorrect
+`-v`, both alone and after a positional argument. This applies even when comparing
+two copies of the same build. A missing or incorrect
 version on a live reference stops the run and identifies the failing flag.
 
 The Go logger sometimes exits before printing its version. The suite allows
@@ -92,6 +97,27 @@ python3 -B tests/parity.py --candidate-version 2.10.3 \
   --record /tmp/release.json /path/to/v2.10.3/http-server
 cmp /tmp/release.json tests/parity_baseline.json
 ```
+
+## Linux integration checks
+
+`make ci` runs the parity and negative validator tests plus these loopback
+and startup checks after the Blood build.
+
+```sh
+python3 -B tests/configuration.py ./http-server
+python3 -B tests/access.py ./http-server --scratch "${TMPDIR:-/tmp}"
+python3 -B tests/transport.py ./http-server --build-short-drain
+python3 -B tests/lifecycle.py ./http-server
+```
+
+Configuration checks exercise credential overrides and redacted errors.
+The access test creates private temporary directories for FIFO inputs and
+verifies startup fails promptly. Transport checks cover request bodies,
+connection reuse, slow log readers, compression failures and shutdown.
+The deadline probes build a separate temporary copy with a 350 ms drain
+timeout from the prepared sources. Use `--short-drain-binary PATH` to supply
+one directly. Lifecycle checks exercise concurrent downloads, graceful
+shutdown, single-member gzip streams and multipart ranges.
 
 ## Comparison details
 
