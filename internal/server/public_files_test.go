@@ -533,3 +533,65 @@ func TestRequestsDuringAMountSwapAreAnswered(t *testing.T) {
 		visitors.Wait()
 	}
 }
+
+func hardLink(t *testing.T, dir, target, name string) {
+	t.Helper()
+
+	location := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, filepath.FromSlash(target)), location); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+}
+
+func TestActiveSettingsAndRulesAreHiddenUnderPublicNames(t *testing.T) {
+	const secret = "# keep private"
+
+	served := newSite(t, map[string]string{
+		"page.txt":          "page",
+		"config/app.yaml":   secret,
+		"config/next.yaml":  secret,
+		"config/other.yaml": "public",
+		"config/rules.txt":  secret,
+	})
+	link(t, "config/app.yaml", served, ".http-server.yaml")
+	link(t, "config/rules.txt", served, "_redirections")
+	hardLink(t, served, "config/app.yaml", "copies/settings.txt")
+	hardLink(t, served, "config/rules.txt", "copies/rules.txt")
+	hardLink(t, served, "config/app.yaml", "index/index.html")
+	hardLink(t, served, "config/app.yaml", "readme/README.md")
+
+	addr := startSite(t, &Server{
+		Path:             served,
+		ConfigFilePrefix: ".http-server",
+		SettingsFile:     filepath.Join(served, ".http-server.yaml"),
+	})
+
+	for _, target := range []string{
+		"/config/app.yaml",
+		"/config/rules.txt",
+		"/copies/settings.txt",
+		"/copies/rules.txt",
+		"/index/",
+		"/readme/README.md",
+	} {
+		t.Run(target, func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, "keep private") {
+				t.Errorf("GET %s = %d %q, want 404", target, got.status, got.body)
+			}
+		})
+	}
+
+	wantBody(t, addr, "/config/other.yaml", "public")
+	wantBody(t, addr, "/config/?output=plain-list", "next.yaml\nother.yaml\n")
+	wantBody(t, addr, "/copies/?output=plain-list", "")
+	if got := get(t, addr, "/readme/"); got.status != http.StatusOK || strings.Contains(got.body, "keep private") {
+		t.Errorf("GET /readme/ = %d, want a listing without the settings", got.status)
+	}
+
+	relink(t, "config/next.yaml", served, ".http-server.yaml")
+	wantNotFound(t, addr, "/config/next.yaml")
+}

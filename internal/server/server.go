@@ -57,6 +57,7 @@ type Server struct {
 
 	// Viper config settings
 	ConfigFilePrefix string
+	SettingsFile     string
 
 	// Internal fields
 	cacheBuster       string
