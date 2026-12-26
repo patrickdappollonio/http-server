@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -61,7 +62,11 @@ func run() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 
-		Args: func(_ *cobra.Command, words []string) error {
+		Args: func(cmd *cobra.Command, words []string) error {
+			if err := errors.Join(swallowedFlags(cmd.Flags(), os.Args[1:])...); err != nil {
+				return err
+			}
+
 			if len(words) > 0 {
 				return errStrayWord
 			}
@@ -314,10 +319,6 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 		// Flags given in the command line take precedence over everything else
 		if f.Changed {
-			if next := swallowedFlag(f, known); next != "" {
-				problems = append(problems, fmt.Errorf("the %q flag has no value: it is followed by the %q flag", "--"+f.Name, "--"+next))
-			}
-
 			return
 		}
 
@@ -374,25 +375,84 @@ func knownSettings(flags *pflag.FlagSet) []string {
 	return known
 }
 
-// swallowedFlag returns the name of the flag that was taken as the value of
-// f, or an empty string. It happens when f is given without a value, such as
-// an unquoted shell variable that is empty.
-func swallowedFlag(f *pflag.Flag, known []string) string {
-	value := f.Value.String()
-	if list, ok := f.Value.(pflag.SliceValue); ok && len(list.GetSlice()) > 0 {
-		value = list.GetSlice()[0]
+// swallowedFlags reports each flag in args that is followed by another flag
+// of this program where its value goes, as an empty shell variable leaves it.
+func swallowedFlags(flags *pflag.FlagSet, args []string) []error {
+	var problems []error
+
+	for i := 0; i+1 < len(args) && args[i] != "--"; i++ {
+		f := valueFlag(flags, args[i])
+		if f == nil {
+			continue
+		}
+
+		// The next argument is the value, whatever it looks like
+		i++
+
+		next := flagWritten(flags, args[i])
+		if _, ok := f.Value.(pflag.SliceValue); ok {
+			for item := range strings.SplitSeq(args[i], ",") {
+				next = cmp.Or(next, flagWritten(flags, item))
+			}
+		}
+
+		if next != "" {
+			problems = append(problems, fmt.Errorf(
+				"the %q flag is followed by what reads as the %q flag, not by a value: a value that starts with a dash is joined to its flag with an equals sign",
+				"--"+f.Name, next,
+			))
+		}
 	}
 
-	if !strings.HasPrefix(value, "-") {
+	return problems
+}
+
+// valueFlag returns the flag that arg names when the value of that flag is
+// the argument after it, or nil.
+func valueFlag(flags *pflag.FlagSet, arg string) *pflag.Flag {
+	var f *pflag.Flag
+
+	switch {
+	case strings.HasPrefix(arg, "--"):
+		f = flags.Lookup(arg[2:])
+	case len(arg) == 2 && arg[0] == '-':
+		f = flags.ShorthandLookup(arg[1:])
+	}
+
+	// A true or false flag stands on its own
+	if f == nil || f.NoOptDefVal != "" {
+		return nil
+	}
+
+	return f
+}
+
+// flagWritten returns the flag of this program that text reads as, written as
+// "--name" or "-n", or an empty string. A misspelled or one-dash name counts.
+func flagWritten(flags *pflag.FlagSet, text string) string {
+	if !strings.HasPrefix(text, "-") {
 		return ""
 	}
 
-	name, _, _ := strings.Cut(strings.TrimLeft(value, "-"), "=")
-	if !slices.Contains(known, name) {
+	var names []string
+	flags.VisitAll(func(f *pflag.Flag) {
+		names = append(names, f.Name)
+	})
+
+	name, _, _ := strings.Cut(strings.TrimLeft(text, "-"), "=")
+	if guess := closestSetting(name, names); guess != "" {
+		return "--" + guess
+	}
+
+	if len(text) < 2 || text[1] == '-' {
 		return ""
 	}
 
-	return name
+	if f := flags.ShorthandLookup(text[1:2]); f != nil {
+		return "-" + f.Shorthand
+	}
+
+	return ""
 }
 
 // flagError rewrites an error from parsing the command line so that it never
