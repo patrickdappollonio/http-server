@@ -76,7 +76,7 @@ func (s *Server) resolvePublic(name string) (root, inside string, err error) {
 }
 
 // usePublic calls fn with what name leads to, as a path in the served folder
-// that can't leave it. A missing file gets a second look: links get re-pointed.
+// that can't leave it. A 404 gets a second look first: links get re-pointed.
 func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside string) (T, error)) (T, error) {
 	use := func() (T, error) {
 		var zero T
@@ -100,7 +100,7 @@ func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside stri
 	}
 
 	result, err := use()
-	if errors.Is(err, fs.ErrNotExist) {
+	if isMissing(err) {
 		return use()
 	}
 	return result, err
