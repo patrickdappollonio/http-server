@@ -39,52 +39,64 @@ func localName(urlPath string) (string, bool) {
 	return filepath.FromSlash(name), filepath.IsLocal(name)
 }
 
-// resolvePublic returns where name, a path relative to the served folder, leads
-// to. It returns errNotPublic if that is outside the served folder or hidden.
-func (s *Server) resolvePublic(name string) (string, error) {
+// resolvePublic returns the served folder and the path inside it that name
+// leads to, both free of links, or errNotPublic if that is outside or hidden.
+func (s *Server) resolvePublic(name string) (root, inside string, err error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
-		return "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, err := evalLinks(served)
+	root, err = evalLinks(served)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	location, err := evalLinks(filepath.Join(root, name))
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
 			// The failure may describe something outside the served folder.
-			return "", errNotPublic
+			return "", "", errNotPublic
 		}
-		return "", err
+		return "", "", err
 	}
 
-	inside, err := filepath.Rel(root, location)
+	inside, err = filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
-		return "", errNotPublic
+		return "", "", errNotPublic
 	}
 
 	for segment := range strings.SplitSeq(inside, string(filepath.Separator)) {
 		if s.isFiltered(segment) {
-			return "", errNotPublic
+			return "", "", errNotPublic
 		}
 	}
 
-	return location, nil
+	return root, inside, nil
 }
 
-// usePublic calls fn with the location that name leads to. A missing file gets
-// a second look: a link may have been re-pointed after it was resolved.
-func usePublic[T any](s *Server, name string, fn func(location string) (T, error)) (T, error) {
+// usePublic calls fn with what name leads to, as a path in the served folder
+// that can't leave it. A missing file gets a second look: links get re-pointed.
+func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside string) (T, error)) (T, error) {
 	use := func() (T, error) {
-		location, err := s.resolvePublic(name)
+		var zero T
+
+		served, inside, err := s.resolvePublic(name)
 		if err != nil {
-			var zero T
 			return zero, err
 		}
-		return fn(location)
+
+		root, err := os.OpenRoot(served)
+		if err != nil {
+			return zero, err //nolint:wrapcheck // the error already names the path
+		}
+		defer root.Close()
+
+		result, err := fn(root, inside)
+		if leavesRoot(root, err) {
+			return zero, errNotPublic
+		}
+		return result, err
 	}
 
 	result, err := use()
@@ -94,26 +106,49 @@ func usePublic[T any](s *Server, name string, fn func(location string) (T, error
 	return result, err
 }
 
+// leavesRoot returns true if err is what root answers for a path leading out
+// of it. The os package keeps that error to itself, so root is asked for it.
+func leavesRoot(root *os.Root, err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var refusal *fs.PathError
+	_, absolute := root.Lstat(string(filepath.Separator))
+	return errors.As(absolute, &refusal) && errors.Is(err, refusal.Err)
+}
+
 // statPublic describes the file or folder that name leads to.
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
-	return usePublic(s, name, func(location string) (os.FileInfo, error) {
-		return s.checkPublic(os.Stat(location))
+	return usePublic(s, name, func(root *os.Root, inside string) (os.FileInfo, error) {
+		return s.checkPublic(root.Stat(inside))
 	})
 }
 
 // openPublic opens the file or folder that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
-	return usePublic(s, name, s.openChecked)
+	return usePublic(s, name, func(root *os.Root, inside string) (*os.File, error) {
+		return s.openChecked(root.Stat, root.Open, inside)
+	})
 }
 
-// openChecked opens the file or folder at location if checkPublic allows it.
-func (s *Server) openChecked(location string) (*os.File, error) {
+// openPublicFolder opens the folder that name leads to as a root of its own,
+// which keeps describing that folder's entries if the folder is moved.
+func (s *Server) openPublicFolder(name string) (*os.Root, error) {
+	return usePublic(s, name, func(root *os.Root, inside string) (*os.Root, error) {
+		return root.OpenRoot(inside) //nolint:wrapcheck // the error already names the path
+	})
+}
+
+// openChecked opens the file or folder that stat and open find at location,
+// if checkPublic allows it.
+func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(string) (*os.File, error), location string) (*os.File, error) {
 	// Opening a named pipe waits for a writer, so look at the file first.
-	if _, err := s.checkPublic(os.Stat(location)); err != nil {
+	if _, err := s.checkPublic(stat(location)); err != nil {
 		return nil, err
 	}
 
-	f, err := os.Open(location) //nolint:gosec // callers pass resolved locations
+	f, err := open(location)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // the error already names the path
 	}

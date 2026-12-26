@@ -128,7 +128,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 	var f *os.File
 	location, err := s.resolveNotFoundPage()
 	if err == nil {
-		f, err = s.openChecked(location)
+		f, err = s.openChecked(os.Stat, os.Open, location)
 	}
 	if err != nil {
 		s.printWarningf("unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
@@ -230,7 +230,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 
 	// Open the directory path and read all files
-	dir, err := s.openPublic(name)
+	dir, err := s.openPublicFolder(name)
 	if err != nil {
 		// If the directory doesn't exist, render an appropriate message
 		if isMissing(err) {
@@ -245,9 +245,10 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		return
 	}
 
-	// Read all files in the directory then close the directory
-	list, err := dir.ReadDir(-1)
-	dir.Close()
+	defer dir.Close()
+
+	// Read all files in the directory
+	list, err := fs.ReadDir(dir.FS(), ".")
 
 	// Handle error on readdir call
 	if err != nil {
@@ -264,7 +265,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Generate a list of FileInfo objects
 	files := make([]os.FileInfo, 0, len(list))
 	for _, f := range list {
-		fi, err := f.Info()
+		fi, err := dir.Lstat(f.Name())
 		if err != nil {
 			s.printWarningf("unable to stat file %q: %s", f.Name(), err)
 			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
