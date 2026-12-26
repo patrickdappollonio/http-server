@@ -505,6 +505,10 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			Args:  []string{"--password", "hunter2-fake"},
 			Files: map[string]string{file: "username: bobfake\n"},
 		}},
+		{"both flags over a list in the settings file", settingsRun{
+			Args:  []string{"--username", "bobfake", "--password", "hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\n"},
+		}},
 	}
 
 	for _, tt := range pairs {
@@ -521,6 +525,15 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			}
 		})
 	}
+
+	t.Run("a password may start with a dash", func(t *testing.T) {
+		s := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "--hunter2-fake", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the login, got %d", got.Status)
+		}
+	})
 
 	t.Run("an empty username and password mean no login", func(t *testing.T) {
 		s := settingsRun{
@@ -713,6 +726,18 @@ func settingsListJourneys(t *testing.T, bin string) {
 		}
 	})
 
+	t.Run("an empty list in the settings file downloads nothing", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: []\n"})}.start(t, bin)
+
+		expect(t, s, false, false, false)
+	})
+
+	t.Run("an empty text in the command line downloads nothing", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Args: []string{"--force-download-extensions", ""}}.start(t, bin)
+
+		expect(t, s, false, false, false)
+	})
+
 	// The comma forms have always worked
 	t.Run("comma separated text in the settings file", func(t *testing.T) {
 		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: jpg,min.js\n"})}.start(t, bin)
@@ -788,6 +813,12 @@ func settingsNameJourneys(t *testing.T, bin string) {
 			name:    "several unknown settings",
 			content: "first-oddity: 1\nsecond-oddity: 2\n",
 			want:    []string{"first-oddity", "second-oddity"},
+		},
+		{
+			name:    "a misspelled setting merged from a mapping",
+			content: "<<: {pasword: hunter2-fake}\ntitle: fine\n",
+			want:    []string{file, "pasword", "password"},
+			absent:  []string{"hunter2-fake"},
 		},
 	}
 
@@ -975,6 +1006,18 @@ func settingsValueJourneys(t *testing.T, bin string) {
 	}
 }
 
+// settingsLink returns a setup step that creates a link called name in the
+// working directory.
+func settingsLink(target, name string) func(t *testing.T, dir string) {
+	return func(t *testing.T, dir string) {
+		t.Helper()
+
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Skipf("unable to create a link: %v", err)
+		}
+	}
+}
+
 // settingsFileJourneys covers the settings file being found, read and parsed.
 func settingsFileJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
@@ -1078,6 +1121,49 @@ func settingsFileJourneys(t *testing.T, bin string) {
 
 		settingsExpectContains(t, s.refused(t), file)
 	})
+
+	t.Run("a link that leads back to itself in place of the file stops startup", func(t *testing.T) {
+		s := settingsRun{Setup: settingsLink(file, file)}.start(t, bin)
+
+		settingsExpectContains(t, s.refused(t), file)
+	})
+
+	loads := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"a link to a file elsewhere", settingsRun{
+			Files: map[string]string{"elsewhere/settings": "username: bobfake\npassword: hunter2-fake\n"},
+			Setup: settingsLink(filepath.Join("elsewhere", "settings"), file),
+		}},
+		{"a file with its document marked", settingsRun{Files: map[string]string{
+			file: "# the login\n---\nusername: bobfake\npassword: hunter2-fake\n...\n",
+		}}},
+		{"a file with names in capitals", settingsRun{Files: map[string]string{
+			file: "Username: bobfake\nPASSWORD: hunter2-fake\n",
+		}}},
+		{"a file with settings merged from a mapping", settingsRun{Files: map[string]string{
+			file: "<<: {username: bobfake, password: hunter2-fake}\ntitle: fake\n",
+		}}},
+		{"a file with other settings left without a value", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\ntitle:\njwt-key: ~\nforce-download-extensions:\n",
+		}}},
+	}
+
+	for _, tt := range loads {
+		t.Run("the login is read from "+tt.name, func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
 
 	t.Run("no settings file starts the server", func(t *testing.T) {
 		s := settingsRun{}.start(t, bin)
