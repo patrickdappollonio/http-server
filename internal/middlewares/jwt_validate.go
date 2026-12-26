@@ -28,11 +28,11 @@ const TokenParam = "token"
 
 // RequestTokens returns every JWT token r carries: the one in its
 // Authorization header and the value of each of its token parameters.
-func RequestTokens(r *http.Request) []string {
-	var tokens []string
+func RequestTokens(r *http.Request) *Tokens {
+	tokens := &Tokens{}
 	for _, token := range append([]string{bearerToken(r)}, r.URL.Query()[TokenParam]...) {
 		if token = strings.TrimSpace(token); token != "" {
-			tokens = append(tokens, token)
+			tokens.values = append(tokens.values, token)
 		}
 	}
 
@@ -150,7 +150,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 
 			// Logging successful authentication
 			if user := claims["sub"]; user != nil {
-				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", HideTokens(r.URL.Path, RequestTokens(r)), user)
+				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", RequestTokens(r).HideIn(r.URL.Path), user)
 
 				if issuer := claims["iss"]; issuer != nil {
 					s += fmt.Sprintf(" (issuer: %q)", issuer)

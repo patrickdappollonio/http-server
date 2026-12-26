@@ -51,7 +51,7 @@ func NoStoreTokenRedirects(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(&tokenRedirectWriter{
 			ResponseWriter: w,
-			requestToken:   len(RequestTokens(r)) > 0 || len(tokenParamSpans(r.URL.RequestURI())) > 0,
+			requestToken:   RequestTokens(r).Any() || len(tokenParamSpans(r.URL.RequestURI())) > 0,
 		}, r)
 	})
 }

@@ -69,7 +69,7 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 				return
 			}
 
-			line := fmt.Sprintf("REDIR %q -> %q (status: %d)", middlewares.HideTokens(r.URL.RequestURI(), tokens), middlewares.HideTokens(destination, tokens), statusCode)
+			line := fmt.Sprintf("REDIR %q -> %q (status: %d)", tokens.HideIn(r.URL.RequestURI()), tokens.HideIn(destination), statusCode)
 			fmt.Fprintln(logger, middlewares.EscapeLogText(line))
 			http.Redirect(w, r, destination, statusCode) //nolint:gosec // destinations come from the operator-provided redirects file; redirecting to external URLs is an intended feature
 		})
@@ -80,7 +80,7 @@ var ErrNoMatchingRule = errors.New("no matching rule")
 
 // DereferenceDestination returns the destination URL and status code for a given request URI
 // that carries the given JWT tokens.
-func (e *Engine) DereferenceDestination(requestURI string, tokens []string) (string, int, error) {
+func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.Tokens) (string, int, error) {
 	u, err := url.ParseRequestURI(requestURI)
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid request URI %q: %w", requestURI, err)
@@ -116,10 +116,10 @@ func (rule *RedirectRule) capturesToken() bool {
 
 // destinationWithoutTokens returns the destination with none of tokens in what
 // comes from the request: the captured values in params, and rawQuery.
-func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens []string) string {
+func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
 	withholdTokens(params, tokens)
 	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens), rule.KeepQueryParams)
-	if !middlewares.HoldsToken(destination, tokens) {
+	if !tokens.In(destination) {
 		return destination
 	}
 
@@ -132,9 +132,9 @@ func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, raw
 }
 
 // withholdTokens empties the captured values that hold one of tokens.
-func withholdTokens(params map[string]string, tokens []string) {
+func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 	for name, value := range params {
-		if middlewares.HoldsToken(value, tokens) {
+		if tokens.In(value) {
 			params[name] = ""
 		}
 	}
@@ -142,10 +142,10 @@ func withholdTokens(params map[string]string, tokens []string) {
 
 // queryWithoutTokens returns rawQuery without the token parameter and without
 // the parameters that hold one of tokens.
-func queryWithoutTokens(rawQuery string, tokens []string) string {
+func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
-		if !middlewares.IsTokenParam(pair) && !middlewares.HoldsToken(pair, tokens) {
+		if !middlewares.IsTokenParam(pair) && !tokens.In(pair) {
 			kept = append(kept, pair)
 		}
 	}

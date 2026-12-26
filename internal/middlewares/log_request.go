@@ -72,24 +72,35 @@ func isInvisible(r rune) bool {
 		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
-// HoldsToken reports whether text holds one of tokens, encoded or not.
-func HoldsToken(text string, tokens []string) bool {
-	for _, token := range tokens {
-		if len(tokenSpans(text, token)) > 0 {
-			return true
-		}
-	}
-
-	return false
+// Tokens are the JWT tokens a request carries. A search for them reads the
+// text once, however many tokens there are.
+type Tokens struct {
+	values []string
+	nodes  []tokenNode // trie of values, built by the first search
 }
 
-// HideTokens returns rawURL with the values of its token parameters, and every
-// other place that holds one of tokens, encoded or not, replaced by REDACTED.
-func HideTokens(rawURL string, tokens []string) string {
-	spans := tokenParamSpans(rawURL)
-	for _, token := range tokens {
-		spans = append(spans, tokenSpans(rawURL, token)...)
-	}
+// tokenNode is a node of the trie that a search walks one byte at a time.
+type tokenNode struct {
+	char           byte
+	child, sibling int32 // first child and next sibling, 0 for none
+	fallback       int32 // node of the longest proper suffix of this node's text in the trie
+	longest        int32 // length of the longest token that ends here, 0 for none
+}
+
+// Any reports whether the request carries a token.
+func (t *Tokens) Any() bool {
+	return len(t.values) > 0
+}
+
+// In reports whether text holds one of the tokens, encoded or not.
+func (t *Tokens) In(text string) bool {
+	return len(t.spans(text)) > 0
+}
+
+// HideIn returns rawURL with the values of its token parameters, and every
+// other place that holds one of the tokens, encoded or not, replaced by REDACTED.
+func (t *Tokens) HideIn(rawURL string) string {
+	spans := append(tokenParamSpans(rawURL), t.spans(rawURL)...)
 	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
 
 	var b strings.Builder
@@ -104,6 +115,92 @@ func HideTokens(rawURL string, tokens []string) string {
 	b.WriteString(rawURL[shown:])
 
 	return b.String()
+}
+
+// spans returns the parts of text that are a token, encoded or not.
+func (t *Tokens) spans(text string) []span {
+	if !t.Any() {
+		return nil
+	}
+	if t.nodes == nil {
+		t.build()
+	}
+
+	spans := t.find(text)
+	if decoded, positions := decodeFully(text); decoded != text {
+		for _, found := range t.find(decoded) {
+			spans = append(spans, span{positions[found.start], positions[found.end]})
+		}
+	}
+
+	return spans
+}
+
+// find returns, for each place in text where a token ends, the longest token
+// that ends there.
+func (t *Tokens) find(text string) []span {
+	var spans []span
+	at := int32(0)
+	for i := range len(text) {
+		at = t.step(at, text[i])
+		if length := int(t.nodes[at].longest); length > 0 {
+			spans = append(spans, span{i + 1 - length, i + 1})
+		}
+	}
+
+	return spans
+}
+
+// step returns the node that char leads to from node at: the one of the
+// longest suffix of the text read so far that the trie holds.
+func (t *Tokens) step(at int32, char byte) int32 {
+	for {
+		if next := t.childOf(at, char); next != 0 || at == 0 {
+			return next
+		}
+		at = t.nodes[at].fallback
+	}
+}
+
+func (t *Tokens) childOf(at int32, char byte) int32 {
+	for next := t.nodes[at].child; next != 0; next = t.nodes[next].sibling {
+		if t.nodes[next].char == char {
+			return next
+		}
+	}
+
+	return 0
+}
+
+func (t *Tokens) build() {
+	t.nodes = make([]tokenNode, 1)
+	for _, token := range t.values {
+		at := int32(0)
+		for i := range len(token) {
+			next := t.childOf(at, token[i])
+			if next == 0 {
+				next = int32(len(t.nodes))
+				t.nodes = append(t.nodes, tokenNode{char: token[i], sibling: t.nodes[at].child})
+				t.nodes[at].child = next
+			}
+			at = next
+		}
+		t.nodes[at].longest = int32(len(token))
+	}
+
+	// Breadth first: a fallback is nearer the root than its node, so it is
+	// complete when the node needs it.
+	for queue := []int32{0}; len(queue) > 0; queue = queue[1:] {
+		at := queue[0]
+		for next := t.nodes[at].child; next != 0; next = t.nodes[next].sibling {
+			node := &t.nodes[next]
+			if at != 0 {
+				node.fallback = t.step(t.nodes[at].fallback, node.char)
+			}
+			node.longest = max(node.longest, t.nodes[node.fallback].longest)
+			queue = append(queue, next)
+		}
+	}
 }
 
 // tokenParamSpans returns the values of the token parameters in the query of
@@ -128,37 +225,6 @@ func tokenParamSpans(rawURL string) []span {
 
 // span is the part of a text from start up to end.
 type span struct{ start, end int }
-
-// tokenSpans returns the parts of text that are token, encoded or not.
-func tokenSpans(text, token string) []span {
-	if len(text) < len(token) {
-		return nil
-	}
-
-	var spans []span
-	for start := 0; ; {
-		i := strings.Index(text[start:], token)
-		if i < 0 {
-			break
-		}
-
-		start += i + len(token)
-		spans = append(spans, span{start - len(token), start})
-	}
-
-	decoded, positions := decodeFully(text)
-	for start := 0; ; {
-		i := strings.Index(decoded[start:], token)
-		if i < 0 {
-			break
-		}
-
-		start += i + len(token)
-		spans = append(spans, span{positions[start-len(token)], positions[start]})
-	}
-
-	return spans
-}
 
 // decodeFully undoes the query encoding of text however many times it was
 // applied. It also returns where in text each decoded byte starts, followed by
@@ -216,7 +282,7 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 				urlpath = r.URL.Path + "?" + querystrings.Encode()
 			}
 
-			urlpath = EscapeLogText(HideTokens(urlpath, RequestTokens(r)))
+			urlpath = EscapeLogText(RequestTokens(r).HideIn(urlpath))
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode
