@@ -796,3 +796,32 @@ func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
 	}
 	visitors.Wait()
 }
+
+// The os package has no exported error for a path that leads out of a root, so
+// the server compares with what the root answers for a path that surely does.
+func TestLeavesRootRecognizesOnlyPathsLeadingOut(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	link(t, "../outside.txt", served, "relative.txt")
+	link(t, filepath.Join(served, "page.txt"), served, "absolute.txt")
+	link(t, "page.txt", served, "inside.txt")
+
+	root, err := os.OpenRoot(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	for name, want := range map[string]bool{
+		"relative.txt": true,
+		"absolute.txt": true,
+		"inside.txt":   false,
+		"page.txt":     false,
+		"missing.txt":  false,
+		"page.txt/x":   false,
+	} {
+		_, err := root.Stat(name)
+		if got := leavesRoot(root, err); got != want {
+			t.Errorf("leavesRoot(root, %v) = %v, want %v", err, got, want)
+		}
+	}
+}
