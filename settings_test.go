@@ -284,6 +284,7 @@ func TestSettings(t *testing.T) {
 	t.Run("list", func(t *testing.T) { settingsListJourneys(t, bin) })
 	t.Run("ambient", func(t *testing.T) { settingsAmbientJourneys(t, bin) })
 	t.Run("login", func(t *testing.T) { settingsLoginJourneys(t, bin) })
+	t.Run("secrets", func(t *testing.T) { settingsSecretJourneys(t, bin) })
 }
 
 // settingsJWTKey is a fake signing key long enough to avoid the short key warning.
@@ -300,6 +301,57 @@ func settingsToken(t *testing.T) string {
 	}
 
 	return token
+}
+
+// settingsSecretJourneys covers the username, password and JWT key staying
+// out of the messages printed when startup stops.
+func settingsSecretJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	secrets := []string{"bobfake", "hunter2-fake", settingsJWTKey}
+
+	conflicts := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"all three in the flags", settingsRun{Args: []string{
+			"--username", "bobfake", "--password", "hunter2-fake", "--jwt-key", settingsJWTKey,
+		}}},
+		{"all three in the environment", settingsRun{Env: []string{
+			"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake", "JWT_KEY=" + settingsJWTKey,
+		}}},
+		{"all three in the settings file", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\njwt-key: " + settingsJWTKey + "\n",
+		}}},
+		{"a username with a password from another place", settingsRun{
+			Args:  []string{"--username", "bobfake", "--jwt-key", settingsJWTKey},
+			Files: map[string]string{file: "password: hunter2-fake\n"},
+		}},
+		{"a username and a JWT key", settingsRun{Args: []string{
+			"--username", "bobfake", "--jwt-key", settingsJWTKey,
+		}}},
+	}
+
+	for _, tt := range conflicts {
+		t.Run("a login next to a JWT key, "+tt.name+", stops startup without printing them", func(t *testing.T) {
+			settingsExpectAbsent(t, tt.run.start(t, bin).refused(t), secrets...)
+		})
+	}
+
+	t.Run("a login next to a JWT key says what conflicts", func(t *testing.T) {
+		out := settingsRun{Args: []string{
+			"--username", "bobfake", "--password", "hunter2-fake", "--jwt-key", settingsJWTKey,
+		}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "username", "password", "jwt-key")
+	})
+
+	// Only the secrets are left out of the messages
+	t.Run("another setting still shows its value", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--pathprefix", "no-slashes-here"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "pathprefix", "no-slashes-here")
+	})
 }
 
 // settingsLoginJourneys covers a username and a password, which only make
