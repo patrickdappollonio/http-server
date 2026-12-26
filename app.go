@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/csv"
@@ -15,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
@@ -47,12 +47,6 @@ func run() error {
 		logger.Printf("Unable to set max procs: %s -- will continue without setting them", err)
 		undoFn()
 	}
-
-	// Create a piped reader/writer for logging
-	// then intercept logging statements as they
-	// come to prepend dates
-	pr, pw := io.Pipe()
-	go sendPipeToLogger(logger, pr)
 
 	// Create the root command
 	rootCmd := &cobra.Command{
@@ -98,7 +92,11 @@ func run() error {
 
 			// Add custom CSS file to skip force download list if specified
 			if srv.CustomCSS != "" {
-				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, srv.CustomCSS)
+				stylesheet, err := filepath.Abs(srv.CustomCSS)
+				if err != nil {
+					return fmt.Errorf("unable to find custom CSS file %q: %w", srv.CustomCSS, err)
+				}
+				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, stylesheet)
 			}
 
 			// Load redirections file if enabled
@@ -114,17 +112,17 @@ func run() error {
 		},
 	}
 
-	// Customize writer inside the command
-	rootCmd.SetOut(pw)
+	// Prepend dates to everything the command and the server print
+	rootCmd.SetOut(&lineLogger{logger: logger})
 
-	// Configure a custom help command to avoid writing to the customized pipe
+	// Configure a custom help command to avoid writing to the customized writer
 	originalHelp := rootCmd.HelpFunc()
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
 		cmd.SetOut(os.Stdout)
 		originalHelp(cmd, args)
 	})
 
-	// Configure a custom usage command to avoid writing to the customized pipe
+	// Configure a custom usage command to avoid writing to the customized writer
 	origUsage := rootCmd.UsageFunc()
 	rootCmd.SetUsageFunc(func(cmd *cobra.Command) error {
 		cmd.SetOut(os.Stdout)
@@ -174,19 +172,29 @@ var errStrayWord = errors.New("the command line has a word that is not a flag, n
 	"its value follows a space or comes right after an equals sign, and a true or false flag only takes a value " +
 	"with an equals sign, as in \"--gzip=false\"; \"--help\" lists every flag")
 
-// sendPipeToLogger reads from the pipe and sends the output to the logger
-func sendPipeToLogger(logger *log.Logger, pipe io.Reader) {
-	// Scan the log messages per line
-	scanner := bufio.NewScanner(pipe)
+// lineLogger sends each line written to it, of any length, to a logger.
+// A finished line has reached the logger's output when Write returns.
+type lineLogger struct {
+	logger *log.Logger
 
-	// Print every new line to the logger
-	for scanner.Scan() {
-		logger.Println(scanner.Text())
-	}
+	mu      sync.Mutex
+	pending []byte // start of a line whose end is not written yet
+}
 
-	// Err renders the first non-EOF error found
-	if err := scanner.Err(); err != nil {
-		logger.Println("Error writing pipe:", err)
+func (l *lineLogger) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.pending = append(l.pending, p...)
+
+	for {
+		line, rest, found := bytes.Cut(l.pending, []byte("\n"))
+		if !found {
+			return len(p), nil
+		}
+
+		l.logger.Println(string(bytes.TrimSuffix(line, []byte("\r"))))
+		l.pending = rest
 	}
 }
 

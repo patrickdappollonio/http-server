@@ -1,5 +1,20 @@
 # Static file server
 
-The core nature of `http-server` is to be a static file server. You can serve any folder in the node where `http-server` is running. **None of the files are hidden**, which means if the user that's executing `http-server` can see them, then they will be listed. The only exception is the `.http-server.yaml` configuration file, which is removed from view and direct access, since it may contain sensitive information.
+The core nature of `http-server` is to be a static file server. You can serve any folder in the node where `http-server` is running. Files are not hidden, which means if the user that's executing `http-server` can see them, then they will be listed, with these exceptions:
+
+* **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup stay hidden until the server stops.
+* **Links leading outside the served folder.** They are not listed and answer `404 Not Found`. This can't be turned off: to serve such files, copy them into the served folder or mount them there. Links between files in the served folder work, and the served folder itself can be a link.
+* **Named pipes, devices and broken links.** They are not listed and answer `404 Not Found`.
+* **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission.
+
+The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file.
 
 The files served are type-hinted and their `Content-Type` header set through this method. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
+
+## Slow and idle connections
+
+A visitor has 10 seconds to send a request, including its body if it has one, and the connection is closed if the request is not complete by then. A connection that is kept open between requests is closed after 11 minutes without one. These limits can't be changed. Downloads have no time limit, however slow or large they are.
+
+## Logs
+
+`http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log or change how a line reads.

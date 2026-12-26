@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type logResponseWriter struct {
@@ -34,6 +36,37 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	lrw.statusCode = statusCode
 }
 
+// EscapeLogText returns text with invalid UTF-8 bytes and every character that
+// is not visible written as escape sequences such as \n, \u202e or \xff.
+// Spaces, visible text in any script, and backslashes stay as they are.
+func EscapeLogText(text string) string {
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, `\x%02x`, text[i])
+		case isInvisible(r):
+			quoted := strconv.QuoteRuneToASCII(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		default:
+			b.WriteRune(r)
+		}
+
+		i += size
+	}
+
+	return b.String()
+}
+
+// isInvisible reports whether r has no visible form of its own. Unicode files
+// some of these, such as variation selectors, under marks and letters.
+func isInvisible(r rune) bool {
+	return !unicode.IsGraphic(r) ||
+		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
 // LogRequest middleware
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -59,6 +92,8 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 				}
 				urlpath = r.URL.Path + "?" + querystrings.Encode()
 			}
+
+			urlpath = EscapeLogText(urlpath)
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode
