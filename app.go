@@ -62,6 +62,7 @@ func run() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 
+		// Accept only flags, each with a value of its own
 		Args: func(cmd *cobra.Command, words []string) error {
 			if err := errors.Join(swallowedFlags(cmd.Flags(), os.Args[1:])...); err != nil {
 				return err
