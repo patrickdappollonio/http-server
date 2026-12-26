@@ -99,8 +99,11 @@ priv fn reject(mut client: Client, mut next: u64, r: Request, status: u64, reaso
     }
     client.pending = false
     client.response.close = true
-    let reply = if status == 405 { message(405, "405 method not allowed") }
-        else { message(status, "$status ${status_text(status)}") }
+    let reply = if status == 405 {
+        let denied = message(405, "405 method not allowed")
+        denied.headers = "Allow: GET, HEAD\r\n"
+        denied
+    } else { message(status, "$status ${status_text(status)}") }
     prepare_reply(mut client.response, r, move reply)
 }
 
@@ -160,6 +163,20 @@ priv fn drain_body(mut body: RequestBody, mut rx: std.bytes.Bytes) -> DrainResul
     .More
 }
 
+priv fn rejected_request(rx: [u8], limit: u64) -> Request {
+    let end = std.num.min(rx.len, limit)
+    let line = 0u64
+    while line < end && rx[line] != '\r' && rx[line] != '\n' { line += 1 }
+    let start = 0u64
+    let method = http.parse_method(rx, line, mut start) ?? .Get
+    let legacy = line + 1 < end && rx[line] == '\r' && rx[line + 1] == '\n' &&
+        std.bytes.ends_with(rx[0..line], " HTTP/1.0")
+    Request {
+        method: http.method_name(method)
+        proto: if legacy { "HTTP/1.0" } else { "HTTP/1.1" }
+    }
+}
+
 priv fn prepare_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let expect = false
@@ -168,8 +185,9 @@ priv fn prepare_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>
         match http.next_head(client.rx.view_of(), mut client.scan, limits) {
             .More => return,
             .Refused { status, .. } => {
-                if status == 501 { reject(mut client, mut clients.rejection, Request {}, 405, "unsupported method") }
-                else { reject(mut client, mut clients.rejection, Request {}, status.to_u64(), "invalid header") }
+                let invalid = rejected_request(client.rx.view_of(), limits.max_head)
+                if status == 501 { reject(mut client, mut clients.rejection, invalid, 405, "unsupported method") }
+                else { reject(mut client, mut clients.rejection, invalid, status.to_u64(), "invalid header") }
                 return
             },
             .Whole { head, end } => {

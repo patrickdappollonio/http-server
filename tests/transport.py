@@ -57,10 +57,19 @@ def check_framing(binary, root):
                     data = stream.read()
                     assert data.startswith(b"HTTP/1.1 200 ") and b"\r\n\r\nOKHTTP/1.1 200 " in data, data
                     assert data.endswith(SMALL_BODY), data
+        for target in (b"/%00", b"/%ZZ", b"*"):
+            with connect() as client, client.makefile("rb") as stream:
+                client.sendall(b"HEAD " + target + b" HTTP/1.0\r\nHost: test\r\n\r\n")
+                data = stream.read()
+                assert data.startswith(b"HTTP/1.0 400 ") and data.partition(b"\r\n\r\n")[1:] == (b"\r\n\r\n", b""), data
         with connect() as client, client.makefile("rb") as stream:
-            client.sendall(b"HEAD /%00 HTTP/1.0\r\nHost: test\r\n\r\n")
+            client.sendall(b"INVALID / HTTP/1.0\r\nHost: test\r\n\r\n")
             data = stream.read()
-            assert data.startswith(b"HTTP/1.0 400 ") and data.endswith(b"\r\n\r\n"), data
+            assert data.startswith(b"HTTP/1.0 405 ") and b"\r\nAllow: GET, HEAD\r\n" in data, data
+        with connect() as client, client.makefile("rb") as stream:
+            client.sendall(b"?\r\nHEAD / HTTP/1.0\r\n\r\n")
+            data = stream.read()
+            assert data.startswith(b"HTTP/1.1 400 ") and data.partition(b"\r\n\r\n")[2], data
         with connect() as client, client.makefile("rb") as stream:
             client.sendall(first + b"Transfer-Encoding: chunked\r\n\r\ninvalid\r\n" + last)
             data = stream.read()
