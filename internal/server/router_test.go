@@ -408,3 +408,124 @@ func TestRedirectLogHidesToken(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheControlBehindLogin(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	const (
+		bearer      = "jwt"
+		password    = "password"
+		revalidate  = "private, no-cache"
+		notStored   = "no-store"
+		assetPolicy = "public, max-age=31536000"
+	)
+
+	files := map[string]string{
+		"a.txt":      "hello",
+		"empty.txt":  "",
+		"dir/b.txt":  "hello",
+		"404.html":   "gone",
+		"index.html": "home",
+		"_redirections": `/old?! /new permanent
+/go?! https://example.test/x permanent
+/fixed /a.txt?token=abc permanent
+/plain /a.txt permanent`,
+	}
+
+	tests := []struct {
+		name       string
+		login      string // empty for a site without a login
+		target     string
+		header     string
+		anonymous  bool
+		custom404  bool
+		noETag     bool
+		wantStatus int
+		want       string
+	}{
+		{name: "file", login: bearer, target: "/a.txt", wantStatus: 200, want: revalidate},
+		{name: "file with the token in the URL", login: bearer, target: "/a.txt?token=" + token, anonymous: true, wantStatus: 200, want: revalidate},
+		{name: "file with username and password", login: password, target: "/a.txt", wantStatus: 200, want: revalidate},
+		{name: "file without etag support", login: bearer, target: "/a.txt", noETag: true, wantStatus: 200, want: revalidate},
+		{name: "empty file", login: bearer, target: "/empty.txt", wantStatus: 200, want: revalidate},
+		{name: "directory index", login: bearer, target: "/", wantStatus: 200, want: revalidate},
+		{name: "partial download", login: bearer, target: "/a.txt", header: "Range: bytes=1-2", wantStatus: 206, want: revalidate},
+		{name: "unchanged since the last visit", login: bearer, target: "/a.txt", header: "If-Modified-Since: Fri, 31 Dec 2100 00:00:00 GMT", wantStatus: 304, want: revalidate},
+		{name: "range outside the file", login: bearer, target: "/a.txt", header: "Range: bytes=90-99", wantStatus: 416, want: revalidate},
+		{name: "range outside the file without etag support", login: password, target: "/a.txt", header: "Range: bytes=90-99", noETag: true, wantStatus: 416, want: revalidate},
+		{name: "missing file", login: bearer, target: "/gone", wantStatus: 404, want: revalidate},
+		{name: "custom page for a missing file", login: bearer, target: "/gone", custom404: true, wantStatus: 404, want: revalidate},
+		{name: "range outside the custom page for a missing file", login: bearer, target: "/gone", header: "Range: bytes=90-99", custom404: true, wantStatus: 404, want: revalidate},
+		{name: "no token", login: bearer, target: "/a.txt", anonymous: true, wantStatus: 401, want: revalidate},
+		{name: "no password", login: password, target: "/a.txt", anonymous: true, wantStatus: 401, want: revalidate},
+		{name: "directory without its slash with a password", login: password, target: "/dir", wantStatus: 301, want: revalidate},
+
+		{name: "redirect keeping the token", login: bearer, target: "/old?token=" + token, anonymous: true, wantStatus: 301, want: notStored},
+		{name: "redirect dropping the token", login: bearer, target: "/go?%74oken=" + token, anonymous: true, wantStatus: 301, want: notStored},
+		{name: "redirect to a destination with a token", login: bearer, target: "/fixed", anonymous: true, wantStatus: 301, want: notStored},
+		{name: "directory without its slash with the token in the URL", login: bearer, target: "/dir?token=" + token, anonymous: true, wantStatus: 301, want: notStored},
+		{name: "index file with the token in the URL", login: bearer, target: "/index.html?token=" + token, anonymous: true, wantStatus: 301, want: notStored},
+
+		{name: "redirect without a token", login: bearer, target: "/plain", anonymous: true, wantStatus: 301, want: ""},
+		{name: "static asset", login: bearer, target: "/_/assets/style.css", anonymous: true, wantStatus: 200, want: assetPolicy},
+		{name: "file on a site without a login", target: "/a.txt", wantStatus: 200, want: ""},
+		{name: "missing file on a site without a login", target: "/gone", wantStatus: 404, want: ""},
+		{name: "redirect with a token parameter on a site without a login", target: "/old?token=abc", wantStatus: 301, want: ""},
+		{name: "redirect with a token parameter on a site with a password", login: password, target: "/old?token=abc", wantStatus: 301, want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, tt.header)
+			}
+
+			s := &Server{ETagDisabled: tt.noETag}
+			switch tt.login {
+			case bearer:
+				s.JWTSigningKey = logEscapeKey
+				if !tt.anonymous {
+					headers = append(headers, "Authorization: Bearer "+token)
+				}
+			case password:
+				s.Username, s.Password = "alice", "pass"
+				if !tt.anonymous {
+					headers = append(headers, "Authorization: Basic YWxpY2U6cGFzcw==")
+				}
+			}
+			site := startRouterSite(t, s, files)
+			if tt.custom404 {
+				s.CustomNotFoundPage = filepath.Join(s.Path, "404.html")
+			}
+
+			res := site.get(t, tt.target, headers...)
+
+			if res.StatusCode != tt.wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, tt.wantStatus)
+			}
+			if got := strings.Join(res.Header.Values("Cache-Control"), "; "); got != tt.want {
+				t.Errorf("GET %s has Cache-Control %q, want %q", tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRepeatVisitBehindLoginIsNotModified(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	site := startRouterSite(t, &Server{JWTSigningKey: logEscapeKey}, map[string]string{"a.txt": "hello"})
+
+	first := site.get(t, "/a.txt?token="+token)
+	etag := first.Header.Get("Etag")
+	if first.StatusCode != http.StatusOK || etag == "" {
+		t.Fatalf("first visit answered %d with ETag %q, want %d with an ETag", first.StatusCode, etag, http.StatusOK)
+	}
+
+	repeat := site.get(t, "/a.txt?token="+token, "If-None-Match: "+etag)
+
+	if repeat.StatusCode != http.StatusNotModified {
+		t.Errorf("repeat visit answered %d, want %d", repeat.StatusCode, http.StatusNotModified)
+	}
+	if got := repeat.Header.Get("Cache-Control"); got != "private, no-cache" {
+		t.Errorf("repeat visit has Cache-Control %q, want %q", got, "private, no-cache")
+	}
+}
