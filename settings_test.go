@@ -392,6 +392,8 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a misspelled flag that has digits", []string{"--custom-404-cod=hunter2-fake"}, []string{"\"--custom-404-cod\"", "\"--custom-404-code\""}},
 		{"an unknown flag holding digits", []string{"--hunter2-fake"}, []string{"unknown flag"}},
 		{"a colon after the flag", []string{"--password:hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
+		{"a colon after an unknown flag", []string{"--secret:hunter-fake"}, []string{"unknown flag"}},
+		{"an unknown flag of one letter", []string{"-x"}, []string{"unknown flag \"-x\""}},
 		{"a flag and its value in one argument", []string{"--password hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
 		{"a value run into the flag", []string{"--passwordhunter-fake"}, []string{"unknown flag"}},
 		{"a value run into a misspelled flag", []string{"--paswordhunter-fake"}, []string{"unknown flag"}},
@@ -626,6 +628,12 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		out := settingsRun{Args: []string{"--path", "missing-fake"}}.start(t, bin).refused(t)
 
 		settingsExpectContains(t, out, "path", "missing-fake")
+	})
+
+	t.Run("a path that is not a folder and is close to the name of a setting still shows", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--path", "titles"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "path", "titles")
 	})
 
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
@@ -1158,6 +1166,24 @@ func settingsNameJourneys(t *testing.T, bin string) {
 			absent:  []string{"12345"},
 		},
 		{
+			name:    "a misspelled setting merged from an anchored mapping",
+			content: "base: &base {pasword: hunter2-fake}\n<<: *base\n",
+			want:    []string{file, "\"pasword\"", "\"password\""},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "an equals sign after a name that is not a setting",
+			content: "apikey=hunter-fake: x\n",
+			want:    []string{file, "unknown setting", "line 1"},
+			absent:  []string{"hunter-fake"},
+		},
+		{
+			name:    "a short value run into the name of a secret setting",
+			content: "title: fine\npasswordqz: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"passwordqz"},
+		},
+		{
 			name:    "a value run into the name of a secret setting",
 			content: "title: fine\npasswordhunter-fake: x\n",
 			want:    []string{file, "unknown setting", "line 2"},
@@ -1217,6 +1243,7 @@ func settingsNameJourneys(t *testing.T, bin string) {
 		{"jwt_key", "jwt-key"},
 		{"jwtkey", "jwt-key"},
 		{"tile", "title"},
+		{"table", ""},
 		{"disable-markdwon", "disable-markdown"},
 		{"pass", ""},
 		{"host", ""},
@@ -1495,6 +1522,29 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// With several of them in the folder, the one loaded is the first in this order
+	names := []string{
+		".http-server.json", ".http-server.toml", ".http-server.yaml", ".http-server.yml",
+		".http-server.properties", ".http-server.props", ".http-server.prop", ".http-server.hcl",
+		".http-server.tfvars", ".http-server.dotenv", ".http-server.env", ".http-server.ini", ".http-server",
+	}
+
+	for i, name := range names[:len(names)-1] {
+		t.Run(name+" is loaded ahead of the names after it", func(t *testing.T) {
+			files := map[string]string{}
+			for _, later := range names[i:] {
+				files[later] = "title: from " + later + "\n"
+			}
+
+			s := settingsRun{Files: files}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>from "+name+"</title>") {
+				t.Errorf("expected the title from %s in the page, got:\n%s", name, got.Body)
+			}
+		})
+	}
+
 	t.Run("a directory in place of the file stops startup", func(t *testing.T) {
 		s := settingsRun{Files: map[string]string{file + "/": ""}}.start(t, bin)
 
@@ -1569,6 +1619,9 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		}}},
 		{"a file that replaces settings merged from a mapping", settingsRun{Files: map[string]string{
 			file: "<<: {username: otherfake, password: other-pass-fake}\nusername: bobfake\npassword: hunter2-fake\n",
+		}}},
+		{"a file with a name written as an alias", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\ntitle: &name banner\n*name : fake\n",
 		}}},
 		{"a file with other settings left without a value", settingsRun{Files: map[string]string{
 			file: "username: bobfake\npassword: hunter2-fake\ntitle:\njwt-key: ~\nforce-download-extensions:\n",
