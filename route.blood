@@ -32,13 +32,23 @@ priv fn location_header(url: str) -> str {
     out.to_str() ?? "/"
 }
 
+priv fn has_uri_scheme(url: str) -> bool {
+    if url.is_empty() || !std.text.is_ascii_alpha(url.byte(0)) { return false }
+    for i in 1..url.len() {
+        let b = url.byte(i)
+        if b == ':' { return true }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
 priv fn redirect_to(r: Request, status: u64, destination: str, external: bool) -> Reply {
     let url = ""
-    if external { url = destination.clone() } else { std.enc.push_percent(mut url, destination, .Path) }
-    if !external || (!url.starts_with("//") && !url.contains("://")) {
+    if external { url = destination.clone() } else { std.enc.push_percent_bytes(mut url, path_bytes(destination), .Path) }
+    if !external || (!url.starts_with("//") && !has_uri_scheme(url)) {
         if !url.starts_with("/") {
-            let cut = std.text.rfind(r.path, "/") ?? 0
-            if cut < r.path.len() { url = "${r.path[0..cut + 1].clone()}$url" }
+            let cut = std.text.rfind(r.escaped_path, "/") ?? 0
+            if cut < r.escaped_path.len() { url = "${r.escaped_path[0..cut + 1].clone()}$url" }
         }
         let end = url.find("?") ?? url.len()
         let path = url[0..end].clone()
@@ -46,7 +56,7 @@ priv fn redirect_to(r: Request, status: u64, destination: str, external: bool) -
         if path.ends_with("/") && !clean.ends_with("/") { clean.push("/") }
         url = "$clean${url[end..url.len()]}"
     }
-    let html = url.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
+    let html = escape_controls(url).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
     let body = if r.method == "GET" { "<a href=\"$html\">${status_text(status)}</a>.\n\n" } else { "" }
     let reply = message(status, body)
     reply.headers = "Location: ${location_header(url)}\r\n"
@@ -86,7 +96,7 @@ pub fn regular_file(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn missing_file(c: Config, r: Request, path: str, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    log_line("[WARNING] >>> attempted to access non-existent path: ${std.text.fmt_quoted(path)}")
+    log_line("[WARNING] >>> attempted to access non-existent path: ${std.text.fmt_quoted(escape_controls(path))}")
     let custom = resolve_custom_page(c) catch {
         std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
         std.sys.IoError { kind, .. } => return access_failure("resolve custom page", c.custom_404, kind),
@@ -117,11 +127,11 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
         std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
     }
     if hidden { return message(404, "404 not found") }
-    let disk = std.sys.Fs.resolve(path) catch {
+    let disk = resolved_path(path) catch {
         std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
     }
     if !within_root(root, disk) { return message(404, "404 not found") }
-    let info = std.sys.Fs.stat(disk) catch {
+    let info = path_stat(disk) catch {
         std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
     }
     if info.kind is .Dir {
@@ -129,11 +139,11 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
         let indexes: Vec<str> = ["index.html", "index.htm"]
         for name in indexes {
             let candidate = disk_join(disk, name)
-            let index = std.sys.Fs.resolve(candidate) catch {
+            let index = resolved_path(candidate) catch {
                 std.sys.IoError { kind: .NotFound, .. } => continue,
                 std.sys.IoError { kind, .. } => return access_failure("resolve index", candidate, kind),
             }
-            let stat = std.sys.Fs.stat(index) catch {
+            let stat = path_stat(index) catch {
                 std.sys.IoError { kind: .NotFound, .. } => continue,
                 std.sys.IoError { kind, .. } => return access_failure("stat index", index, kind),
             }
@@ -154,15 +164,19 @@ priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     let page = checked_page(c, r.path, root, disk, query_value(r.query, "output"), info)
     if !page.diagnostic.is_empty() { log_line(page.diagnostic) }
     let reply = message(page.status, page.body)
+    if page.raw_body is .Some(bytes) {
+        reply.size = bytes.len()
+        reply.bytes = bytes
+    }
     if !page.content_type.is_empty() { reply.kind = page.content_type }
     reply
 }
 
 priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    if resolve_redirect(rules, r.path, r.query) is .Some(to) {
+    if resolve_redirect(rules, r.path, r.query, !c.jwt_key.is_empty()) is .Some(to) {
         let destination = if to.captures_token { "REDACTED" } else { log_destination(to.location) }
-        log_line("REDIR \"${r.path}${log_query(r.query)}\" -> ${std.text.fmt_quoted(destination)} (status: ${to.status})")
+        log_line("REDIR \"${escape_controls(r.path)}${log_query(r.query)}\" -> ${std.text.fmt_quoted(escape_controls(destination))} (status: ${to.status})")
         return redirect_to(r, to.status, to.location, true)
     }
     let indexes: Vec<str> = ["index.html", "index.htm"]
@@ -172,7 +186,7 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
     if r.path == "${c.prefix}_/health" { return message(200, "OK") }
     let assets = assets_base(c)
     if r.path.starts_with(assets) {
-        let reply = embedded_file(r, r.path[assets.len()..r.path.len()].clone())
+        let reply = embedded_file(c, r, r.path[assets.len()..r.path.len()].clone())
         if reply.status < 400 { reply.headers.push("Cache-Control: public, max-age=31536000\r\n") }
         return reply
     }
@@ -181,18 +195,19 @@ priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os
         if "${r.path}/" == c.prefix { return redirect_to(r, 301, c.prefix, false) }
     }
     if !r.path.starts_with(c.prefix) { return http_error(404, "404 page not found") }
-    let result = authenticate(c, r.auth, query_value(r.query, "token"), std.sys.Clock.wall().ns / 1_000_000_000, r.path)
+    let result = authenticate(c, r.auth, query_value(r.query, "token"), std.sys.Clock.wall().ns / 1_000_000_000, escape_controls(r.path))
     if !result.log.is_empty() { log_line(result.log) }
-    if !result.allowed {
-        if !c.jwt_key.is_empty() { return http_error(401, "unauthorized") }
+    if !result.allowed && c.jwt_key.is_empty() {
         return Reply { status: 401, kind: "", headers: "WWW-Authenticate: Basic realm=\"http-server\"\r\n" }
     }
-    content(c, r, mut opened)
+    let reply = if result.allowed { content(c, r, mut opened) } else { http_error(401, "unauthorized") }
+    if !c.jwt_key.is_empty() { reply.headers.push("Cache-Control: private, no-store\r\n") }
+    reply
 }
 
 priv fn route(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    if r.method != "GET" && r.method != "HEAD" { return message(405, "405 method not allowed") }
+    if r.method != "GET" && r.method != "HEAD" { return method_not_allowed() }
     if contains_filtered(r.path) { return http_error(404, "404 not found") }
     let reply = dispatch(c, rules, r, mut opened)
     apply_headers(c, r, mut reply)

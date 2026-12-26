@@ -6,7 +6,7 @@ priv struct RedirectField {
     valid: bool,
 }
 
-priv fn redirect_query(query: str) -> Vec<RedirectField> {
+priv fn redirect_query(query: str, reserve_token: bool = false) -> Vec<RedirectField> {
     let fields: Vec<RedirectField> = []
     for raw in query.split("&") {
         if raw.is_empty() { continue }
@@ -20,6 +20,7 @@ priv fn redirect_query(query: str) -> Vec<RedirectField> {
                 key = pair.before.clone()
             },
         }
+        if reserve_token && key == "token" { continue }
         std.url.decode_component(pair.after, mut value) catch {
             std.Malformed { .. } => {
                 valid = false

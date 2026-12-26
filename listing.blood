@@ -73,14 +73,14 @@ priv struct ListingJson {
 }
 
 priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> Page needs { std.sys.Clock } {
-    let response = ListingJson { current_path: url.clone(), parent_path: parent.clone(), files: [] }
+    let response = ListingJson { current_path: display_path(url), parent_path: display_path(parent), files: [] }
     for file in files {
         response.files.push(ListingJsonEntry {
-            name: file.name.clone(),
+            name: display_path(file.name),
             size: file.size,
             is_directory: file.directory,
             mod_time: listing_date(zone, file.modified, false),
-            path: listing_path(url, file),
+            path: display_path(listing_path(url, file)),
         })
     }
     let json = std.json.encode(response)
@@ -131,13 +131,17 @@ priv fn listing_columns(raw: str) -> str {
     out
 }
 
+priv fn terminal_path(key: str) -> str {
+    escape_controls(key.replace("%", "%25"))
+}
+
 priv fn listing_terminal(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> str needs { std.sys.Clock } {
-    let raw = "Current directory: $url\n"
-    if !parent.is_empty() { raw.push("Parent directory: $parent\n") }
+    let raw = "Current directory: ${terminal_path(url)}\n"
+    if !parent.is_empty() { raw.push("Parent directory: ${terminal_path(parent)}\n") }
     raw.push("\nType\tName\tSize\tModified\n----\t----\t----\t--------\n")
     for file in files {
         let kind = if file.directory { "DIR" } else { "FILE" }
-        raw.push("$kind\t${file.name}\t${file.size}\t${listing_date(zone, file.modified, false)}\n")
+        raw.push("$kind\t${terminal_path(file.name)}\t${file.size}\t${listing_date(zone, file.modified, false)}\n")
     }
     listing_columns(raw)
 }
@@ -152,7 +156,11 @@ priv fn listing_output(c: Config, url: str, parent: str, files: Vec<ListingEntry
                 body.push(file.name)
                 body.push(if file.directory { "/\n" } else { "\n" })
             }
-            listing_text(200, move body)
+            if !body.contains("\0") { return listing_text(200, move body) }
+            let bytes = path_bytes(body)
+            let page = listing_text(200, std.text.from_utf8_lossy(bytes))
+            page.raw_body = .Some(move bytes)
+            page
         },
         _ => listing_text(400, "unsupported output format: ${std.text.fmt_quoted(output)} (supported formats: json, terminal, plain-list)"),
     }

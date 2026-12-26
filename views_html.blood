@@ -7,8 +7,7 @@ priv fn listing_escape(value: str) -> str {
 
 priv fn listing_href(path: str) -> str {
     let bytes = std.bytes.Bytes.new()
-    for i in 0..path.len() {
-        let b = path.byte(i)
+    for b in path_bytes(path) {
         if b == '&' { bytes.push_str("&amp;") }
         else if b == '+' { bytes.push_str("&#43;") }
         else if std.text.is_ascii_alnum(b) || std.bytes.rfind_byte("-._~/:=@$", b).is_some() {
@@ -116,7 +115,7 @@ priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEnt
             """)
     }
     for file in files {
-        let name = listing_escape(file.name)
+        let name = listing_escape(escape_controls(file.name))
         let href = listing_href(listing_path(url, file))
         let size = if file.directory { "-" } else { listing_size(file.size) }
         let date = listing_escape(listing_date(zone, file.modified, true, windows))

@@ -4,20 +4,21 @@ test "redirections file is optional and reports invalid rules with source lines"
     provide { std.sys.MemFs } {
         let c = Config { path: "site" }
         std.sys.Fs.make_dir_all(c.path)?
-        let .Ok(missing) = load_rules(c) else {
+        let .Ok(missing) = load_private_rules(mut c) else {
             assert false
             return
         }
         assert missing.is_empty()
         std.sys.write_text("site/_redirections", "# comments\n\n/old /new unsupported\n")?
-        let .Ok(disabled) = load_rules(Config { path: "site", disable_redirects: true }) else {
+        let disabled_config = Config { path: "site", disable_redirects: true }
+        let .Ok(disabled) = load_private_rules(mut disabled_config) else {
             assert false
             return
         }
         assert disabled.is_empty()
-        assert load_rules(c) is .Err("redirection error on file \"site/_redirections\": invalid status code on line 3: unsupported redirection status: \"unsupported\"")
+        assert load_private_rules(mut c) is .Err("redirection error on file \"site/_redirections\": invalid status code on line 3: unsupported redirection status: \"unsupported\"")
         std.sys.write_text("site/_redirections", "# comments\n/old /new PERMANENT # comment\n/old /other temporary\n")?
-        let .Ok(rules) = load_rules(c) else {
+        let .Ok(rules) = load_private_rules(mut c) else {
             assert false
             return
         }
@@ -61,6 +62,8 @@ test "redirects match segments and the first query value and preserve ordered ex
         ("/:id?name=foo\\:bar /posts/:id temporary", "/123", "name=foo%3Abar", "/posts/123"),
         ("/pick/:id?key=:value?! /target/:id?selected=:value temporary", "/pick/a b", "key=two+words&selected=no&q=a%2Bb&q=*&bad=%zz", "/target/a%20b?selected=two+words&q=a%2Bb&q=%2A&bad=%25zz"),
         ("/old/* /* temporary", "/old///other.example", "", "/other.example"),
+        ("/old/:name?key=:q /:name?q=:q temporary", path_key(b"/old/a%FF\xff\n"), "key=%00FF", "/a%25FF%FF%0A?q=%00FF"),
+        ("/old/*?! /* temporary", path_key(b"/old/sub/a\xff"), "q=1", "/sub/a%FF?q=1"),
         ("/old?next=:url /:url temporary", "/old", "next=%5Cother.example", "/%5Cother.example"),
         ("/old/* //other.example/* temporary", "/old/123", "", "//other.example/123"),
     ]
@@ -86,4 +89,69 @@ test "redirects match segments and the first query value and preserve ordered ex
     assert resolve_redirect(rules, "/posts", "").is_none()
     assert resolve_redirect(rules, "/posts", "id=1;more").is_none()
     assert resolve_redirect(rules, "/posts", "id=%zz").is_none()
+}
+
+test "redirects preserve absolute URI schemes and resolve local paths against the escaped parent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let cases: Vec<(str, str)> = [
+            ("next", "/chapter%3Fnotes/next"),
+            ("mailto:example@example.org", "mailto:example@example.org"),
+            ("App+v2.0-test:open", "App+v2.0-test:open"),
+            ("new?next=https://example.org", "/chapter%3Fnotes/new?next=https://example.org"),
+        ]
+        let opened = Vec.new_linear<std.os.Fd>()
+        for (target, expected) in cases {
+            let .Ok(rules) = parse_redirects("/:chapter/old $target permanent") else { assert false; continue }
+            let raw = "GET /chapter%3Fnotes/old HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let .Ok(head) = try http.parse_head(raw, raw.len()) else { assert false; continue }
+            let .Some(r) = read_request(raw, head) else { assert false; continue }
+            assert r.path == "/chapter?notes/old"
+            let reply = route(Config {}, rules, r, mut opened)
+            assert reply.status == 301 && reply.headers.contains("Location: $expected\r\n")
+        }
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
+}
+
+test "JWT redirects exclude all token fields before matching captures and forwarding extras" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Stdio.Capture } {
+            let .Ok(rules) = parse_redirects("/old?token=:splat /new/* temporary\n/old?token=:id /new/:id temporary\n/old?q=:id?! https://example.org/:id temporary") else { assert false; return }
+            let opened = Vec.new_linear<std.os.Fd>()
+            let r = Request { path: "/old", query: "%74oken=first&q=public&token=second&to%6ben=%zz&x=1&x=2" }
+            let reply = route(Config { jwt_key: "fixture" }, rules, r, mut opened)
+            for file in move opened { std.sys.Fs.close(move file) ?? () }
+            assert reply.headers.contains("Location: https://example.org/public?x=1&x=2\r\n")
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert log.contains("token=REDACTED") && !log.contains("first") && !log.contains("second")
+        }
+    }
+}
+
+test "JWT content including redirects errors and ranges is private and cannot be stored" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sample", "content")?
+        let c = Config { path: root.clone(), jwt_key: "secret" }
+        let .Ok(rules) = parse_redirects("/sample?token=:id /new/:id temporary") else { assert false; return }
+        let opened = Vec.new_linear<std.os.Fd>()
+        let token = signed_fixture("{}")
+        let cases: Vec<(Request, u64)> = [
+            (Request { path: "/sample" }, 401),
+            (Request { path: "/sample", query: "toke%6E=$token" }, 200),
+            (Request { path: "/sample", auth: "Bearer $token", ranges: "bytes=1-2" }, 206),
+            (Request { path: "/sub", query: "token=$token" }, 301),
+            (Request { path: "/missing", query: "token=$token" }, 404),
+        ]
+        for (r, status) in cases {
+            let reply = route(c, rules, r, mut opened)
+            assert reply.status == status
+            assert reply.headers.contains("Cache-Control: private, no-store\r\n")
+        }
+        assert !route(c, rules, Request { path: "/_/health" }, mut opened).headers.contains("private")
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
 }

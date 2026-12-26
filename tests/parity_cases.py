@@ -12,6 +12,7 @@ STYLE = ASSETS + "/style.css"
 ASSET = ASSETS + "/file-server.svg"
 ORIGIN = {"Origin": "https://example.test"}
 GZIP = {"Accept-Encoding": "gzip"}
+RELEASE_GZIP_ETAG = '"6bc54542340c5b415f4e26b92279fe95619edffb"'
 BASIC = {"Authorization": "Basic " + base64.b64encode(b"reader:parity-pass").decode()}
 
 
@@ -353,14 +354,13 @@ SCENARIOS = {
 }
 
 INCOMPLETE_BASIC = "unable to validate configuration: provide both username and password for Basic authentication"
-INVALID_JWT_SETTING = 'invalid value for setting "ensure-unexpired-jwt": expected a boolean'
 REJECTED_CONFIGS = {
-    "bad-config": "invalid configuration file .http-server.yaml: malformed YAML",
+    "bad-config": "invalid configuration file .http-server.yaml: malformed YAML (ErrorKind.UnexpectedEof) at line 2, column 1",
     "toml-config": "invalid configuration file .http-server.toml: expected a YAML mapping",
     "basic-partial": INCOMPLETE_BASIC,
     "basic-password-only": INCOMPLETE_BASIC,
-    "bad-jwt-setting": INVALID_JWT_SETTING,
-    "bad-jwt-env": INVALID_JWT_SETTING,
+    "bad-jwt-setting": 'invalid value for setting "ensure-unexpired-jwt" in .http-server.yaml: expected a boolean',
+    "bad-jwt-env": 'invalid value for setting "ensure-unexpired-jwt": expected a boolean',
 }
 
 CLI_CASES = {
@@ -493,8 +493,13 @@ EXTRA_SCENARIOS = {
     "basic-password-only": Scenario([], env={"HTTP_PASS": "parity-pass"}),
     "bad-jwt-setting": Scenario([], flags=(), cwd="bad-jwt-setting"),
     "bad-jwt-env": Scenario([], env={"JWT_KEY": JWT_KEY, "ENSURE_UNEXPIRED_JWT": "private"}),
-    "timed-jwt-flag": Scenario(SCENARIOS["timed-jwt"].requests,
-                               flags=("-d", "site", "--jwt-key", JWT_KEY, "--ensure-unexpired-jwt")),
+    "timed-jwt-flag": Scenario([
+        *SCENARIOS["timed-jwt"].requests,
+        Request("health", "/_/health"),
+        Request("slash-redirect", "/catalog?token=" + TIMED_TOKEN),
+        Request("missing", "/no-such-file", headers=bearer(TIMED_TOKEN)),
+        Request("closed-range", "/hello.txt", headers=bearer(TIMED_TOKEN) | {"Range": "bytes=1-4"}),
+    ], flags=("-d", "site", "--jwt-key", JWT_KEY, "--ensure-unexpired-jwt")),
 }
 
 

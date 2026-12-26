@@ -145,6 +145,7 @@ priv fn validate_options(mut opts: ParsedOptions) -> Result<(), str> needs { std
     let root = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .Err("unable to inspect serving directory")
     if root.file_id().is_none() { return .Err("unable to identify serving directory") }
     opts.config.root_id = root.file_id()
+    opts.config.native_root = std.sys.allows_native_watch()
     opts.config.port = opts.port.to_u64()
     opts.config.has_redirections = !opts.config.disable_redirects && config_kind(disk_join(path, "_redirections")).is_some()
     .Ok(())

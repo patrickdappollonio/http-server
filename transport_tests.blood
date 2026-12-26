@@ -78,11 +78,15 @@ test "failed poll modifications log the operation before removing a client" {
         let poller = std.sys.Poll.open()?
         defer std.sys.Poll.close(mut poller) ?? ()
         let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
-        retain_client(mut poller, mut clients, fake_client(10), true)
+        let pending = fake_client(10)
+        pending.pending = true
+        pending.body_sent = 9123
+        retain_client(mut poller, mut clients, move pending, true)
         let Clients { peers, .. } = move clients
         assert peers.len_linear() == 0
         for client in move peers { close_client(move client) }
         let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("after 9123 bytes")
         assert out.contains("modify client registration") && out.contains(std.sys.IoKind.NotFound.message())
     }
 }
@@ -143,7 +147,8 @@ test "a blocked file read discards both multipart prefix and partial data" {
     provide { std.sys.Host, BlockedRead } {
         let response = transfer()
         response.files.push_linear(std.os.from_raw(99))
-        response.sections = [Section { start: 0, length: 8, prefix: "--part" }]
+        response.sections = [Section { start: 0, length: 8 }]
+        response.parts = Multipart { boundary: "part", kind: "text/plain", size: 8 }
         assert (try prepare_section(mut response)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
         assert response.tx.is_empty() && response.offset == 0
         let Transfer { files, .. } = move response
@@ -208,5 +213,47 @@ test "queued file requests run in order as workers finish before clients read th
         }
         assert clients.queued_bytes == 0 && clients.busy == 0
         assert clients.peers.len_linear() == MAX_JOBS + 3
+    }
+}
+
+test "inactive body readers and suspended failed sockets release their clients on the next timer" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, FakeSocket, std.sys.Poll.Test, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        let reader = fake_client(10)
+        reader.rx.push_str("GET /_/health HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\n\r\nabc")
+        prepare_request(Config {}, [], jobs, mut clients, mut reader)
+        assert reader.response.tx.is_empty() && !reader.pending
+        add_client(mut clients, move reader)
+        let waiting = fake_client(999999)
+        waiting.pending = true
+        waiting.registered = false
+        waiting.body_sent = 54321
+        let cancelled = waiting.cancelled.share()
+        defer std.sync.Shared.release_atomic(move cancelled)
+        add_client(mut clients, move waiting)
+        check_clients(mut poller, mut clients, std.sys.Clock.now() + 30_000_000_000)
+        let Clients { peers, .. } = move clients
+        assert peers.len_linear() == 0
+        for client in move peers { close_client(move client) }
+        assert cancelled.with { flag => flag.load(.Relaxed) }
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("after 54321 bytes")
+    }
+}
+
+test "chunked drain stops at the next request across every split point" {
+    let wire = "2;x=1\r\nab\r\n1\r\nc\r\n0\r\nName: value\r\n\r\n"
+    for i in 0..wire.len() {
+        let rx = std.bytes.Bytes.new()
+        let body = RequestBody {}
+        rx.push_str(wire[0..i])
+        assert drain_body(mut body, mut rx) is .More
+        rx.push_str(wire[i..wire.len()])
+        rx.push_str("GET /next ")
+        assert drain_body(mut body, mut rx) is .Complete
+        assert rx.to_str()? == "GET /next "
     }
 }

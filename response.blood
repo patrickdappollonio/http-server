@@ -11,7 +11,10 @@ priv struct Reply {
     bytes: Vec<u8> = []
     size: u64 = 0
     sections: Vec<Section> = []
+    parts: Multipart = Multipart {}
+    embedded: Vec<u8> = []
     gzip: bool = false
+    stream: GzipStream = GzipStream {}
     file: bool = false
     omit_length: bool = false
 }
@@ -23,6 +26,12 @@ priv fn message(status: u64, body: str) -> Reply {
 priv fn http_error(status: u64, body: str) -> Reply {
     let reply = message(status, "$body\n")
     reply.headers.push("X-Content-Type-Options: nosniff\r\n")
+    reply
+}
+
+priv fn method_not_allowed() -> Reply {
+    let reply = message(405, "405 method not allowed")
+    reply.headers = "Allow: GET, HEAD\r\n"
     reply
 }
 
@@ -53,7 +62,7 @@ priv fn compressible(kind: str) -> bool {
 }
 
 priv fn should_compress(c: Config, r: Request, reply: Reply) -> bool {
-    c.gzip && reply.size >= 1024 && reply.status != 206 && !reply.headers.contains("Content-Range:") &&
+    r.method != "HEAD" && c.gzip && reply.size >= 1024 && reply.status != 206 && !reply.headers.contains("Content-Range:") &&
         (!reply.bytes.is_empty() || !reply.sections.is_empty()) && compressible(reply.kind) && wants_gzip(r.encoding)
 }
 
@@ -63,7 +72,7 @@ priv fn apply_headers(c: Config, r: Request, mut reply: Reply) {
     }
     if c.gzip {
         reply.headers.push("Vary: Accept-Encoding\r\n")
-        if reply.gzip || should_compress(c, r, reply) {
+        if reply.gzip || (!reply.file && should_compress(c, r, reply)) {
             reply.headers.push("Content-Encoding: gzip\r\n")
             if !reply.gzip && !reply.bytes.is_empty() {
                 reply.bytes = std.compress.gzip.compress(reply.bytes)
@@ -73,11 +82,11 @@ priv fn apply_headers(c: Config, r: Request, mut reply: Reply) {
         }
     }
     if !reply.gzip && reply.file { reply.headers.push("Accept-Ranges: bytes\r\n") }
-    if !c.disable_etag && reply.status >= 200 && reply.status < 300
+    if !reply.file && !c.disable_etag && reply.status >= 200 && reply.status < 300
         && reply.sections.is_empty() && !reply.bytes.is_empty() && reply.size <= c.etag_max_size {
         let tag = entity_tag(reply.bytes)
         reply.headers.push("Etag: $tag\r\n")
-        if r.if_none_match == tag {
+        if matches_tag(r.if_none_match, tag, true) {
             reply.status = 304
             reply.kind = ""
             reply.bytes = []

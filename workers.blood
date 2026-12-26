@@ -12,9 +12,12 @@ priv linear struct Transfer {
     size: u64 = 0
     close: bool = false
     sections: Vec<Section> = []
+    parts: Multipart = Multipart {}
+    embedded: Vec<u8> = []
     current: u64 = 0
     offset: u64 = 0
     gzip: bool = false
+    stream: GzipStream = GzipStream {}
     chunked: bool = false
     started: u64 = 0
     summary: str = ""
@@ -44,33 +47,42 @@ priv fn prepare_reply(mut response: Transfer, r: Request, move reply: Reply) nee
         response.body_end = response.tx.len() - suffix
         response.body_start = response.body_end - reply.bytes.len()
     }
+    response.stream = reply.stream
     response.sections = move reply.sections
+    response.parts = move reply.parts
+    response.embedded = move reply.embedded
 }
 
 priv fn prepare_section(mut response: Transfer) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let section = response.sections[response.current]
+    let files = response.files.view_linear()
     let data = std.bytes.Bytes.new()
-    if response.offset == 0 { data.push_str(section.prefix) }
-    let size = std.num.min(section.length - response.offset, FILE_CHUNK)
     response.body_start = 0
-    if size > 0 {
-        let files = response.files.view_linear()
-        let start = section.start + response.offset
-        if response.gzip {
-            let member = gzip_member(files[0], start, size)?
-            if response.chunked {
-                data.push_str("${std.text.fmt_hex_u64(member.len(), 0)}\r\n")
-                response.body_start = data.len()
-            }
-            data.push_bytes(member)
-        } else {
-            read_section(files[0], start, size, mut data)?
+    if response.gzip {
+        let encoded: Vec<u8> = []
+        gzip_next(mut response.stream, files[0], response.sections, response.parts, mut encoded)?
+        response.current = response.stream.current
+        if response.chunked {
+            data.push_str("${std.text.fmt_hex_u64(encoded.len(), 0)}\r\n")
+            response.body_start = data.len()
         }
-        response.offset += size
-    }
-    if response.offset == section.length {
-        response.current += 1
-        response.offset = 0
+        data.push_bytes(encoded)
+    } else {
+        let section = response.sections[response.current]
+        if response.offset == 0 { data.push_str(part_header(response.parts, section, response.current == 0)) }
+        let size = std.num.min(section.length - response.offset, FILE_CHUNK)
+        if size > 0 {
+            let start = section.start + response.offset
+            if !response.embedded.is_empty() {
+                data.push_bytes(response.embedded.view_of()[start..start + size])
+            } else {
+                read_section(files[0], start, size, mut data)?
+            }
+            response.offset += size
+        }
+        if response.offset == section.length {
+            response.current += 1
+            response.offset = 0
+        }
     }
     response.body_end = data.len()
     if response.chunked {
@@ -84,7 +96,7 @@ priv fn prepare_response(c: Config, rules: Vec<Rule>, r: Request, mut response: 
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let reply = route(c, rules, r, mut response.files)
     if reply.status == 500 { log_line("[ERROR] prepare response: HTTP 500 before sending headers") }
-    response.summary = "${r.method} \"${r.path}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
+    response.summary = "${r.method} \"${escape_controls(r.path)}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
     prepare_reply(mut response, r, move reply)
 }
 
