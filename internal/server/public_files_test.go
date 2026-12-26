@@ -194,3 +194,81 @@ func TestRepeatedSlashesReachTheSameFile(t *testing.T) {
 		wantBody(t, addr, prefix+"/sub///inner.txt", "inner")
 	}
 }
+
+func TestSettingsAndRulesNamesAreHiddenInAnySpelling(t *testing.T) {
+	const secret = "# keep private"
+
+	served := newSite(t, map[string]string{
+		"page.txt":                      "page",
+		".http-server.yaml":             secret,
+		".HTTP-Server.json":             secret,
+		"_redirects":                    secret,
+		"_Redirects":                    secret,
+		"_redirections":                 secret,
+		"_REDIRECTIONS":                 secret,
+		"_redirectſ":                    secret,
+		"sub/_redirections":             secret,
+		"sub/inner.txt":                 "inner",
+		".http-server.d/note.txt":       secret,
+		".http-server.d/deep/note.txt":  secret,
+		".http-server.d/web/index.html": secret,
+		"_redirects.d/note.txt":         "a different name",
+	})
+
+	hidden := []string{
+		".http-server.yaml",
+		".http-server.yaml/",
+		".http-server.yaml/.",
+		".http-server.yaml/x/..",
+		".http-server.yaml//",
+		".http-server.yaml/x",
+		"%2ehttp-server%2eyaml",
+		".HTTP-Server.json",
+		".HTTP-SERVER.YAML",
+		"_redirects",
+		"_Redirects",
+		"_redirections",
+		"_redirections/",
+		"_REDIRECTIONS",
+		"_redirect%C5%BF",
+		"sub/_redirections",
+		".http-server.d",
+		".http-server.d/",
+		".http-server.d/note.txt",
+		".http-server.d//note.txt",
+		".http-server.d/deep/",
+		".http-server.d/deep/note.txt",
+		".http-server.d/web/",
+		".HTTP-SERVER.D/note.txt",
+	}
+
+	for _, prefix := range []string{"/", "/files/"} {
+		addr := startSite(t, &Server{Path: served, PathPrefix: prefix, ConfigFilePrefix: ".http-server"})
+
+		for _, target := range hidden {
+			t.Run(prefix+target, func(t *testing.T) {
+				got := get(t, addr, prefix+target)
+				if got.status != http.StatusNotFound || strings.Contains(got.body, secret) {
+					t.Errorf("GET %s = %d %q, want 404", prefix+target, got.status, got.body)
+				}
+			})
+		}
+
+		listing := get(t, addr, prefix+"?output=plain-list")
+		if want := "_redirects.d/\nsub/\npage.txt\n"; listing.body != want {
+			t.Errorf("GET %s listing = %q, want %q", prefix, listing.body, want)
+		}
+		if got := get(t, addr, prefix+"sub/?output=plain-list"); got.body != "inner.txt\n" {
+			t.Errorf("GET %ssub/ listing = %q, want only inner.txt", prefix, got.body)
+		}
+
+		wantBody(t, addr, prefix+"_redirects.d/note.txt", "a different name")
+	}
+}
+
+func TestPathPrefixMaySpellAHiddenName(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	addr := startSite(t, &Server{Path: served, PathPrefix: "/_redirects/"})
+
+	wantBody(t, addr, "/_redirects/page.txt", "page")
+}
