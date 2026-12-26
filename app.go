@@ -440,8 +440,8 @@ func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 func splitFlag(flags *pflag.FlagSet, arg string) (f *pflag.Flag, value string, joined bool) {
 	switch {
 	case strings.HasPrefix(arg, "--"):
-		name, value, joined := strings.Cut(arg[2:], "=")
-		return flags.Lookup(name), value, joined
+		name, after, found := strings.Cut(arg[2:], "=")
+		return flags.Lookup(name), after, found
 	case len(arg) > 1 && arg[0] == '-':
 		return flags.ShorthandLookup(arg[1:2]), strings.TrimPrefix(arg[2:], "="), len(arg) > 2
 	}
