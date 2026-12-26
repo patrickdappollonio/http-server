@@ -259,47 +259,99 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	srv.SettingsFile = settingsFile
 
-	// Anonymous function to potentially log when we bind an
-	// environment variable to a cobra flag
-	bind := func(flagName, envVar string) {
-		v.BindEnv(flagName, envVar)
-	}
+	var problems []error
 
-	// Configure prefixes for environment variables and
-	// set backwards-compatible environment variables
-	rootCommand.Flags().VisitAll(func(f *pflag.Flag) {
-		// Skip those flags that don't need to be bound
-		if _, ok := ignoredFlags[f.Name]; ok {
+	flags := rootCommand.Flags()
+	flags.VisitAll(func(f *pflag.Flag) {
+		// Skip those flags that don't need to be bound, and those given
+		// in the command line, which take precedence over everything else
+		if _, ok := ignoredFlags[f.Name]; ok || f.Changed {
 			return
 		}
 
-		// Generate a new name without dashes, replaced to underscores
-		newName := strings.ReplaceAll(f.Name, "-", "_")
-
-		// Bind the key to the new environment variable name, uppercased,
-		// and dashes replaced with underscore
-		if _, found := skipShortVersionFlag[f.Name]; !found {
-			bind(f.Name, strings.ToUpper(newName))
+		value, source, found := lookupSetting(v, f, settingsFile)
+		if !found {
+			return
 		}
 
-		// Bind the key to the new environment variable name including
-		// the prefix, uppercased, and dashes replaced with underscore
-		bind(f.Name, strings.ToUpper(envVarPrefix+newName))
-
-		// Bind potential aliases of the environment variables to maintain
-		// backwards compatibility
-		if aliases, found := bindingAliases[f.Name]; found {
-			for _, alias := range aliases {
-				bind(f.Name, strings.ToUpper(alias))
-			}
-		}
-
-		// If the flag hasn't been changed, and the value is set in
-		// the environment, set the flag to the value from the environment
-		if !f.Changed && v.IsSet(f.Name) {
-			rootCommand.Flags().Set(f.Name, v.GetString(f.Name))
+		if err := applySetting(flags, f, value); err != nil {
+			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", value, f.Name, source, err))
 		}
 	})
 
-	return nil
+	return errors.Join(problems...)
+}
+
+// settingEnvNames lists the environment variables a flag can be set from,
+// in order of preference.
+func settingEnvNames(f *pflag.Flag) []string {
+	// Generate a new name without dashes, replaced to underscores
+	newName := strings.ReplaceAll(f.Name, "-", "_")
+
+	var names []string
+
+	// The short name, unless it can be ambiguous
+	if _, found := skipShortVersionFlag[f.Name]; !found {
+		names = append(names, strings.ToUpper(newName))
+	}
+
+	// The name including the prefix
+	names = append(names, strings.ToUpper(envVarPrefix+newName))
+
+	// Aliases kept for backwards compatibility
+	for _, alias := range bindingAliases[f.Name] {
+		names = append(names, strings.ToUpper(alias))
+	}
+
+	return names
+}
+
+// lookupSetting finds the value of a flag that was not given in the command
+// line, from the environment first and the settings file after. The source
+// describes where the value was read from, for error messages. Empty
+// environment variables count as not set.
+func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool) {
+	for _, name := range settingEnvNames(f) {
+		if value := os.Getenv(name); value != "" {
+			return value, "the environment variable " + name, true
+		}
+	}
+
+	if v.IsSet(f.Name) {
+		return v.GetString(f.Name), fmt.Sprintf("the settings file %q", settingsFile), true
+	}
+
+	return "", "", false
+}
+
+// applySetting sets a flag from a value read from the environment or the
+// settings file.
+func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
+	switch f.Value.Type() {
+	case "bool":
+		// Accept the words that settings files and environments commonly
+		// use besides what strconv understands
+		switch strings.ToLower(value) {
+		case "yes", "on":
+			value = "true"
+		case "no", "off":
+			value = "false"
+		}
+
+		if err := flags.Set(f.Name, value); err != nil {
+			return errors.New("must be true or false (yes, no, on and off also work)")
+		}
+
+		return nil
+
+	case "int":
+		if err := flags.Set(f.Name, value); err != nil {
+			return errors.New("must be a whole number")
+		}
+
+		return nil
+	}
+
+	//nolint:wrapcheck // the flag set already names the flag
+	return flags.Set(f.Name, value)
 }
