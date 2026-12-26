@@ -239,3 +239,77 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 		})
 	}
 }
+
+func TestRuleSendingTokenOffSiteStopsStartup(t *testing.T) {
+	tests := []struct {
+		name     string
+		rules    string
+		noJWT    bool
+		wantLine string // empty when the server must start
+	}{
+		{
+			name:     "captured for another site",
+			rules:    "# moved\n/old /new permanent\n\n/go?a=1&token=:t https://example.test/?token=:t temporary",
+			wantLine: "line 4",
+		},
+		{
+			name:     "captured under another name for this site's own domain",
+			rules:    "/go?token=:session http://files.example/x?s=:session temporary",
+			wantLine: "line 1",
+		},
+		{
+			name:     "captured for a scheme-relative destination",
+			rules:    "/go?token=:t //example.test/:t temporary",
+			wantLine: "line 1",
+		},
+		{
+			name:     "captured but not used off the site",
+			rules:    "/go?token=:t https://example.test/x temporary",
+			wantLine: "line 1",
+		},
+		{
+			name:  "captured for this site",
+			rules: "/go?token=:t /new?token=:t temporary",
+		},
+		{
+			name:  "fixed token value matched for another site",
+			rules: "/go?token=abc https://example.test/x temporary",
+		},
+		{
+			name:  "other parameter captured for another site",
+			rules: "/go?id=:token https://example.test/:token temporary",
+		},
+		{
+			name:  "captured for another site without JWT",
+			rules: "/go?token=:t https://example.test/?token=:t temporary",
+			noJWT: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{Path: t.TempDir(), JWTSigningKey: logEscapeKey}
+			if tt.noJWT {
+				s.JWTSigningKey = ""
+			}
+			if err := os.WriteFile(filepath.Join(s.Path, "_redirections"), []byte(tt.rules), 0o600); err != nil {
+				t.Fatalf("failed to write redirections: %v", err)
+			}
+
+			err := s.LoadRedirectionsIfEnabled()
+
+			if tt.wantLine == "" {
+				if err != nil {
+					t.Errorf("loading %q returned unexpected error: %v", tt.rules, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("loading %q returned no error, want one naming %s", tt.rules, tt.wantLine)
+			}
+			if !strings.Contains(err.Error(), tt.wantLine+" ") || !strings.Contains(err.Error(), "token") {
+				t.Errorf("loading %q returned error %q, want it to name %s and the token", tt.rules, err, tt.wantLine)
+			}
+		})
+	}
+}
