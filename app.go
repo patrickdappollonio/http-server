@@ -85,6 +85,11 @@ func run() error {
 			srv.LogOutput = cmd.OutOrStdout()
 			srv.SetVersion(version)
 
+			// Ahead of the validation, which prints a path that is not a directory
+			if err := pathMistake(cmd.Flags(), srv.Path); err != nil {
+				return err
+			}
+
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
 				return fmt.Errorf("unable to validate configuration: %w", err)
@@ -546,14 +551,39 @@ func printableName(name string) bool {
 	return true
 }
 
+// settingSeparators are the characters written between a setting and its value.
+const settingSeparators = "=: "
+
 // intendedSetting returns the known setting that text most likely starts
 // with, leaving out a value written after it, or an empty string.
 func intendedSetting(text string, known []string) string {
-	if i := strings.IndexAny(text, "=: "); i >= 0 {
+	if i := strings.IndexAny(text, settingSeparators); i >= 0 {
 		text = text[:i]
 	}
 
 	return closestSetting(text, known)
+}
+
+// pathMistake describes a path that is not a directory and reads as a setting,
+// or returns nil. It leaves the path out: a secret can follow the setting's name.
+func pathMistake(flags *pflag.FlagSet, path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return nil
+	}
+
+	known := knownSettings(flags)
+
+	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
+	short := flags.Lookup("path").Shorthand
+	if guess := intendedSetting(short+path, known); guess != "" && slices.Contains(os.Args[1:], "-"+short+path) {
+		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", "-"+short, "--"+guess)
+	}
+
+	if guess := intendedSetting(path, known); guess != "" && strings.ContainsAny(path, settingSeparators) {
+		return fmt.Errorf("the path to serve is not a directory, and is not shown because it reads as the %q setting with a value: a setting is written as a flag, as in %q", guess, "--"+guess)
+	}
+
+	return nil
 }
 
 // settingEnvNames lists the environment variables a flag can be set from,
