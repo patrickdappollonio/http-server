@@ -11,6 +11,10 @@ The page set with `--custom-404` can be outside the served folder, but it must b
 
 The files served are type-hinted and their `Content-Type` header set through this method. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
 
+## Slow and idle connections
+
+A visitor has 10 seconds to send a request, including its body if it has one, and the connection is closed if the request is not complete by then. A connection that is kept open between requests is closed after 11 minutes without one. These limits can't be changed. Downloads have no time limit, however slow or large they are.
+
 ## Logs
 
 `http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log or change how a line reads.

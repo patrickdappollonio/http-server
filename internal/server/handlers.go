@@ -157,6 +157,12 @@ func (s *Server) serveOpenError(err error, location string, w http.ResponseWrite
 	httpErrorf(http.StatusInternalServerError, w, "unable to open file -- see application logs for more information")
 }
 
+// serveReadError answers a request for a file that opened but can't be read.
+func (s *Server) serveReadError(err error, location string, w http.ResponseWriter) {
+	s.printWarningf("unable to read %q: %s", location, err)
+	http.Error(w, "unable to read file -- see application logs for more information", http.StatusInternalServerError)
+}
+
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
@@ -371,7 +377,7 @@ func (s *statusCodeHijacker) WriteHeader(code int) {
 func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.serveReadError(err, location, w)
 		return
 	}
 
@@ -383,7 +389,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	var data [512]byte
 	n, err := f.Read(data[:])
 	if err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.serveReadError(err, location, w)
 		return
 	}
 
@@ -424,7 +430,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 
 	// Reset file position to beginning after reading first bytes for content detection
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.serveReadError(err, location, w)
 		return
 	}
 

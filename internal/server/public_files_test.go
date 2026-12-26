@@ -921,3 +921,81 @@ func TestFolderNamedLikeAnIndexFileIsNotFound(t *testing.T) {
 		})
 	}
 }
+
+func TestUnreadableFileAnswersWithoutDetails(t *testing.T) {
+	// This process's memory opens like any file, but reading its start fails.
+	const folder = "/proc/self"
+	if f, err := os.Open(folder + "/mem"); err != nil {
+		t.Skipf("no file here opens and then fails to read: %v", err)
+	} else {
+		f.Close()
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	for name, tt := range map[string]struct {
+		server *Server
+		target string
+	}{
+		"a requested file":    {&Server{Path: folder}, "/mem"},
+		"the custom 404 page": {&Server{Path: served, CustomNotFoundPage: folder + "/mem"}, "/missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged serverLog
+			tt.server.LogOutput = &logged
+			addr := startSite(t, tt.server)
+
+			got := get(t, addr, tt.target)
+			if got.status != http.StatusInternalServerError {
+				t.Errorf("GET %s status = %d, want 500", tt.target, got.status)
+			}
+			for _, detail := range []string{"/proc", "input/output error"} {
+				if strings.Contains(got.body, detail) {
+					t.Errorf("GET %s = %q, want no mention of %q", tt.target, got.body, detail)
+				}
+				if !strings.Contains(logged.String(), detail) {
+					t.Errorf("GET %s logged %q, want it to mention %q", tt.target, logged.String(), detail)
+				}
+			}
+		})
+	}
+}
+
+func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"folder/README.md/page.txt": "page",
+		"folder/notes.txt":          "notes",
+		"both/README.md/page.txt":   "page",
+		"both/index.md":             "Welcome *visitor*",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	wantListing := func(t *testing.T, target string, wants ...string) {
+		t.Helper()
+
+		got := get(t, addr, target)
+		if got.status != http.StatusOK {
+			t.Fatalf("GET %s = %d %q, want 200", target, got.status, got.body)
+		}
+		for _, want := range wants {
+			if !strings.Contains(got.body, want) {
+				t.Errorf("GET %s does not show %q", target, want)
+			}
+		}
+	}
+
+	t.Run("a folder", func(t *testing.T) {
+		wantListing(t, "/folder/", "README.md", "notes.txt")
+	})
+	t.Run("a folder beside a page to render", func(t *testing.T) {
+		wantListing(t, "/both/", "README.md", "Welcome <em>visitor</em>")
+	})
+	t.Run("a link to a folder", func(t *testing.T) {
+		link(t, "../folder", served, "linked/README.md")
+		wantListing(t, "/linked/", "README.md")
+	})
+	t.Run("a link to a folder beside a page to render", func(t *testing.T) {
+		writeFiles(t, served, map[string]string{"mixed/index.md": "Welcome *visitor*"})
+		link(t, "../folder", served, "mixed/README.md")
+		wantListing(t, "/mixed/", "README.md", "Welcome <em>visitor</em>")
+	})
+}

@@ -13,6 +13,13 @@ import (
 // shutdownTimeout is how long a stop request waits for open connections.
 var shutdownTimeout = 5 * time.Minute
 
+// requestTimeout is how long a visitor has to send a whole request, body included.
+var requestTimeout = 10 * time.Second
+
+// idleTimeout is how long a connection stays open between requests. Google Cloud's
+// application load balancer reuses connections that have been idle for up to 10 minutes.
+var idleTimeout = 11 * time.Minute
+
 func (s *Server) ListenAndServe() error {
 	// Generate the appropriate templates for the entire server
 	dltemplates, err := s.generateTemplates()
@@ -28,8 +35,10 @@ func (s *Server) ListenAndServe() error {
 
 	// Set up an initial server
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", s.Port),
-		Handler: s.router(),
+		Addr:        fmt.Sprintf(":%d", s.Port),
+		Handler:     s.router(),
+		ReadTimeout: requestTimeout,
+		IdleTimeout: idleTimeout,
 	}
 
 	// Create a signal to wait for an error
