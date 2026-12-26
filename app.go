@@ -70,7 +70,7 @@ func run() error {
 		},
 
 		// Bind viper settings against the root command
-		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			return bindCobraAndViper(cmd, &srv)
 		},
 
