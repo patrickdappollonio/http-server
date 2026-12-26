@@ -407,6 +407,16 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a setting and a colon after the path flag", []string{"--path", "jwt-key: hunter2-fake"}, []string{"path", "\"--jwt-key\""}},
 		{"a setting joined to the short path flag", []string{"-dpassword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
 		{"a flag written with one dash that starts like the short path flag", []string{"-disable-etag"}, []string{"\"--disable-etag\"", "two dashes"}},
+		{
+			"a flag written with one dash that starts like the short path flag, before a folder",
+			[]string{"-disable-directory-listing", "--path", "."},
+			[]string{"\"--disable-directory-listing\"", "two dashes"},
+		},
+		{"a setting joined to the short path flag, before a folder", []string{"-dpassword=hunter2-fake", "--path", "."}, []string{"\"--password\"", "two dashes"}},
+		{"a setting without its dashes after the short path flag, before a folder", []string{"-d", "password=hunter2-fake", "-d", "."}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes joined to the path flag, before a folder", []string{"--path=password=hunter2-fake", "--path=."}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes after the path flag, after a folder", []string{"--path", ".", "--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting run into its value after the short path flag, before a folder", []string{"-d", "passwordhunter2-fake", "-d", "."}, []string{"path", "not shown"}},
 	}
 
 	for _, tt := range tests {
