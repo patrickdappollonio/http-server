@@ -825,3 +825,64 @@ func TestLeavesRootRecognizesOnlyPathsLeadingOut(t *testing.T) {
 		}
 	}
 }
+
+// A deploy re-points the link that is the served folder to the next version.
+// A visitor who asks at that moment for a file that an absolute link in the
+// site leads to gets one of the two versions, never a 404.
+func TestRequestsWhileTheServedFolderIsRepointedAreAnswered(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	parent := t.TempDir()
+	current := filepath.Join(parent, "current")
+	addVersion := func(i int) string {
+		version := fmt.Sprintf("v%d", i)
+		writeFiles(t, parent, map[string]string{version + "/page.txt": "page"})
+		link(t, current+"/page.txt", parent, version+"/same.txt")
+		return version
+	}
+	link(t, addVersion(0), parent, "current")
+	addr := startSite(t, &Server{Path: current})
+
+	for i := 1; i <= 300 && !t.Failed(); i++ {
+		version := addVersion(i)
+		underway := make(chan struct{}, 8)
+		repointed := make(chan struct{})
+
+		// Every visitor keeps asking until the link is re-pointed, so each
+		// request meets one change at most.
+		var visitors sync.WaitGroup
+		for range cap(underway) {
+			visitors.Go(func() {
+				for asked := 0; ; asked++ {
+					resp, err := http.Get("http://" + addr + "/same.txt")
+					if err != nil {
+						t.Errorf("GET /same.txt during deploy %d: %v", i, err)
+					} else {
+						resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							t.Errorf("GET /same.txt during deploy %d = %d, want 200", i, resp.StatusCode)
+						}
+					}
+
+					if asked == 0 {
+						underway <- struct{}{}
+					}
+					select {
+					case <-repointed:
+						return
+					default:
+					}
+				}
+			})
+		}
+
+		for range cap(underway) {
+			<-underway
+		}
+		relink(t, version, parent, "current")
+		close(repointed)
+		visitors.Wait()
+	}
+}
