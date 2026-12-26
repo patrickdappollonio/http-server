@@ -32,9 +32,10 @@ def paused_download(port, body):
             response.begin()
             if response.status != 200 or response.getheader("Content-Length") != str(len(body)):
                 raise RuntimeError("large download did not start with the expected status and length")
-            if response.read(PREFIX_SIZE) != body[:PREFIX_SIZE]:
+            prefix = response.read(PREFIX_SIZE)
+            if prefix != body[:PREFIX_SIZE]:
                 raise RuntimeError("large download did not start with the expected bytes")
-            yield client, response
+            yield client, response, prefix
 
 
 def check_next_request(port, phase):
@@ -49,6 +50,21 @@ def check_other_clients(port, body):
         with paused_download(port, body):
             check_next_request(port, "while the first clients were idle or slow")
         check_next_request(port, "after the downloading client disconnected")
+
+
+def check_resumed_download(port, body):
+    with paused_download(port, body) as (_, _, prefix):
+        offset = len(prefix)
+
+    status, headers, remainder = send_request(port, "GET", "/large.bin", {"Range": f"bytes={offset}-"})
+    if status != 206:
+        raise RuntimeError(f"resuming at byte {offset} returned HTTP {status}")
+    if headers.get("content-range") != [f"bytes {offset}-{len(body) - 1}/{len(body)}"]:
+        raise RuntimeError(f"unexpected Content-Range on resume: {headers.get('content-range')}")
+    if headers.get("content-length") != [str(len(body) - offset)]:
+        raise RuntimeError(f"unexpected Content-Length on resume: {headers.get('content-length')}")
+    if prefix + remainder != body:
+        raise RuntimeError("resumed download did not match the original file")
 
 
 def seconds_left(deadline):
@@ -71,7 +87,7 @@ def wait_for_listener_close(port, deadline):
 
 
 def check_sigterm_drain(process, port, body):
-    with paused_download(port, body) as (client, response):
+    with paused_download(port, body) as (client, response, prefix):
         deadline = time.monotonic() + PROCESS_TIMEOUT
         process.terminate()
         wait_for_listener_close(port, deadline)
@@ -79,7 +95,7 @@ def check_sigterm_drain(process, port, body):
             raise RuntimeError(f"server exited with status {process.returncode} while the download was paused")
 
         process.terminate()
-        offset = PREFIX_SIZE
+        offset = len(prefix)
         while offset < len(body):
             client.settimeout(seconds_left(deadline))
             chunk = response.read1(64 * 1024)
@@ -124,6 +140,7 @@ def run(binary, root):
                             finally:
                                 connection.close()
                 check_other_clients(port, body)
+                check_resumed_download(port, body)
                 if os.name != "nt":
                     check_sigterm_drain(process, port, body)
             finally:
