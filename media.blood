@@ -174,26 +174,42 @@ priv fn named_media_type(name: str) -> str {
     }
 }
 
-priv fn printable_sample(sample: [u8]) -> bool {
+priv fn legacy_media_type(sample: [u8]) -> str {
+    let has_printable_ascii = false
     for b in sample {
         if b <= 0x08 || b == 0x0b || (b >= 0x0e && b <= 0x1a) || (b >= 0x1c && b <= 0x1f) {
-            return false
+            return "application/octet-stream"
         }
+        if b >= 0x21 && b <= 0x7e { has_printable_ascii = true }
     }
-    true
+    let charset = detect_charset(sample)
+    if !charset.is_empty() { return "text/plain; charset=$charset" }
+    if has_printable_ascii { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn sniff_media_type(sample: [u8], options: std.mime.SniffOptions) -> str {
+    if sample.len() >= 12 && std.bytes.starts_with(sample, b"FORM") && std.bytes.starts_with(sample[8..12], b"AIFF") {
+        return "audio/aiff"
+    }
+    if std.bytes.starts_with(sample, b"Rar!\x1a\x07\x00") || std.bytes.starts_with(sample, b"Rar!\x1a\x07\x01\x00") {
+        return "application/x-rar-compressed"
+    }
+    if std.bytes.starts_with(sample, b"ttcf") { return "font/collection" }
+    match std.mime.sniff_with(sample, options) {
+        "application/gzip" => "application/x-gzip",
+        "audio/wav" => "audio/wave",
+        "audio/ogg" => "application/ogg",
+        "video/x-msvideo" => "video/avi",
+        other => other,
+    }
 }
 
 priv fn media_type(name: str, sample: [u8]) -> str {
     let kind = named_media_type(name)
     if kind.is_empty() {
         let options = std.mime.SniffOptions { scriptable: true }
-        kind = match std.mime.sniff_with(sample, options) {
-            "application/gzip" => "application/x-gzip",
-            "audio/wav" => "audio/wave",
-            "audio/ogg" => "application/ogg",
-            "video/x-msvideo" => "video/avi",
-            other => other,
-        }
+        kind = sniff_media_type(sample, options)
         if kind == "application/octet-stream" || sample.is_empty() {
             if std.mime.from_path(name) is .Some(fallback) {
                 kind = fallback
@@ -203,10 +219,7 @@ priv fn media_type(name: str, sample: [u8]) -> str {
             if sample.is_empty() { return "text/plain; charset=utf-8" }
             let end = std.bytes.utf8_safe_prefix_len(sample, sample.len())
             if end == 0 || end == sample.len() || std.mime.sniff_with(sample[0..end], options) != "text/plain" {
-                if !printable_sample(sample) { return kind }
-                let charset = detect_charset(sample)
-                if charset.is_empty() { return kind }
-                return "text/plain; charset=$charset"
+                return legacy_media_type(sample)
             }
             kind = "text/plain"
         }
