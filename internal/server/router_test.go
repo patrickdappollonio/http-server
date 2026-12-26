@@ -787,7 +787,7 @@ func TestRequestLogHidesToken(t *testing.T) {
 		},
 		{
 			name:        "short token that ends inside the start of a longer one",
-			target:      "/a.txt?token=" + paddedHeader + ".pp.ssss&token=" + header + ".pp.s&x=" + paddedHeader + ".pp.sx-" + header + ".pp.ss",
+			target:      "/a.txt?token=" + paddedHeader + ".pp.ssss&token=" + header + ".pp.ss&x=" + paddedHeader + ".pp.ssx-" + header + ".pp.sss",
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?token=REDACTED&x=ICAgREDACTEDx-REDACTEDs" -- HTTP/1.1 200 OK`,
 		},
@@ -886,7 +886,7 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 	const signedStart = "eyJhbGciOiJIUzI1NiJ9.e30."
 	var manySigned strings.Builder
 	for i := range 9900 {
-		fmt.Fprintf(&manySigned, "&token=%s%x", signedStart, 0x10000+i)
+		fmt.Fprintf(&manySigned, "&token=%s%x", signedStart, 0x100000+i)
 	}
 	rules := "/old?! /new temporary\n/go?! https://example.test/x temporary"
 
@@ -898,7 +898,7 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		{name: "file with a long parameter", target: "/a.txt?x=" + strings.Repeat("ab", 200_000) + manyTokens.String(), wantStatus: 401},
 		{name: "redirect on this site", target: "/old?x=1" + manyTokens.String(), wantStatus: 302},
 		{name: "redirect to another site", target: "/go?x=1" + manyTokens.String(), wantStatus: 302},
-		{name: "file with a long parameter and values shaped like signed tokens", target: "/a.txt?x=" + strings.Repeat(signedStart+"1", 15_000) + manySigned.String(), wantStatus: 401},
+		{name: "file with a long parameter and values shaped like signed tokens", target: "/a.txt?x=" + strings.Repeat(signedStart+"10", 15_000) + manySigned.String(), wantStatus: 401},
 		{name: "redirect on this site with values shaped like signed tokens", target: "/old?x=1" + manySigned.String(), wantStatus: 302},
 		{name: "redirect to another site with values shaped like signed tokens", target: "/go?x=1" + manySigned.String(), wantStatus: 302},
 	}
