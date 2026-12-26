@@ -150,6 +150,27 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?s=",
 		},
 		{
+			name:         "token from an Authorization header with bearer in small letters is dropped",
+			rule:         "/go?session=:s https://example.test/x?s=:s temporary",
+			target:       "/go?session=" + token,
+			header:       "Authorization: bearer " + token,
+			wantLocation: "https://example.test/x?s=",
+		},
+		{
+			name:         "token from an Authorization header with BEARER in capitals and several spaces is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + encoded,
+			header:       "Authorization: BEARER   " + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token from an Authorization header with several spaces after Bearer is dropped",
+			rule:         "/go?session=:s https://example.test/x?s=:s temporary",
+			target:       "/go?session=" + token,
+			header:       "Authorization: Bearer   " + token,
+			wantLocation: "https://example.test/x?s=",
+		},
+		{
 			name:         "second token parameter sent again under another name is dropped",
 			rule:         "/go?! https://example.test/x temporary",
 			target:       "/go?token=" + token + "&token=" + other + "&copy=" + other + "&a=1",
@@ -558,6 +579,13 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			want:   `REDIR "/s/REDACTED" -> "/files/REDACTED"` + temporary,
 		},
 		{
+			name:   "sent in an Authorization header with bearer in mixed letters and several spaces, and in the path",
+			rule:   "/s/:id?session=:s /files/:id?s=:s temporary",
+			target: "/s/" + token + "?session=" + encoded,
+			header: "Authorization: bEaReR  " + token,
+			want:   `REDIR "/s/REDACTED?session=REDACTED" -> "/files/REDACTED?s=REDACTED"` + temporary,
+		},
+		{
 			name:   "second token parameter sent again under another name and in the path",
 			rule:   "/s/:id?! /files/:id temporary",
 			target: "/s/" + other + "?token=" + token + "&%74oken=" + other + "&copy=" + percentEncode(other),
@@ -695,6 +723,25 @@ func TestRequestLogHidesToken(t *testing.T) {
 			header:      "Authorization: Bearer " + token,
 			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
 			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token of an Authorization header with bearer in small letters copied into the path and under another name",
+			target:      "/docs/" + token + "/a.txt?session=" + token,
+			header:      "Authorization: bearer " + token,
+			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "token of an Authorization header with BEARER in capitals and several spaces copied under another name",
+			target:      "/a.txt?session=" + encoded,
+			header:      "Authorization: BEARER    " + token,
+			wantRequest: `GET "/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "token of an Authorization header with several spaces after Bearer copied into the path",
+			target:      "/docs/" + token + "/a.txt",
+			header:      "Authorization: Bearer    " + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "second token parameter copied into the path and under another name",
@@ -1080,6 +1127,10 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "valid token parameter after a rejected one", target: "/a.txt?token=" + rejected + "&token=" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid Authorization header beside a rejected token parameter", target: "/a.txt?token=" + rejected, header: "Authorization: Bearer " + valid, wantStatus: 200},
+		{name: "Authorization header with several spaces after Bearer", target: "/a.txt", header: "Authorization: Bearer   " + valid, wantStatus: 200},
+		{name: "Authorization header with bearer in small letters", target: "/a.txt", header: "Authorization: bearer " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header with BEARER in capitals", target: "/a.txt", header: "Authorization: BEARER " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header without the word Bearer", target: "/a.txt", header: "Authorization: " + valid, wantStatus: 200},
 
 		{name: "dated token with date checks", target: "/a.txt?token=" + dated, timed: true, wantStatus: 200},
 		{name: "expired token with date checks", target: "/a.txt?token=" + expired, timed: true, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
