@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
 )
@@ -278,6 +279,113 @@ func TestSettings(t *testing.T) {
 	bin := settingsBuild(t)
 
 	t.Run("file", func(t *testing.T) { settingsFileJourneys(t, bin) })
+	t.Run("values", func(t *testing.T) { settingsValueJourneys(t, bin) })
+}
+
+// settingsJWTKey is a fake signing key long enough to avoid the short key warning.
+const settingsJWTKey = "fake-jwt-signing-key-0123456789-abcdefghij"
+
+// settingsToken signs a token that carries no expiry, which the server only
+// accepts when it is not asked to validate the time claims.
+func settingsToken(t *testing.T) string {
+	t.Helper()
+
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "visitor"}).SignedString([]byte(settingsJWTKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return token
+}
+
+// settingsValueJourneys covers values from the environment and the settings
+// file that cannot be used, and the words accepted for true and false.
+func settingsValueJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	refusals := []struct {
+		name string
+		run  settingsRun
+		want []string
+	}{
+		{
+			name: "a port that is a service address in the environment",
+			run:  settingsRun{Env: []string{"FILE_SERVER_PORT=tcp://10.0.0.1:80"}, NoPortFlag: true},
+			want: []string{"FILE_SERVER_PORT", "tcp://10.0.0.1:80"},
+		},
+		{
+			name: "a status code that is not a number in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404_CODE=abc"}},
+			want: []string{"CUSTOM_404_CODE", "abc"},
+		},
+		{
+			name: "a true or false setting that is neither in the environment",
+			run:  settingsRun{Env: []string{"GZIP=sometimes"}},
+			want: []string{"GZIP", "sometimes"},
+		},
+		{
+			name: "a port that is not a number in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "port: eighty\n"}, NoPortFlag: true},
+			want: []string{file, "port", "eighty"},
+		},
+		{
+			name: "a true or false setting that is neither in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "cors: perhaps\n"}},
+			want: []string{file, "cors", "perhaps"},
+		},
+	}
+
+	for _, tt := range refusals {
+		t.Run(tt.name+" stops startup naming the setting", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), tt.want...)
+		})
+	}
+
+	// The time claims are only checked when the setting is on, and the
+	// token used here has none.
+	words := []struct {
+		value   string
+		enforce bool
+	}{
+		{"yes", true}, {"YES", true}, {"Yes", true}, {"on", true}, {"ON", true}, {"On", true},
+		{"no", false}, {"NO", false}, {"No", false}, {"off", false}, {"OFF", false}, {"Off", false},
+		{"true", true}, {"True", true}, {"TRUE", true}, {"1", true}, {"t", true},
+		{"false", false}, {"False", false}, {"FALSE", false}, {"0", false}, {"f", false},
+	}
+
+	check := func(t *testing.T, s *settingsServer, enforce bool) {
+		t.Helper()
+		s.serving(t)
+
+		want := http.StatusOK
+		if enforce {
+			want = http.StatusUnauthorized
+		}
+
+		if got := s.get(t, "/hello.txt", "", "", settingsToken(t)); got.Status != want {
+			t.Errorf("expected status %d for a token without expiry, got %d", want, got.Status)
+		}
+	}
+
+	for _, tt := range words {
+		t.Run("the word "+tt.value+" in the settings file is understood", func(t *testing.T) {
+			s := settingsRun{
+				Files: map[string]string{file: "ensure-unexpired-jwt: " + tt.value + "\n"},
+				Args:  []string{"--jwt-key", settingsJWTKey},
+			}.start(t, bin)
+
+			check(t, s, tt.enforce)
+		})
+
+		t.Run("the word "+tt.value+" in the environment is understood", func(t *testing.T) {
+			s := settingsRun{
+				Env:  []string{"ENSURE_UNEXPIRED_JWT=" + tt.value},
+				Args: []string{"--jwt-key", settingsJWTKey},
+			}.start(t, bin)
+
+			check(t, s, tt.enforce)
+		})
+	}
 }
 
 // settingsFileJourneys covers the settings file being found, read and parsed.
