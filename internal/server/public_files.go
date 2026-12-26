@@ -207,10 +207,15 @@ func isRegular(info os.FileInfo) bool {
 	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
-// privateFiles describes the settings and rules files in use, whatever their
-// real names are.
+// privateFiles describes the settings and rules files, both the ones read at
+// startup and the ones their paths lead to now, whatever their real names are.
 func (s *Server) privateFiles() []os.FileInfo {
 	var files []os.FileInfo
+	for _, loaded := range []os.FileInfo{s.loadedSettings, s.loadedRules} {
+		if loaded != nil {
+			files = append(files, loaded)
+		}
+	}
 	for _, location := range []string{s.SettingsFile, s.getPathToRedirectionsFile()} {
 		if info, err := os.Stat(location); err == nil {
 			files = append(files, info)

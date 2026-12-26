@@ -47,5 +47,6 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 
 	// Set the redirections engine
 	s.redirects = engine
+	s.loadedRules = info
 	return nil
 }

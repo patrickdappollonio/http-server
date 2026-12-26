@@ -40,6 +40,11 @@ func (s *Server) Validate() error {
 		return fld.Tag.Get("flagName")
 	})
 
+	// Remember the settings file in use before anything re-points its path
+	if info, err := os.Stat(s.SettingsFile); err == nil {
+		s.loadedSettings = info
+	}
+
 	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
 		return errors.New("unable to set custom 404 status code if no custom page was set")
