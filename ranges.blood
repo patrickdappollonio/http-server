@@ -99,6 +99,12 @@ priv fn matches_tag(list: str, tag: str, weak: bool) -> bool {
 
 priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp, tag: str) -> Reply
     needs { std.sys.Random } {
+    let reply = file_conditions(r, kind, modified, tag)
+    if reply.status != 200 { return reply }
+    file_ranges(r, kind, size, modified, tag, move reply)
+}
+
+priv fn file_conditions(r: Request, kind: str, modified: std.time.Timestamp, tag: str) -> Reply {
     let reply = Reply { kind: kind.clone() }
     let seconds = std.i64.div_floor(modified.ns, 1_000_000_000)
     if modified.ns != 0 {
@@ -120,6 +126,12 @@ priv fn file_plan(r: Request, kind: str, size: u64, modified: std.time.Timestamp
         return reply
     }
     if !tag.is_empty() { reply.headers.push("Etag: $tag\r\n") }
+    reply
+}
+
+priv fn file_ranges(r: Request, kind: str, size: u64, modified: std.time.Timestamp, tag: str, move reply: Reply) -> Reply
+    needs { std.sys.Random } {
+    let seconds = std.i64.div_floor(modified.ns, 1_000_000_000)
     let allow_range = r.if_range.is_empty() || (!tag.is_empty() && r.if_range == tag) ||
         (modified.ns != 0 && date_seconds(r.if_range) == seconds)
     let requested = if r.method == "GET" && allow_range { r.ranges.clone() } else { "" }

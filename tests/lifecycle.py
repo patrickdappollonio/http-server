@@ -138,7 +138,7 @@ def gzip_payload(port, path, status, tagged, fields):
     try:
         connection.request("GET", path, headers={"Accept-Encoding": "gzip", **fields})
         with connection.getresponse() as response:
-            assert response.status == status
+            assert response.status == status, (fields, response.status)
             assert response.getheader("Content-Encoding") == "gzip"
             assert response.chunked
             encoded = response.read()
@@ -175,14 +175,41 @@ def check_gzip(binary, root):
             assert encoded == first
 
             fields = {"Range": "bytes=100-900,140000-300000"}
-            decoded, boundary, _ = gzip_payload(port, "/missing", code, tagged, fields)
-            marker = b"--" + boundary.encode()
-            expected = b"".join(
-                marker + f"\r\nContent-Range: bytes {lo}-{hi}/{len(source)}\r\n".encode()
-                + b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + source[lo:hi + 1] + b"\r\n"
-                for lo, hi in [(100, 900), (140000, 300000)]
-            ) + marker + b"--\r\n"
-            assert decoded == expected
+            conditions = [{}]
+            if tagged:
+                identity = etag(source)
+                status, headers, body = send_request(port, "GET", "/page.txt", {
+                    "Accept-Encoding": "gzip", **fields, "If-Range": identity, "If-Match": identity,
+                })
+                assert status == 206 and headers.get("etag") == [identity]
+                assert "content-encoding" not in headers and source[140000:300001] in body
+                status, headers, body = send_request(port, "GET", "/missing", {
+                    "Accept-Encoding": "gzip", **fields, "If-Range": "W/" + identity,
+                })
+                assert status == 200 and headers.get("etag") == [identity] and body == source
+                conditions.extend([
+                    {"If-None-Match": identity},
+                    {"If-None-Match": etag(encoded)},
+                    {"If-Match": "*", "If-Range": identity},
+                ])
+                for condition, expected_status in [
+                    ({"If-None-Match": "*"}, 304),
+                    ({"If-Match": identity}, 412),
+                ]:
+                    status, _, body = send_request(port, "GET", "/missing", {
+                        "Accept-Encoding": "gzip", **fields, **condition,
+                    })
+                    assert status == expected_status and not body, (condition, status)
+
+            for condition in conditions:
+                decoded, boundary, _ = gzip_payload(port, "/missing", code, tagged, fields | condition)
+                marker = b"--" + boundary.encode()
+                expected = b"".join(
+                    marker + f"\r\nContent-Range: bytes {lo}-{hi}/{len(source)}\r\n".encode()
+                    + b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + source[lo:hi + 1] + b"\r\n"
+                    for lo, hi in [(100, 900), (140000, 300000)]
+                ) + marker + b"--\r\n"
+                assert decoded == expected
         finally:
             stop_server(process)
 

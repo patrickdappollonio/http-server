@@ -87,6 +87,45 @@ priv fn disk_validator(fd: std.os.Fd, size: u64, limit: u64, mut body: Reply) ->
     "\"${std.enc.hex_str(hash.finish())}\""
 }
 
+priv fn disk_plan(c: Config, r: Request, fd: std.os.Fd, stat: std.sys.Stat, kind: str, status: u64, validate: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let body = Reply { kind: kind.clone(), size: stat.len, sections: [Section { start: 0, length: stat.len }] }
+    body.gzip = r.ranges.is_empty() && should_compress(c, r, body)
+    let tag = ""
+    if validate && !r.if_range.is_empty() {
+        tag = disk_validator(fd, stat.len, c.etag_max_size, mut body)?
+    }
+    if status != 0 && status != 206 && c.gzip && r.ranges.contains(",") && wants_gzip(r.encoding) {
+        let multipart = file_ranges(r, kind, stat.len, stat.modified, tag, Reply { kind: kind.clone() })
+        multipart.status = status
+        if !multipart.parts.boundary.is_empty() && should_compress(c, r, multipart) {
+            multipart.gzip = true
+            let encoded = if validate { compressed_validator(fd, c.etag_max_size, mut multipart)? } else { "" }
+            let conditions = file_conditions(r, kind, stat.modified, encoded)
+            if conditions.status != 200 {
+                conditions.gzip = conditions.file
+                return conditions
+            }
+            multipart.headers = move conditions.headers
+            return multipart
+        }
+    }
+    if validate && r.if_range.is_empty() {
+        tag = disk_validator(fd, stat.len, c.etag_max_size, mut body)?
+    }
+    let reply = file_plan(r, kind, stat.len, stat.modified, tag)
+    if reply.status == 200 && r.method == "GET" && stat.len != 0 {
+        reply.gzip = body.gzip
+        reply.bytes = move body.bytes
+        reply.sections = move body.sections
+        reply.size = body.size
+        reply.stream = body.stream
+    } else if reply.status == 304 && reply.file {
+        reply.gzip = body.gzip
+    }
+    reply
+}
+
 priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: std.sys.Stat, status: u64, mut opened: Vec<std.os.Fd>) -> Reply
     needs { std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     if !(expected.kind is .File) { return message(404, "404 not found") }
@@ -117,37 +156,13 @@ priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: st
     }
     let name = disk_name(requested)
     let kind = media_type(name, sample.view_of())
-    let body = Reply { kind: kind.clone(), size: stat.len, sections: [Section { start: 0, length: stat.len }] }
-    body.gzip = r.ranges.is_empty() && should_compress(c, r, body)
-    let tag = ""
     let success = status == 0 || (status >= 200 && status < 300)
-    if success && needs_validator(c, r, stat.len) {
-        tag = disk_validator(handle[0], stat.len, c.etag_max_size, mut body) catch {
-            std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
-        }
-    }
-    let reply = file_plan(r, kind, stat.len, stat.modified, tag)
-    if reply.status == 200 && r.method == "GET" && stat.len != 0 {
-        reply.gzip = body.gzip
-        reply.bytes = move body.bytes
-        reply.sections = move body.sections
-        reply.size = body.size
-        reply.stream = body.stream
-    } else if reply.status == 304 && reply.file {
-        reply.gzip = body.gzip
+    let validate = success && needs_validator(c, r, stat.len)
+    let reply = disk_plan(c, r, handle[0], stat, kind, status, validate) catch {
+        std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
     }
     let conditional = success && (reply.status == 304 || reply.status == 412)
     if status != 0 && !conditional { reply.status = status }
-    if !reply.parts.boundary.is_empty() && should_compress(c, r, reply) {
-        reply.gzip = true
-        if !tag.is_empty() { reply.headers = reply.headers.replace("Etag: $tag\r\n", "") }
-        if success && needs_validator(c, r, stat.len) {
-            let encoded = compressed_validator(handle[0], c.etag_max_size, mut reply) catch {
-                std.sys.IoError { kind, .. } => return access_failure("read file", disk, kind),
-            }
-            if !encoded.is_empty() { reply.headers.push("Etag: $encoded\r\n") }
-        }
-    }
     if force_download(c, stat, requested, name) {
         reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(name)}\r\n")
     }
