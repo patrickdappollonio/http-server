@@ -92,6 +92,9 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 	first, second := token[:len(token)/2], token[len(token)/2:]
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 
+	// Go reads no parameter at all from a query with more than 10000 of them.
+	tooManyParams := strings.Repeat("&", 10_000)
+
 	tests := []struct {
 		name         string
 		rule         string
@@ -167,6 +170,18 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			target:       "/go?session=" + other + "&token=" + other,
 			header:       "Authorization: Bearer " + token,
 			wantLocation: "https://example.test/x?s=",
+		},
+		{
+			name:         "token parameter among too many parameters, sent again under another name, is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?session=" + token + "&token=" + token + tooManyParams,
+			wantLocation: "https://example.test/x",
+		},
+		{
+			name:         "token parameter among too many parameters, captured from the path, is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + token + "?token=" + token + tooManyParams,
+			wantLocation: "https://example.test/",
 		},
 		{
 			name:         "token cut in two captured path parts is dropped",
@@ -521,6 +536,12 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			want:   `REDIR "/s/REDACTED?token=REDACTED&%74oken=REDACTED&copy=REDACTED" -> "/files/REDACTED?token=REDACTED&token=REDACTED&copy=REDACTED"` + temporary,
 		},
 		{
+			name:   "token parameter among too many parameters, sent again under another name",
+			rule:   "/old?! /new temporary",
+			target: "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
+			want:   `REDIR "/old?copy=REDACTED&token=REDACTED` + strings.Repeat("&", 10_000) + `" -> "/new?copy=REDACTED&token=REDACTED"` + temporary,
+		},
+		{
 			name:   "token parameter without JWT",
 			rule:   "/go?token=:t&b=:b https://example.test/x?t=:t&b=:b temporary",
 			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
@@ -643,6 +664,11 @@ func TestRequestLogHidesToken(t *testing.T) {
 			target:      "/a.txt?token=pass%2Bword+1&b=pass%2Bword+1",
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?b=REDACTED&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token parameter among too many parameters, copied into the path",
+			target:      "/docs/" + token + "/a.txt?token=" + token + strings.Repeat("&", 10_000),
+			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 401 Unauthorized`,
 		},
 		{
 			name:        "short token that ends inside the start of a longer one",
