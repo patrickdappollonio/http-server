@@ -702,6 +702,18 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			Args:  []string{"--username", "bobfake", "--password", "hunter2-fake"},
 			Files: map[string]string{file: "username: [filefake]\n"},
 		}},
+		{"the prefixed variables over a list in the settings file", settingsRun{
+			Env:   []string{"FILE_SERVER_USERNAME=bobfake", "FILE_SERVER_PASSWORD=hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\npassword: filepass-fake\n"},
+		}},
+		{"the aliases over a mapping in the settings file", settingsRun{
+			Env:   []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+			Files: map[string]string{file: "username: {filefake: true}\n"},
+		}},
+		{"USERNAME next to a prefixed variable over a list in the settings file", settingsRun{
+			Env:   []string{"USERNAME=bobfake", "FILE_SERVER_USERNAME=otherfake", "PASSWORD=hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\n"},
+		}},
 	}
 
 	for _, tt := range pairs {
