@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/middlewares"
@@ -45,7 +44,7 @@ func New(content string) (*Engine, error) {
 // leaves the site.
 func (e *Engine) KeepTokenOnSite() error {
 	for _, rule := range e.Rules {
-		if rule.capturesToken() && leavesSite(rule.To) {
+		if rule.capturesToken() && !rule.staysOnSite() {
 			return fmt.Errorf("redirect rule on line %d captures the %q parameter, which carries the visitor's JWT token, and sends the visitor off this site: remove the capture or use a destination that starts with a single \"/\"", rule.line, middlewares.TokenParam)
 		}
 	}
@@ -93,7 +92,7 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens []string) (str
 
 		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
 			destination := rule.buildDestination(params, requestQueryParams, rule.KeepQueryParams)
-			if e.keepTokenOnSite && leavesSite(destination) {
+			if e.keepTokenOnSite && !rule.staysOnSite() {
 				withholdTokens(params, tokens)
 				destination = rule.buildDestination(params, queryWithoutTokens(requestQueryParams, tokens), rule.KeepQueryParams)
 			}
@@ -102,24 +101,6 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens []string) (str
 		}
 	}
 	return "", 0, ErrNoMatchingRule
-}
-
-// leavesSite reports whether a browser may follow destination to another site,
-// as it does for anything but a single leading slash. A full URL counts as
-// another site, whichever host it names.
-func leavesSite(destination string) bool {
-	// Browsers ignore these characters in URLs.
-	destination = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(destination)
-
-	// http.Redirect resolves dot segments, which can uncover a second slash.
-	beforeQuery, _, _ := strings.Cut(destination, "?")
-	for _, location := range []string{destination, path.Clean(beforeQuery)} {
-		if !strings.HasPrefix(location, "/") || strings.HasPrefix(location, "//") || strings.HasPrefix(location, `/\`) {
-			return true
-		}
-	}
-
-	return false
 }
 
 // staysOnSite reports whether the rule's destination starts with a single
