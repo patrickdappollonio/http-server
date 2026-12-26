@@ -58,6 +58,12 @@ There are three ways to configure the container:
 * **Using environment variables:** The environment variables match the command line flags. For example, to set `--disable-markdown`, you can use `DISABLE_MARKDOWN=true` as an environment variable. Additionally, and to avoid collisions, all environment variables can be prefixed with `FILE_SERVER_`. For example, to set `--path` parameter, which would collide with your Operating System's `$PATH`, you can use instead `FILE_SERVER_PATH`.
 * **Overwriting the `command` and `args`:** Overriding the arguments passed to the container is also possible. For Docker, see [overriding `CMD`](https://docs.docker.com/engine/reference/run/#cmd-default-command-or-options) but keep the `ENTRYPOINT` intact. For `docker compose`, see [overriding the `command`](https://docs.docker.com/compose/compose-file/#command). For Kubernetes, see [overriding `command` and `args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/).
 
+A setting that cannot be used stops the server at startup with a message that says what is wrong, instead of being ignored. This covers values that don't fit the setting (such as a port that is not a number), names in the configuration file that are not settings, a setting written twice in the configuration file in different capitals, an empty item in a list, and a configuration file that cannot be read or parsed, has more than one YAML document, or is a link to a missing file.
+
+The command line only takes flags. A word that is not a flag stops the server, so the folder to serve is given with `--path`, and a true or false flag is written alone (`--gzip`) or with an equals sign (`--gzip=false`). A flag followed by another flag where its value goes also stops the server. To give a value that starts with a dash, join it to its flag with an equals sign, as in `--title=-draft-`.
+
+In the configuration file and in environment variables, true or false settings take `true`, `false`, `yes`, `no`, `on`, `off`, `1` and `0`.
+
 ### Static binary
 
 You can download the latest version from the [Releases page](https://github.com/patrickdappollonio/http-server/releases).

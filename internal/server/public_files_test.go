@@ -1,0 +1,1001 @@
+package server
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const outsideContent = "outside content"
+
+// startSite runs the startup steps of a real server and returns its address.
+func startSite(t *testing.T, s *Server) string {
+	t.Helper()
+
+	s.Port = 5000
+	s.ETagMaxSize = "5M"
+	if s.LogOutput == nil {
+		s.LogOutput = io.Discard
+	}
+
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate() returned unexpected error: %v", err)
+	}
+	if err := s.LoadRedirectionsIfEnabled(); err != nil {
+		t.Fatalf("LoadRedirectionsIfEnabled() returned unexpected error: %v", err)
+	}
+
+	templates, err := s.generateTemplates()
+	if err != nil {
+		t.Fatalf("generateTemplates() returned unexpected error: %v", err)
+	}
+	s.templates = templates
+
+	ts := httptest.NewServer(s.router())
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String()
+}
+
+type visit struct {
+	status int
+	header http.Header
+	body   string
+}
+
+// get sends target exactly as written: http.Client would clean it first.
+func get(t *testing.T, addr, target string, headers ...string) visit {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("unable to connect to %q: %v", addr, err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	request := "GET " + target + " HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
+	for _, h := range headers {
+		request += h + "\r\n"
+	}
+	fmt.Fprint(conn, request+"\r\n")
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("GET %s got no answer: %v", target, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("unable to read the answer to GET %s: %v", target, err)
+	}
+	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}
+}
+
+// writeFiles creates files under dir, given as slash-separated name and content pairs.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+
+	for name, content := range files {
+		location := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+			t.Fatalf("unable to create folder for %q: %v", name, err)
+		}
+		if err := os.WriteFile(location, []byte(content), 0o644); err != nil {
+			t.Fatalf("unable to write %q: %v", name, err)
+		}
+	}
+}
+
+// newSite creates a served folder next to a file visitors have no business reading.
+func newSite(t *testing.T, files map[string]string) string {
+	t.Helper()
+
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{"outside.txt": outsideContent})
+	served := filepath.Join(parent, "served")
+	writeFiles(t, served, files)
+	return served
+}
+
+func wantNotFound(t *testing.T, addr, target string) {
+	t.Helper()
+
+	got := get(t, addr, target)
+	if got.status != http.StatusNotFound {
+		t.Errorf("GET %s status = %d, want 404", target, got.status)
+	}
+	for _, leak := range []string{outsideContent, "outside.txt"} {
+		if strings.Contains(got.body, leak) {
+			t.Errorf("GET %s exposed %q", target, leak)
+		}
+	}
+}
+
+func wantBody(t *testing.T, addr, target, want string) {
+	t.Helper()
+
+	got := get(t, addr, target)
+	if got.status != http.StatusOK || got.body != want {
+		t.Errorf("GET %s = %d %q, want 200 %q", target, got.status, got.body, want)
+	}
+}
+
+func TestDotSegmentsAreNotFound(t *testing.T) {
+	for _, prefix := range []string{"/", "/files/"} {
+		served := newSite(t, map[string]string{"page.txt": "page", "sub/inner.txt": "inner"})
+		addr := startSite(t, &Server{Path: served, PathPrefix: prefix})
+
+		for _, target := range []string{
+			"..",
+			"../",
+			"../outside.txt",
+			"../index.html",
+			"..%2foutside.txt",
+			"%2e%2e/outside.txt",
+			"%2e%2e%2foutside.txt",
+			"%2E%2E/",
+			".%2e/outside.txt",
+			"sub/../../outside.txt",
+			"sub/../page.txt",
+			"sub/..",
+			"./page.txt",
+			"%2e/page.txt",
+			"page.txt/.",
+			"page.txt/x/..",
+			"/../outside.txt",
+		} {
+			t.Run(prefix+target, func(t *testing.T) {
+				wantNotFound(t, addr, prefix+target)
+			})
+		}
+	}
+}
+
+func TestWindowsPathSyntaxCannotEscape(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page", "sub/inner.txt": "inner"})
+	addr := startSite(t, &Server{Path: served})
+
+	drive := filepath.ToSlash(filepath.Join(filepath.Dir(served), "outside.txt"))
+	for _, target := range []string{
+		`/..\outside.txt`,
+		"/..%5coutside.txt",
+		"/sub/..%5c..%5coutside.txt",
+		"/..%5c",
+		"/..%20/",
+		"/..%20.",
+		"/" + drive,
+		"//" + drive,
+		"/sub%5cinner.txt",
+		"/page.txt::$DATA",
+		"/NUL",
+	} {
+		t.Run(target, func(t *testing.T) {
+			wantNotFound(t, addr, target)
+		})
+	}
+}
+
+func TestRepeatedSlashesReachTheSameFile(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page", "sub/inner.txt": "inner"})
+
+	for _, prefix := range []string{"/", "/files/"} {
+		addr := startSite(t, &Server{Path: served, PathPrefix: prefix})
+
+		wantBody(t, addr, prefix+"page.txt", "page")
+		wantBody(t, addr, prefix+"/page.txt", "page")
+		wantBody(t, addr, prefix+"sub//inner.txt", "inner")
+		wantBody(t, addr, prefix+"/sub///inner.txt", "inner")
+	}
+}
+
+func TestSettingsAndRulesNamesAreHiddenInAnySpelling(t *testing.T) {
+	const secret = "# keep private"
+
+	served := newSite(t, map[string]string{
+		"page.txt":                      "page",
+		".http-server.yaml":             secret,
+		".HTTP-Server.json":             secret,
+		"_redirects":                    secret,
+		"_Redirects":                    secret,
+		"_redirections":                 secret,
+		"_REDIRECTIONS":                 secret,
+		"_redirectſ":                    secret,
+		"sub/_redirections":             secret,
+		"sub/inner.txt":                 "inner",
+		".http-server.d/note.txt":       secret,
+		".http-server.d/deep/note.txt":  secret,
+		".http-server.d/web/index.html": secret,
+		"_redirects.d/note.txt":         "a different name",
+	})
+
+	hidden := []string{
+		".http-server.yaml",
+		".http-server.yaml/",
+		".http-server.yaml/.",
+		".http-server.yaml/x/..",
+		".http-server.yaml//",
+		".http-server.yaml/x",
+		"%2ehttp-server%2eyaml",
+		".HTTP-Server.json",
+		".HTTP-SERVER.YAML",
+		"_redirects",
+		"_Redirects",
+		"_redirections",
+		"_redirections/",
+		"_REDIRECTIONS",
+		"_redirect%C5%BF",
+		"sub/_redirections",
+		".http-server.d",
+		".http-server.d/",
+		".http-server.d/note.txt",
+		".http-server.d//note.txt",
+		".http-server.d/deep/",
+		".http-server.d/deep/note.txt",
+		".http-server.d/web/",
+		".HTTP-SERVER.D/note.txt",
+	}
+
+	for _, prefix := range []string{"/", "/files/"} {
+		addr := startSite(t, &Server{Path: served, PathPrefix: prefix, ConfigFilePrefix: ".http-server"})
+
+		for _, target := range hidden {
+			t.Run(prefix+target, func(t *testing.T) {
+				got := get(t, addr, prefix+target)
+				if got.status != http.StatusNotFound || strings.Contains(got.body, secret) {
+					t.Errorf("GET %s = %d %q, want 404", prefix+target, got.status, got.body)
+				}
+			})
+		}
+
+		listing := get(t, addr, prefix+"?output=plain-list")
+		if want := "_redirects.d/\nsub/\npage.txt\n"; listing.body != want {
+			t.Errorf("GET %s listing = %q, want %q", prefix, listing.body, want)
+		}
+		if got := get(t, addr, prefix+"sub/?output=plain-list"); got.body != "inner.txt\n" {
+			t.Errorf("GET %ssub/ listing = %q, want only inner.txt", prefix, got.body)
+		}
+
+		wantBody(t, addr, prefix+"_redirects.d/note.txt", "a different name")
+	}
+}
+
+func TestPathPrefixMaySpellAHiddenName(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	addr := startSite(t, &Server{Path: served, PathPrefix: "/_redirects/"})
+
+	wantBody(t, addr, "/_redirects/page.txt", "page")
+}
+
+// link creates a symbolic link, as slash-separated paths, at name inside dir.
+func link(t *testing.T, target, dir, name string) {
+	t.Helper()
+
+	location := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+		t.Fatalf("unable to create folder for %q: %v", name, err)
+	}
+	if err := os.Symlink(filepath.FromSlash(target), location); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(location) })
+}
+
+// relink points an existing link somewhere else, in one step where the system
+// can rename over a link to a folder, which Windows can't.
+func relink(t *testing.T, target, dir, name string) {
+	t.Helper()
+
+	link(t, target, dir, name+".new")
+	if runtime.GOOS == "windows" {
+		os.Remove(filepath.Join(dir, name))
+	}
+	if err := os.Rename(filepath.Join(dir, name+".new"), filepath.Join(dir, name)); err != nil {
+		t.Fatalf("unable to re-point %q: %v", name, err)
+	}
+}
+
+func TestLinksLeadingOutsideAreNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":                "page",
+		".http-server.old.yaml":   outsideContent,
+		".http-server.d/note.txt": outsideContent,
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{
+		"private/note.txt":      outsideContent,
+		"private/doc.md":        outsideContent,
+		"served-too/note.txt":   outsideContent,
+		"private/deep/note.txt": outsideContent,
+	})
+
+	link(t, "../../outside.txt", served, "links/relative.txt")
+	link(t, parent+"/outside.txt", served, "links/absolute.txt")
+	link(t, "absolute.txt", served, "links/chain.txt")
+	link(t, parent+"/private", served, "links/folder")
+	link(t, parent+"/served-too/note.txt", served, "links/sibling.txt")
+	link(t, parent+"/private/doc.md", served, "links/doc.md")
+	link(t, parent, served, "links/parent")
+	link(t, "../.http-server.old.yaml", served, "links/settings.txt")
+	link(t, "../.http-server.d", served, "links/hidden")
+	link(t, "../page.txt", served, "links/inside.txt")
+	link(t, parent+"/outside.txt", served, "index/index.html")
+	link(t, parent+"/outside.txt", served, "index-htm/index.htm")
+	link(t, parent+"/private/doc.md", served, "readme/README.md")
+	writeFiles(t, served, map[string]string{"readme/page.txt": "page"})
+
+	for _, renderAll := range []bool{false, true} {
+		addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server", FullMarkdownRender: renderAll})
+
+		for _, target := range []string{
+			"/links/relative.txt",
+			"/links/absolute.txt",
+			"/links/absolute.txt/x",
+			"/links/chain.txt",
+			"/links/folder",
+			"/links/folder/",
+			"/links/folder/note.txt",
+			"/links/folder/deep/",
+			"/links/folder/missing.txt",
+			"/links/folder/note.txt/x",
+			"/links/sibling.txt",
+			"/links/doc.md",
+			"/links/parent/",
+			"/links/parent/outside.txt",
+			"/links/settings.txt",
+			"/links/hidden/",
+			"/links/hidden/note.txt",
+			"/index/",
+			"/index-htm/",
+			"/readme/README.md",
+		} {
+			t.Run(fmt.Sprintf("%s renderAll=%v", target, renderAll), func(t *testing.T) {
+				wantNotFound(t, addr, target)
+			})
+		}
+
+		if got := get(t, addr, "/links/?output=plain-list"); got.body != "inside.txt\n" {
+			t.Errorf("GET /links/ listing = %q, want only inside.txt", got.body)
+		}
+
+		got := get(t, addr, "/readme/")
+		if got.status != http.StatusOK || !strings.Contains(got.body, "page.txt") {
+			t.Errorf("GET /readme/ = %d, want a listing with page.txt", got.status)
+		}
+		if strings.Contains(got.body, outsideContent) || strings.Contains(got.body, "README.md") {
+			t.Error("GET /readme/ exposed a Markdown file from outside the served folder")
+		}
+	}
+}
+
+func TestLinksStayingInsideKeepWorking(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":          "page",
+		"sub/inner.txt":     "inner",
+		"data/home":         "<html>home</html>",
+		"data/doc":          "# Welcome",
+		"data/deep/far.txt": "far",
+	})
+	parent := filepath.Dir(served)
+
+	link(t, served, parent, "current")
+	link(t, "../page.txt", served, "links/relative.txt")
+	link(t, served+"/page.txt", served, "links/absolute.txt")
+	link(t, parent+"/current/page.txt", served, "links/roundabout.txt")
+	link(t, "relative.txt", served, "links/chain.txt")
+	link(t, "../sub", served, "links/folder")
+	link(t, served+"/sub", served, "links/absolute-folder")
+	link(t, "../data/deep", served, "links/deep")
+	link(t, "deep/../home", served, "links/after-folder.html")
+	link(t, "..", served, "links/top")
+	link(t, "../data/home", served, "index/index.html")
+	link(t, "../data/doc", served, "readme/README.md")
+
+	addr := startSite(t, &Server{Path: served})
+
+	wantBody(t, addr, "/links/relative.txt", "page")
+	wantBody(t, addr, "/links/absolute.txt", "page")
+	wantBody(t, addr, "/links/roundabout.txt", "page")
+	wantBody(t, addr, "/links/chain.txt", "page")
+	wantBody(t, addr, "/links/folder/inner.txt", "inner")
+	wantBody(t, addr, "/links/absolute-folder/inner.txt", "inner")
+	wantBody(t, addr, "/links/top/page.txt", "page")
+	wantBody(t, addr, "/index/", "<html>home</html>")
+
+	// "deep/.." is the parent of the folder "deep" leads to, not of the link.
+	wantBody(t, addr, "/links/after-folder.html", "<html>home</html>")
+	if got := get(t, addr, "/links/after-folder.html").header.Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Errorf("Content-Type of a linked .html file = %q, want it chosen from the requested name", got)
+	}
+
+	if got := get(t, addr, "/readme/"); !strings.Contains(got.body, "Welcome") {
+		t.Errorf("GET /readme/ = %d, want the linked README rendered", got.status)
+	}
+	if got := get(t, addr, "/links/folder"); got.status != http.StatusMovedPermanently || got.header.Get("Location") != "/links/folder/" {
+		t.Errorf("GET /links/folder = %d to %q, want 301 to /links/folder/", got.status, got.header.Get("Location"))
+	}
+
+	want := "absolute-folder\nabsolute.txt\nafter-folder.html\nchain.txt\ndeep\nfolder\nrelative.txt\nroundabout.txt\ntop\n"
+	if got := get(t, addr, "/links/?output=plain-list"); got.body != want {
+		t.Errorf("GET /links/ listing = %q, want %q", got.body, want)
+	}
+}
+
+func TestRepointingTheServedFolderTakesEffect(t *testing.T) {
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{
+		"v1/page.txt":  "one",
+		"v2/page.txt":  "two",
+		"v2/fresh.txt": "fresh",
+	})
+	link(t, parent+"/current/page.txt", parent, "v1/same.txt")
+	link(t, parent+"/current/page.txt", parent, "v2/same.txt")
+	link(t, "v1", parent, "current")
+
+	addr := startSite(t, &Server{Path: filepath.Join(parent, "current")})
+	wantBody(t, addr, "/page.txt", "one")
+	wantBody(t, addr, "/same.txt", "one")
+	wantBody(t, addr, "/?output=plain-list", "page.txt\nsame.txt\n")
+
+	relink(t, "v2", parent, "current")
+	wantBody(t, addr, "/page.txt", "two")
+	wantBody(t, addr, "/same.txt", "two")
+	wantBody(t, addr, "/?output=plain-list", "fresh.txt\npage.txt\nsame.txt\n")
+}
+
+func TestKubernetesStyleMountSwapTakesEffect(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"..2026_01/page.txt": "one",
+		"..2026_02/page.txt": "two",
+	})
+	link(t, "..2026_01", served, "..data")
+	link(t, "..data/page.txt", served, "page.txt")
+
+	addr := startSite(t, &Server{Path: served})
+	wantBody(t, addr, "/page.txt", "one")
+
+	relink(t, "..2026_02", served, "..data")
+	if err := os.RemoveAll(filepath.Join(served, "..2026_01")); err != nil {
+		t.Fatal(err)
+	}
+	wantBody(t, addr, "/page.txt", "two")
+}
+
+func TestOrdinaryFilesKeepTheirAnswers(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "0123456789"})
+	addr := startSite(t, &Server{Path: served, ETagDisabled: true})
+
+	full := get(t, addr, "/page.txt")
+	if full.header.Get("Accept-Ranges") != "bytes" || full.header.Get("Last-Modified") == "" || full.header.Get("Content-Length") != "10" {
+		t.Errorf("GET /page.txt headers = %v, want ranges, modification time and length", full.header)
+	}
+
+	part := get(t, addr, "/page.txt", "Range: bytes=2-4")
+	if part.status != http.StatusPartialContent || part.body != "234" {
+		t.Errorf("GET /page.txt bytes 2-4 = %d %q, want 206 \"234\"", part.status, part.body)
+	}
+
+	// A name that is not valid UTF-8 is legal on Linux.
+	if err := os.WriteFile(filepath.Join(served, "caf\xe9.txt"), []byte("latin"), 0o644); err == nil {
+		wantBody(t, addr, "/caf%E9.txt", "latin")
+	}
+}
+
+// serverLog collects what a running server logs.
+type serverLog struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *serverLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *serverLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+// The server opens every folder on the way to a file, so that the file can't
+// be swapped for one outside the served folder. A folder it may enter but not
+// read, such as one with mode 0711 owned by someone else, is the price.
+func TestFoldersTheServerCannotReadAreNotServed(t *testing.T) {
+	served := newSite(t, map[string]string{"locked/page.txt": "page", "locked/sub/inner.txt": "inner"})
+
+	locked := filepath.Join(served, "locked")
+	if err := os.Chmod(locked, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("this user can read a folder whatever its mode")
+	}
+
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
+
+	for _, target := range []string{"/locked/page.txt", "/locked/sub/inner.txt", "/locked/sub/", "/locked/"} {
+		t.Run(target, func(t *testing.T) {
+			earlier := len(logged.String())
+
+			got := get(t, addr, target)
+			if got.status != http.StatusInternalServerError && got.status != http.StatusNotFound {
+				t.Errorf("GET %s = %d %q, want an error or 404", target, got.status, got.body)
+			}
+			if strings.Contains(got.body, served) || strings.Contains(got.body, "denied") {
+				t.Errorf("GET %s = %q, want no details", target, got.body)
+			}
+			if entry := logged.String()[earlier:]; !strings.Contains(entry, "permission denied") {
+				t.Errorf("GET %s logged %q, want it to name the missing permission", target, entry)
+			}
+		})
+	}
+}
+
+// Kubernetes deletes the old version of a mount right after switching to the
+// new one. A visitor who asks at that moment gets one of the two, never a 404.
+func TestRequestsDuringAMountSwapAreAnswered(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	served := newSite(t, map[string]string{"..v0/page.txt": "page"})
+	link(t, "..v0", served, "..data")
+	link(t, "..data/page.txt", served, "page.txt")
+	addr := startSite(t, &Server{Path: served})
+
+	for i := 1; i <= 300; i++ {
+		writeFiles(t, served, map[string]string{fmt.Sprintf("..v%d/page.txt", i): "page"})
+
+		var visitors sync.WaitGroup
+		for range 8 {
+			visitors.Go(func() {
+				resp, err := http.Get("http://" + addr + "/page.txt")
+				if err != nil {
+					t.Errorf("GET /page.txt during swap %d: %v", i, err)
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("GET /page.txt during swap %d = %d, want 200", i, resp.StatusCode)
+				}
+			})
+		}
+
+		relink(t, fmt.Sprintf("..v%d", i), served, "..data")
+		if err := os.RemoveAll(filepath.Join(served, fmt.Sprintf("..v%d", i-1))); err != nil {
+			t.Fatal(err)
+		}
+		visitors.Wait()
+	}
+}
+
+func hardLink(t *testing.T, dir, target, name string) {
+	t.Helper()
+
+	location := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, filepath.FromSlash(target)), location); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+}
+
+func TestActiveSettingsAndRulesAreHiddenUnderPublicNames(t *testing.T) {
+	const secret = "# keep private"
+
+	served := newSite(t, map[string]string{
+		"page.txt":          "page",
+		"config/app.yaml":   secret,
+		"config/next.yaml":  secret,
+		"config/other.yaml": "public",
+		"config/rules.txt":  secret,
+	})
+	link(t, "config/app.yaml", served, ".http-server.yaml")
+	link(t, "config/rules.txt", served, "_redirections")
+	hardLink(t, served, "config/app.yaml", "copies/settings.txt")
+	hardLink(t, served, "config/rules.txt", "copies/rules.txt")
+	hardLink(t, served, "config/app.yaml", "index/index.html")
+	hardLink(t, served, "config/app.yaml", "readme/README.md")
+
+	addr := startSite(t, &Server{
+		Path:             served,
+		ConfigFilePrefix: ".http-server",
+		SettingsFile:     filepath.Join(served, ".http-server.yaml"),
+	})
+
+	for _, target := range []string{
+		"/config/app.yaml",
+		"/config/rules.txt",
+		"/copies/settings.txt",
+		"/copies/rules.txt",
+		"/index/",
+		"/readme/README.md",
+	} {
+		t.Run(target, func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, "keep private") {
+				t.Errorf("GET %s = %d %q, want 404", target, got.status, got.body)
+			}
+		})
+	}
+
+	wantBody(t, addr, "/config/other.yaml", "public")
+	wantBody(t, addr, "/config/?output=plain-list", "next.yaml\nother.yaml\n")
+	wantBody(t, addr, "/copies/?output=plain-list", "")
+	if got := get(t, addr, "/readme/"); got.status != http.StatusOK || strings.Contains(got.body, "keep private") {
+		t.Errorf("GET /readme/ = %d, want a listing without the settings", got.status)
+	}
+
+	relink(t, "config/next.yaml", served, ".http-server.yaml")
+	wantNotFound(t, addr, "/config/next.yaml")
+	relink(t, "config/other.yaml", served, "_redirections")
+	wantNotFound(t, addr, "/config/other.yaml")
+
+	// The server still runs on what it read at startup.
+	for _, target := range []string{
+		"/config/app.yaml",
+		"/config/rules.txt",
+		"/copies/settings.txt",
+		"/copies/rules.txt",
+	} {
+		t.Run(target+" after its path leads elsewhere", func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, "keep private") {
+				t.Errorf("GET %s = %d %q, want 404", target, got.status, got.body)
+			}
+		})
+	}
+	wantBody(t, addr, "/config/?output=plain-list", "")
+}
+
+func TestCustomNotFoundPage(t *testing.T) {
+	const secret = "# keep private"
+
+	newFiles := func(t *testing.T) (string, *Server) {
+		served := newSite(t, map[string]string{
+			"page.txt":              "page",
+			"app.yaml":              secret,
+			"rules.txt":             secret,
+			"_redirects":            secret,
+			".http-server.old.yaml": secret,
+			"folder/page.txt":       "page",
+		})
+		writeFiles(t, filepath.Dir(served), map[string]string{"pages/404.html": "custom page"})
+		return served, &Server{
+			Path:             served,
+			ConfigFilePrefix: ".http-server",
+			SettingsFile:     filepath.Join(served, "app.yaml"),
+			Port:             5000,
+			ETagMaxSize:      "5M",
+			LogOutput:        io.Discard,
+		}
+	}
+
+	useRulesFile := func(t *testing.T, served string) {
+		link(t, "rules.txt", served, "_redirections")
+	}
+
+	wrong := map[string]func(t *testing.T, served string) string{
+		"a folder":           func(_ *testing.T, served string) string { return filepath.Join(served, "folder") },
+		"the settings file":  func(_ *testing.T, served string) string { return filepath.Join(served, "app.yaml") },
+		"a settings name":    func(_ *testing.T, served string) string { return filepath.Join(served, ".http-server.old.yaml") },
+		"another rules name": func(_ *testing.T, served string) string { return filepath.Join(served, "_redirects") },
+		"the rules file": func(t *testing.T, served string) string {
+			useRulesFile(t, served)
+			return filepath.Join(served, "rules.txt")
+		},
+		"the rules name": func(t *testing.T, served string) string {
+			useRulesFile(t, served)
+			return filepath.Join(served, "_redirections")
+		},
+		"a link to a settings name": func(t *testing.T, served string) string {
+			link(t, ".http-server.old.yaml", served, "404.html")
+			return filepath.Join(served, "404.html")
+		},
+		"a copy of the settings file": func(t *testing.T, served string) string {
+			hardLink(t, served, "app.yaml", "404.html")
+			return filepath.Join(served, "404.html")
+		},
+	}
+
+	for name, choose := range wrong {
+		t.Run(name+" stops startup", func(t *testing.T) {
+			served, s := newFiles(t)
+			s.CustomNotFoundPage = choose(t, served)
+
+			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
+				t.Errorf("Validate() with a custom 404 page that is %s = %v, want an error about the page", name, err)
+			}
+		})
+
+		t.Run(name+" swapped in later is not served", func(t *testing.T) {
+			served, s := newFiles(t)
+			current := filepath.Join(filepath.Dir(served), "404.html")
+			link(t, "pages/404.html", filepath.Dir(served), "404.html")
+			s.CustomNotFoundPage = current
+			addr := startSite(t, s)
+
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			relink(t, filepath.ToSlash(choose(t, served)), filepath.Dir(served), "404.html")
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+			}
+		})
+	}
+}
+
+// Someone who can write to the served folder keeps exchanging a folder in it
+// with a link to a folder outside. A request that arrives in between gets the
+// folder, a 404 or an error, never anything from outside.
+func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
+	served := newSite(t, map[string]string{"d/f.txt": "inside"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{
+		"private/f.txt":      outsideContent,
+		"private/secret.txt": outsideContent,
+	})
+	link(t, "../private", served, "l")
+	addr := startSite(t, &Server{Path: served})
+
+	stop := make(chan struct{})
+	var swapper sync.WaitGroup
+	swapper.Go(func() {
+		at := func(name string) string { return filepath.Join(served, name) }
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			// Each state lasts long enough for requests to start in it.
+			time.Sleep(100 * time.Microsecond)
+			os.Rename(at("d"), at("kept"))
+			os.Rename(at("l"), at("d"))
+			time.Sleep(100 * time.Microsecond)
+			os.Rename(at("d"), at("l"))
+			os.Rename(at("kept"), at("d"))
+		}
+	})
+	t.Cleanup(func() {
+		close(stop)
+		swapper.Wait()
+	})
+
+	visit := func(target string) (int, string) {
+		resp, err := http.Get("http://" + addr + target)
+		if err != nil {
+			t.Errorf("GET %s: %v", target, err)
+			return 0, ""
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Errorf("unable to read the answer to GET %s: %v", target, err)
+		}
+		return resp.StatusCode, string(body)
+	}
+
+	outsideSize := fmt.Sprintf(`"size":%d,`, len(outsideContent))
+	deadline := time.Now().Add(2 * time.Second)
+
+	var visitors sync.WaitGroup
+	for range 8 {
+		visitors.Go(func() {
+			for time.Now().Before(deadline) && !t.Failed() {
+				if status, body := visit("/d/f.txt"); strings.Contains(body, outsideContent) || status == http.StatusOK && body != "inside" {
+					t.Errorf("GET /d/f.txt = %d %q, want nothing but the file in the served folder", status, body)
+				}
+
+				if _, body := visit("/d/?output=json"); strings.Contains(body, "secret.txt") || strings.Contains(body, outsideSize) {
+					t.Errorf("GET /d/?output=json = %q, which describes the folder outside", body)
+				}
+			}
+		})
+	}
+	visitors.Wait()
+}
+
+// The os package has no exported error for a path that leads out of a root, so
+// the server compares with what the root answers for a path that surely does.
+func TestLeavesRootRecognizesOnlyPathsLeadingOut(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	link(t, "../outside.txt", served, "relative.txt")
+	link(t, filepath.Join(served, "page.txt"), served, "absolute.txt")
+	link(t, "page.txt", served, "inside.txt")
+
+	root, err := os.OpenRoot(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	for name, want := range map[string]bool{
+		"relative.txt": true,
+		"absolute.txt": true,
+		"inside.txt":   false,
+		"page.txt":     false,
+		"missing.txt":  false,
+		"page.txt/x":   false,
+	} {
+		_, err := root.Stat(name)
+		if got := leavesRoot(root, err); got != want {
+			t.Errorf("leavesRoot(root, %v) = %v, want %v", err, got, want)
+		}
+	}
+}
+
+// A deploy re-points the link that is the served folder to the next version.
+// A visitor who asks at that moment for a file that an absolute link in the
+// site leads to gets one of the two versions, never a 404.
+func TestRequestsWhileTheServedFolderIsRepointedAreAnswered(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	parent := t.TempDir()
+	current := filepath.Join(parent, "current")
+	addVersion := func(i int) string {
+		version := fmt.Sprintf("v%d", i)
+		writeFiles(t, parent, map[string]string{version + "/page.txt": "page"})
+		link(t, current+"/page.txt", parent, version+"/same.txt")
+		return version
+	}
+	link(t, addVersion(0), parent, "current")
+	addr := startSite(t, &Server{Path: current})
+
+	for i := 1; i <= 300 && !t.Failed(); i++ {
+		version := addVersion(i)
+		underway := make(chan struct{}, 8)
+		repointed := make(chan struct{})
+
+		// Every visitor keeps asking until the link is re-pointed, so each
+		// request meets one change at most.
+		var visitors sync.WaitGroup
+		for range cap(underway) {
+			visitors.Go(func() {
+				for asked := 0; ; asked++ {
+					resp, err := http.Get("http://" + addr + "/same.txt")
+					if err != nil {
+						t.Errorf("GET /same.txt during deploy %d: %v", i, err)
+					} else {
+						resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							t.Errorf("GET /same.txt during deploy %d = %d, want 200", i, resp.StatusCode)
+						}
+					}
+
+					if asked == 0 {
+						underway <- struct{}{}
+					}
+					select {
+					case <-repointed:
+						return
+					default:
+					}
+				}
+			})
+		}
+
+		for range cap(underway) {
+			<-underway
+		}
+		relink(t, version, parent, "current")
+		close(repointed)
+		visitors.Wait()
+	}
+}
+
+func TestFolderNamedLikeAnIndexFileIsNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"html/index.html/page.txt": "page",
+		"htm/index.htm/page.txt":   "page",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	for _, target := range []string{"/html/", "/htm/", "/html/?output=plain-list"} {
+		t.Run(target, func(t *testing.T) {
+			got := get(t, addr, target)
+			if got.status != http.StatusNotFound || strings.Contains(got.body, served) {
+				t.Errorf("GET %s = %d %q, want 404 without details", target, got.status, got.body)
+			}
+		})
+	}
+}
+
+func TestUnreadableFileAnswersWithoutDetails(t *testing.T) {
+	// This process's memory opens like any file, but reading its start fails.
+	const folder = "/proc/self"
+	if f, err := os.Open(folder + "/mem"); err != nil {
+		t.Skipf("no file here opens and then fails to read: %v", err)
+	} else {
+		f.Close()
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	for name, tt := range map[string]struct {
+		server *Server
+		target string
+	}{
+		"a requested file":    {&Server{Path: folder}, "/mem"},
+		"the custom 404 page": {&Server{Path: served, CustomNotFoundPage: folder + "/mem"}, "/missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged serverLog
+			tt.server.LogOutput = &logged
+			addr := startSite(t, tt.server)
+
+			got := get(t, addr, tt.target)
+			if got.status != http.StatusInternalServerError {
+				t.Errorf("GET %s status = %d, want 500", tt.target, got.status)
+			}
+			for _, detail := range []string{"/proc", "input/output error"} {
+				if strings.Contains(got.body, detail) {
+					t.Errorf("GET %s = %q, want no mention of %q", tt.target, got.body, detail)
+				}
+				if !strings.Contains(logged.String(), detail) {
+					t.Errorf("GET %s logged %q, want it to mention %q", tt.target, logged.String(), detail)
+				}
+			}
+		})
+	}
+}
+
+func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"folder/README.md/page.txt": "page",
+		"folder/notes.txt":          "notes",
+		"both/README.md/page.txt":   "page",
+		"both/index.md":             "Welcome *visitor*",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	wantListing := func(t *testing.T, target string, wants ...string) {
+		t.Helper()
+
+		got := get(t, addr, target)
+		if got.status != http.StatusOK {
+			t.Fatalf("GET %s = %d %q, want 200", target, got.status, got.body)
+		}
+		for _, want := range wants {
+			if !strings.Contains(got.body, want) {
+				t.Errorf("GET %s does not show %q", target, want)
+			}
+		}
+	}
+
+	t.Run("a folder", func(t *testing.T) {
+		wantListing(t, "/folder/", "README.md", "notes.txt")
+	})
+	t.Run("a folder beside a page to render", func(t *testing.T) {
+		wantListing(t, "/both/", "README.md", "Welcome <em>visitor</em>")
+	})
+	t.Run("a link to a folder", func(t *testing.T) {
+		link(t, "../folder", served, "linked/README.md")
+		wantListing(t, "/linked/", "README.md")
+	})
+	t.Run("a link to a folder beside a page to render", func(t *testing.T) {
+		writeFiles(t, served, map[string]string{"mixed/index.md": "Welcome *visitor*"})
+		link(t, "../folder", served, "mixed/README.md")
+		wantListing(t, "/mixed/", "README.md", "Welcome <em>visitor</em>")
+	})
+}

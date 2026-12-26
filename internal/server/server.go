@@ -3,6 +3,7 @@ package server
 import (
 	"html/template"
 	"io"
+	"os"
 	"path"
 	"strings"
 
@@ -28,8 +29,8 @@ type Server struct {
 	CustomNotFoundStatusCode int
 
 	// Basic auth settings
-	Username string `flagName:"username" validate:"omitempty,excluded_with=JWTSigningKey"`
-	Password string `flagName:"password" validate:"omitempty,excluded_with=JWTSigningKey"`
+	Username string `flagName:"username" secret:"true" validate:"omitempty,excluded_with=JWTSigningKey"`
+	Password string `flagName:"password" secret:"true" validate:"omitempty,excluded_with=JWTSigningKey"`
 
 	// Boolean specific settings
 	CorsEnabled         bool
@@ -47,9 +48,10 @@ type Server struct {
 	// Redirection handling
 	DisableRedirects bool
 	redirects        *redirects.Engine
+	loadedRules      os.FileInfo
 
 	// JWT Specific settings
-	JWTSigningKey    string `flagName:"jwt-key" validate:"omitempty,excluded_with=Username,excluded_with=Password"`
+	JWTSigningKey    string `flagName:"jwt-key" secret:"true" validate:"omitempty,excluded_with=Username,excluded_with=Password"`
 	ValidateTimedJWT bool
 
 	// Custom CSS settings
@@ -57,6 +59,8 @@ type Server struct {
 
 	// Viper config settings
 	ConfigFilePrefix string
+	SettingsFile     string
+	loadedSettings   os.FileInfo
 
 	// Internal fields
 	cacheBuster       string

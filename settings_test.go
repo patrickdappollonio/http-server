@@ -1,0 +1,1717 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/patrickdappollonio/http-server/internal/server"
+	"github.com/spf13/cobra"
+)
+
+// settingsStartTimeout is how long a launched server gets to either
+// listen or exit before the journey is considered stuck.
+const settingsStartTimeout = 5 * time.Second
+
+// settingsRun describes one launch of the built program the way an
+// operator would run it: a working directory holding the settings file
+// and the files being served, an explicit environment and command line.
+type settingsRun struct {
+	// Files are created in the working directory. A name ending in a
+	// slash creates a directory.
+	Files map[string]string
+
+	// Env is the complete environment of the program. Nothing is
+	// inherited, so variables such as USERNAME never leak in.
+	Env []string
+
+	Args []string
+
+	// Setup runs after the files are created, for anything they cannot express.
+	Setup func(t *testing.T, dir string)
+
+	// NoPortFlag leaves --port off the command line, for journeys where
+	// the port comes from the environment or the settings file.
+	NoPortFlag bool
+}
+
+// settingsServer is a launched program.
+type settingsServer struct {
+	port     int
+	cmd      *exec.Cmd
+	log      *bytes.Buffer
+	exited   chan struct{}
+	started  bool
+	timedOut bool
+}
+
+// settingsBuild compiles the program once for a test and returns its path.
+func settingsBuild(t *testing.T) string {
+	t.Helper()
+
+	name := "http-server"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+
+	bin := filepath.Join(t.TempDir(), name)
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("unable to build the program: %v\n%s", err, out)
+	}
+
+	return bin
+}
+
+// settingsFreePort asks the system for a port nobody is listening on.
+func settingsFreePort(t *testing.T) int {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("unable to find a free port: %v", err)
+	}
+	defer l.Close()
+
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// start launches the program and waits until it either listens or exits.
+func (r settingsRun) start(t *testing.T, bin string) *settingsServer {
+	t.Helper()
+
+	dir := t.TempDir()
+	files := map[string]string{"hello.txt": "hello from the fake site"}
+	for name, content := range r.Files {
+		files[name] = content
+	}
+
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if strings.HasSuffix(name, "/") {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if r.Setup != nil {
+		r.Setup(t, dir)
+	}
+
+	s := &settingsServer{
+		port:   settingsFreePort(t),
+		log:    &bytes.Buffer{},
+		exited: make(chan struct{}),
+	}
+
+	args := append([]string{}, r.Args...)
+	if !r.NoPortFlag {
+		args = append(args, "--port", strconv.Itoa(s.port))
+	}
+
+	s.cmd = exec.Command(bin, args...)
+	s.cmd.Dir = dir
+	s.cmd.Env = append([]string{"HOME=" + dir}, r.Env...)
+	s.cmd.Stdout = s.log
+	s.cmd.Stderr = s.log
+
+	if err := s.cmd.Start(); err != nil {
+		t.Fatalf("unable to launch the program: %v", err)
+	}
+
+	go func() {
+		_ = s.cmd.Wait()
+		close(s.exited)
+	}()
+
+	t.Cleanup(func() { s.stop() })
+
+	deadline := time.Now().Add(settingsStartTimeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-s.exited:
+			return s
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		if c, err := net.DialTimeout("tcp", s.addr(), 100*time.Millisecond); err == nil {
+			c.Close()
+			s.started = true
+			return s
+		}
+	}
+
+	s.timedOut = true
+
+	return s
+}
+
+func (s *settingsServer) addr() string {
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(s.port))
+}
+
+// stop ends the program and waits for it, so its output can be read safely.
+func (s *settingsServer) stop() {
+	select {
+	case <-s.exited:
+	default:
+		_ = s.cmd.Process.Kill()
+		<-s.exited
+	}
+}
+
+// output returns everything the program printed.
+func (s *settingsServer) output() string {
+	s.stop()
+	return s.log.String()
+}
+
+// refused fails the test unless the program stopped by itself with an exit
+// code that tells a supervisor it failed, and returns what it printed.
+func (s *settingsServer) refused(t *testing.T) string {
+	t.Helper()
+
+	out := s.output()
+	if s.started {
+		t.Fatalf("the server started but should have stopped; it printed:\n%s", out)
+	}
+
+	if s.timedOut {
+		t.Fatalf("the server neither started nor stopped within %s; it printed:\n%s", settingsStartTimeout, out)
+	}
+
+	if code := s.cmd.ProcessState.ExitCode(); code <= 0 {
+		t.Errorf("expected a non-zero exit code when startup stops, got %d", code)
+	}
+
+	return out
+}
+
+// finished fails the test unless the program ended by itself reporting
+// success, and returns what it printed.
+func (s *settingsServer) finished(t *testing.T) string {
+	t.Helper()
+
+	out := s.output()
+	if s.started {
+		t.Fatalf("the server started but should have ended by itself; it printed:\n%s", out)
+	}
+
+	if s.timedOut {
+		t.Fatalf("the program neither started nor ended within %s; it printed:\n%s", settingsStartTimeout, out)
+	}
+
+	if code := s.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("expected the exit code 0, got %d; it printed:\n%s", code, out)
+	}
+
+	return out
+}
+
+// serving fails the test unless the program is listening.
+func (s *settingsServer) serving(t *testing.T) {
+	t.Helper()
+
+	if !s.started {
+		t.Fatalf("the server did not start; it printed:\n%s", s.output())
+	}
+}
+
+// settingsResponse is what a visitor gets back.
+type settingsResponse struct {
+	Status int
+	Body   string
+	Header http.Header
+}
+
+// get requests a path from the running server. Credentials are sent
+// as basic authentication when user is not empty, and a bearer token
+// when token is not empty.
+func (s *settingsServer) get(t *testing.T, path, user, pass, token string) settingsResponse {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+s.addr()+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if user != "" {
+		req.SetBasicAuth(user, pass)
+	}
+
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v\nthe server printed:\n%s", path, err, s.log.String())
+	}
+	defer res.Body.Close()
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return settingsResponse{Status: res.StatusCode, Body: string(body), Header: res.Header}
+}
+
+// settingsExpectContains fails the test when text lacks any of the parts.
+func settingsExpectContains(t *testing.T, text string, parts ...string) {
+	t.Helper()
+
+	for _, p := range parts {
+		if !strings.Contains(text, p) {
+			t.Errorf("expected the message to contain %q, got:\n%s", p, text)
+		}
+	}
+}
+
+// settingsExpectAbsent fails the test when text holds any of the parts.
+func settingsExpectAbsent(t *testing.T, text string, parts ...string) {
+	t.Helper()
+
+	for _, p := range parts {
+		if strings.Contains(text, p) {
+			t.Errorf("the message must not contain %q, got:\n%s", p, text)
+		}
+	}
+}
+
+func TestSettings(t *testing.T) {
+	bin := settingsBuild(t)
+
+	t.Run("file", func(t *testing.T) { settingsFileJourneys(t, bin) })
+	t.Run("values", func(t *testing.T) { settingsValueJourneys(t, bin) })
+	t.Run("names", func(t *testing.T) { settingsNameJourneys(t, bin) })
+	t.Run("list", func(t *testing.T) { settingsListJourneys(t, bin) })
+	t.Run("ambient", func(t *testing.T) { settingsAmbientJourneys(t, bin) })
+	t.Run("login", func(t *testing.T) { settingsLoginJourneys(t, bin) })
+	t.Run("secrets", func(t *testing.T) { settingsSecretJourneys(t, bin) })
+	t.Run("precedence", func(t *testing.T) { settingsPrecedenceJourneys(t, bin) })
+	t.Run("flags", func(t *testing.T) { settingsFlagJourneys(t, bin) })
+	t.Run("words", func(t *testing.T) { settingsWordJourneys(t, bin) })
+}
+
+// settingsWordJourneys covers words in the command line that are not flags.
+// A setting written without its dashes is one, and skipping it would start
+// the server without that setting.
+func settingsWordJourneys(t *testing.T, bin string) {
+	words := []struct {
+		name   string
+		args   []string
+		absent []string
+	}{
+		{"a setting written without its dashes", []string{"password=hunter2-fake"}, []string{"hunter2-fake", "password="}},
+		{
+			"a space after each equals sign",
+			[]string{"--username=", "bobfake", "--password=", "hunter2-fake"},
+			[]string{"bobfake", "hunter2-fake"},
+		},
+		{"a flag typed with a long dash", []string{"\u2013password=hunter2-fake"}, []string{"hunter2-fake", "password="}},
+		{"a folder without the path flag", []string{"site-fake"}, []string{"site-fake"}},
+		{"a value after a true or false flag", []string{"--cors", "false"}, nil},
+		{"the word help", []string{"help"}, nil},
+	}
+
+	for _, tt := range words {
+		t.Run(tt.name+" stops startup without repeating the word", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/": ""}}
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "not a flag", "\"--path\"")
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	// These end by themselves, before any word is looked at
+	asked := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the help flag", []string{"--help"}, []string{"Usage:", "--path"}},
+		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
+		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
+		{"the version flag", []string{"--version"}, nil},
+		{"the short version flag", []string{"-v"}, nil},
+		{"the completion command", []string{"completion", "bash"}, nil},
+		{"the completion command without a shell", []string{"completion"}, []string{"bash", "zsh"}},
+	}
+
+	for _, tt := range asked {
+		t.Run(tt.name+" still ends without starting the server", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, NoPortFlag: true, Files: map[string]string{"site-fake/": ""}}
+
+			settingsExpectContains(t, run.start(t, bin).finished(t), tt.want...)
+		})
+	}
+}
+
+// settingsFlagJourneys covers mistakes in the command line, which can hold
+// the password or the JWT key.
+func settingsFlagJourneys(t *testing.T, bin string) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the password flag with one dash", []string{"-password=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"the password flag with one dash and a space", []string{"-password", "hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"the username flag with one dash", []string{"-username=hunter2-fake"}, []string{"\"--username\"", "two dashes"}},
+		{"the JWT key flag with one dash", []string{"-jwt-key=hunter2-fake"}, []string{"\"--jwt-key\"", "two dashes"}},
+		{"a misspelled flag with one dash", []string{"-pasword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"an unknown flag with one dash", []string{"-secret=hunter2-fake"}, []string{"two dashes"}},
+		{"the password flag with three dashes", []string{"---password=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"a misspelled flag", []string{"--pasword=hunter2-fake"}, []string{"\"--pasword\"", "\"--password\""}},
+		{"a misspelled flag in capitals", []string{"--PASWORD=hunter2-fake"}, []string{"\"--PASWORD\"", "\"--password\""}},
+		{"a misspelled flag and a space", []string{"--jwt_key", "hunter2-fake"}, []string{"\"--jwt_key\"", "\"--jwt-key\""}},
+		{"an unknown flag", []string{"--unheard-of=hunter2-fake"}, []string{"\"--unheard-of\""}},
+		{"a misspelled flag that has digits", []string{"--custom-404-cod=hunter2-fake"}, []string{"\"--custom-404-cod\"", "\"--custom-404-code\""}},
+		{"an unknown flag holding digits", []string{"--hunter2-fake"}, []string{"unknown flag"}},
+		{"a colon after the flag", []string{"--password:hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
+		{"a colon after an unknown flag", []string{"--secret:hunter-fake"}, []string{"unknown flag"}},
+		{"an unknown flag of one letter", []string{"-x"}, []string{"unknown flag \"-x\""}},
+		{"a flag and its value in one argument", []string{"--password hunter2-fake"}, []string{"unknown flag", "\"--password\""}},
+		{"a value run into the flag", []string{"--passwordhunter-fake"}, []string{"unknown flag"}},
+		{"a value run into a misspelled flag", []string{"--paswordhunter-fake"}, []string{"unknown flag"}},
+		{"a value run into a shortened flag", []string{"--passwdhunter-fake"}, []string{"unknown flag"}},
+		{"a value that is not a number", []string{"--port=hunter2-fake"}, []string{"\"--port\"", "whole number"}},
+		{"a value that is not true or false", []string{"--gzip=hunter2-fake"}, []string{"\"--gzip\"", "true or false"}},
+		{"a value that is not a list", []string{"--force-download-extensions", "hunter2-fake\""}, []string{"\"--force-download-extensions\""}},
+		{"a path prefix that swallows the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
+		{"a title that swallows the password flag", []string{"--title", "--password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a list that swallows the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, []string{"\"--force-download-extensions\"", "\"--password\""}},
+		{"the short path flag that swallows a flag", []string{"-d", "--gzip"}, []string{"\"--path\"", "\"--gzip\""}},
+		{
+			"a password that swallows the short path flag",
+			[]string{"--username", "bobfake", "--password", "-d", "site-fake"},
+			[]string{"\"--password\"", "\"-d\"", "equals sign"},
+		},
+		{
+			"a password that swallows a short flag and its value",
+			[]string{"--username", "bobfake", "--password", "-p8080"},
+			[]string{"\"--password\"", "\"-p\""},
+		},
+		{
+			"a password that swallows the help flag",
+			[]string{"--username", "bobfake", "--password", "--help"},
+			[]string{"\"--password\"", "\"--help\""},
+		},
+		{
+			"a password that swallows the short help flag",
+			[]string{"--username", "bobfake", "--password", "-h"},
+			[]string{"\"--password\"", "\"-h\""},
+		},
+		{
+			"a password that swallows the version flag",
+			[]string{"--username", "bobfake", "--password", "--version"},
+			[]string{"\"--password\"", "\"--version\""},
+		},
+		{
+			"a password that swallows the short version flag",
+			[]string{"--username", "bobfake", "--password", "-v"},
+			[]string{"\"--password\"", "\"-v\""},
+		},
+		{
+			"a password that swallows a flag before it is given again",
+			[]string{"--username", "bobfake", "--password", "--gzip", "--password", "second-fake"},
+			[]string{"\"--password\"", "\"--gzip\""},
+		},
+		{
+			"a list that swallows a flag the second time it is given",
+			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
+			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
+		},
+		{
+			"a list with a later item that is a flag",
+			[]string{"--force-download-extensions", "jpg,--gzip"},
+			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
+		},
+		{"a title that swallows a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a path prefix that swallows a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
+		{"a title that swallows a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
+		{"a setting without its dashes after the short path flag", []string{"-d", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting without its dashes after the path flag", []string{"--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a misspelled setting without its dashes after the path flag", []string{"--path", "pasword=hunter2-fake"}, []string{"path", "\"--password\""}},
+		{"a setting and a colon after the path flag", []string{"--path", "jwt-key: hunter2-fake"}, []string{"path", "\"--jwt-key\""}},
+		{"a setting joined to the short path flag", []string{"-dpassword=hunter2-fake"}, []string{"\"--password\"", "two dashes"}},
+		{"a flag written with one dash that starts like the short path flag", []string{"-disable-etag"}, []string{"\"--disable-etag\"", "two dashes"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+" stops startup without printing the value", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "hunter", "\"assword", "assword=")
+		})
+	}
+}
+
+// settingsPrecedenceJourneys covers which value is used when a setting is
+// given in more than one place.
+func settingsPrecedenceJourneys(t *testing.T, bin string) {
+	files := map[string]string{".http-server.yaml": "title: from-file\nusername: file-user\npassword: file-pass\n"}
+
+	titles := []struct {
+		name string
+		run  settingsRun
+		want string
+	}{
+		{"the settings file alone", settingsRun{}, "from-file"},
+		{"the environment over the settings file", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias"},
+		}, "from-alias"},
+		{"the prefixed variable over its alias", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed"},
+		}, "from-prefixed"},
+		{"the short variable over the prefixed one", settingsRun{
+			Env: []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed", "TITLE=from-short"},
+		}, "from-short"},
+		{"the flag over everything", settingsRun{
+			Env:  []string{"FILE_SERVER_PAGE_TITLE=from-alias", "FILE_SERVER_TITLE=from-prefixed", "TITLE=from-short"},
+			Args: []string{"--title", "from-flag"},
+		}, "from-flag"},
+		{"the settings file over an empty variable", settingsRun{
+			Env: []string{"TITLE="},
+		}, "from-file"},
+	}
+
+	for _, tt := range titles {
+		t.Run("the title uses "+tt.name, func(t *testing.T) {
+			run := tt.run
+			run.Files = files
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			got := s.get(t, "/", "file-user", "file-pass", "")
+			if !strings.Contains(got.Body, "<title>"+tt.want+"</title>") {
+				t.Errorf("expected the title %q in the page, got status %d and:\n%s", tt.want, got.Status, got.Body)
+			}
+		})
+	}
+
+	all := []string{
+		"USERNAME=short-user", "PASSWORD=short-pass",
+		"FILE_SERVER_USERNAME=prefixed-user", "FILE_SERVER_PASSWORD=prefixed-pass",
+		"HTTP_USER=alias-user", "HTTP_PASS=alias-pass",
+	}
+
+	logins := []struct {
+		name string
+		run  settingsRun
+		want string
+	}{
+		{"the settings file alone", settingsRun{}, "file"},
+		{"the aliases over the settings file", settingsRun{Env: all[4:]}, "alias"},
+		{"the prefixed variables over the aliases", settingsRun{Env: all[2:]}, "prefixed"},
+		{"the short variables over the prefixed ones", settingsRun{Env: all}, "short"},
+		{"the flags over everything", settingsRun{
+			Env:  all,
+			Args: []string{"--username", "flag-user", "--password", "flag-pass"},
+		}, "flag"},
+	}
+
+	for _, tt := range logins {
+		t.Run("the login uses "+tt.name, func(t *testing.T) {
+			run := tt.run
+			run.Files = files
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			for _, prefix := range []string{"file", "alias", "prefixed", "short", "flag"} {
+				want := http.StatusUnauthorized
+				if prefix == tt.want {
+					want = http.StatusOK
+				}
+
+				if got := s.get(t, "/hello.txt", prefix+"-user", prefix+"-pass", ""); got.Status != want {
+					t.Errorf("expected status %d with the %s login, got %d", want, prefix, got.Status)
+				}
+			}
+		})
+	}
+}
+
+// settingsJWTKey is a fake signing key long enough to avoid the short key warning.
+const settingsJWTKey = "fake-jwt-signing-key-0123456789-abcdefghij"
+
+// settingsToken signs a token that carries no expiry, which the server only
+// accepts when it is not asked to validate the time claims.
+func settingsToken(t *testing.T) string {
+	t.Helper()
+
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "visitor"}).SignedString([]byte(settingsJWTKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return token
+}
+
+// settingsSecretJourneys covers the username, password and JWT key staying
+// out of the messages printed when startup stops.
+func settingsSecretJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	secrets := []string{"bobfake", "hunter2-fake", settingsJWTKey}
+
+	conflicts := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"all three in the flags", settingsRun{Args: []string{
+			"--username", "bobfake", "--password", "hunter2-fake", "--jwt-key", settingsJWTKey,
+		}}},
+		{"all three in the environment", settingsRun{Env: []string{
+			"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake", "JWT_KEY=" + settingsJWTKey,
+		}}},
+		{"all three in the settings file", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\njwt-key: " + settingsJWTKey + "\n",
+		}}},
+		{"a username with a password from another place", settingsRun{
+			Args:  []string{"--username", "bobfake", "--jwt-key", settingsJWTKey},
+			Files: map[string]string{file: "password: hunter2-fake\n"},
+		}},
+		{"a username and a JWT key", settingsRun{Args: []string{
+			"--username", "bobfake", "--jwt-key", settingsJWTKey,
+		}}},
+	}
+
+	for _, tt := range conflicts {
+		t.Run("a login next to a JWT key, "+tt.name+", stops startup without printing them", func(t *testing.T) {
+			settingsExpectAbsent(t, tt.run.start(t, bin).refused(t), secrets...)
+		})
+	}
+
+	t.Run("a login next to a JWT key says what conflicts", func(t *testing.T) {
+		out := settingsRun{Args: []string{
+			"--username", "bobfake", "--password", "hunter2-fake", "--jwt-key", settingsJWTKey,
+		}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "username", "password", "jwt-key")
+	})
+
+	// Only the secrets are left out of the messages
+	t.Run("another setting still shows its value", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--pathprefix", "no-slashes-here"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "pathprefix", "no-slashes-here")
+	})
+
+	t.Run("a path that is not a folder still shows", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--path", "missing-fake"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "path", "missing-fake")
+	})
+
+	t.Run("a path that is not a folder and is close to the name of a setting still shows", func(t *testing.T) {
+		out := settingsRun{Args: []string{"--path", "titles"}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "path", "titles")
+	})
+
+	t.Run("a folder named like a setting is served", func(t *testing.T) {
+		s := settingsRun{
+			Files: map[string]string{"title=fake/page.txt": "fake page"},
+			Args:  []string{"--path", "title=fake"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/page.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 for a file in the folder, got %d", got.Status)
+		}
+	})
+}
+
+// settingsLoginJourneys covers a username and a password, which only make
+// sense together.
+func settingsLoginJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	half := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"the username flag alone", settingsRun{Args: []string{"--username", "bobfake"}}},
+		{"the password flag alone", settingsRun{Args: []string{"--password", "hunter2-fake"}}},
+		{"a username with an empty password", settingsRun{Args: []string{"--username", "bobfake", "--password", ""}}},
+		{"a password with an empty username", settingsRun{Args: []string{"--username", "", "--password", "hunter2-fake"}}},
+		{"FILE_SERVER_USERNAME alone", settingsRun{Env: []string{"FILE_SERVER_USERNAME=bobfake"}}},
+		{"HTTP_USER alone", settingsRun{Env: []string{"HTTP_USER=bobfake"}}},
+		{"HTTP_PASS alone", settingsRun{Env: []string{"HTTP_PASS=hunter2-fake"}}},
+		{"FILE_SERVER_PASSWORD alone", settingsRun{Env: []string{"FILE_SERVER_PASSWORD=hunter2-fake"}}},
+		{"PASSWORD alone", settingsRun{Env: []string{"PASSWORD=hunter2-fake"}}},
+		{"a username alone in the settings file", settingsRun{Files: map[string]string{file: "username: bobfake\n"}}},
+		{"a password alone in the settings file", settingsRun{Files: map[string]string{file: "password: hunter2-fake\n"}}},
+		{"a password and a JWT key", settingsRun{Args: []string{"--password", "hunter2-fake", "--jwt-key", settingsJWTKey}}},
+		{"USERNAME next to HTTP_USER", settingsRun{Env: []string{"USERNAME=ambientfake", "HTTP_USER=bobfake"}}},
+		{"USERNAME next to FILE_SERVER_USERNAME", settingsRun{Env: []string{"USERNAME=ambientfake", "FILE_SERVER_USERNAME=bobfake"}}},
+		{"USERNAME next to a username in the settings file", settingsRun{
+			Env:   []string{"USERNAME=ambientfake"},
+			Files: map[string]string{file: "username: bobfake\n"},
+		}},
+		{"USERNAME next to the username flag", settingsRun{
+			Env:  []string{"USERNAME=ambientfake"},
+			Args: []string{"--username", "bobfake"},
+		}},
+	}
+
+	for _, tt := range half {
+		t.Run(tt.name+" stops startup", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "username", "password")
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "ambientfake")
+		})
+	}
+
+	// Both set, from whichever places, is a login
+	pairs := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"both flags", settingsRun{Args: []string{"--username", "bobfake", "--password", "hunter2-fake"}}},
+		{"both variables", settingsRun{Env: []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"}}},
+		{"both prefixed variables", settingsRun{Env: []string{"FILE_SERVER_USERNAME=bobfake", "FILE_SERVER_PASSWORD=hunter2-fake"}}},
+		{"both in the settings file", settingsRun{Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"}}},
+		{"a variable and the settings file", settingsRun{
+			Env:   []string{"FILE_SERVER_USERNAME=bobfake"},
+			Files: map[string]string{file: "password: hunter2-fake\n"},
+		}},
+		{"the settings file and a flag", settingsRun{
+			Args:  []string{"--password", "hunter2-fake"},
+			Files: map[string]string{file: "username: bobfake\n"},
+		}},
+		{"both flags over a list in the settings file", settingsRun{
+			Args:  []string{"--username", "bobfake", "--password", "hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\n"},
+		}},
+		{"the prefixed variables over a list in the settings file", settingsRun{
+			Env:   []string{"FILE_SERVER_USERNAME=bobfake", "FILE_SERVER_PASSWORD=hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\npassword: filepass-fake\n"},
+		}},
+		{"the aliases over a mapping in the settings file", settingsRun{
+			Env:   []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+			Files: map[string]string{file: "username: {filefake: true}\n"},
+		}},
+		{"USERNAME next to a prefixed variable over a list in the settings file", settingsRun{
+			Env:   []string{"USERNAME=bobfake", "FILE_SERVER_USERNAME=otherfake", "PASSWORD=hunter2-fake"},
+			Files: map[string]string{file: "username: [filefake]\n"},
+		}},
+	}
+
+	for _, tt := range pairs {
+		t.Run(tt.name+" is a login", func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
+
+	t.Run("a password may start with a dash", func(t *testing.T) {
+		s := settingsRun{Args: []string{"--username", "bobfake", "--password", "--hunter2-fake"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "--hunter2-fake", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the login, got %d", got.Status)
+		}
+	})
+
+	// Nothing can go missing between a flag and a value joined by an equals sign
+	t.Run("a password after an equals sign may be spelled like a flag", func(t *testing.T) {
+		s := settingsRun{Args: []string{"--username", "bobfake", "--password=--gzip"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "--gzip", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the login, got %d", got.Status)
+		}
+	})
+
+	t.Run("an empty username and password mean no login", func(t *testing.T) {
+		s := settingsRun{
+			Args: []string{"--username", "", "--password", ""},
+			Env:  []string{"HTTP_USER=", "HTTP_PASS="},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
+	t.Run("an empty username and password in the settings file mean no login", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: \"\"\npassword:\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+}
+
+// settingsAmbientJourneys covers the USERNAME environment variable, which
+// Windows and some Linux desktops set to the name of the logged in user.
+func settingsAmbientJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	t.Run("alone it does not put a login on the site", func(t *testing.T) {
+		s := settingsRun{Env: []string{"USERNAME=ambientfake"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
+	t.Run("next to an empty password flag it does not put a login on the site", func(t *testing.T) {
+		s := settingsRun{
+			Env:  []string{"USERNAME=ambientfake", "HTTP_PASS=fakepass"},
+			Args: []string{"--password", ""},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 without a login, got %d", got.Status)
+		}
+	})
+
+	t.Run("next to a JWT key the server starts with JWT", func(t *testing.T) {
+		s := settingsRun{
+			Env:  []string{"USERNAME=ambientfake"},
+			Args: []string{"--jwt-key", settingsJWTKey},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 without a token, got %d", got.Status)
+		}
+
+		if got := s.get(t, "/hello.txt", "", "", settingsToken(t)); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with a token, got %d", got.Status)
+		}
+	})
+
+	t.Run("next to a JWT key from the settings file the server starts with JWT", func(t *testing.T) {
+		s := settingsRun{
+			Env:   []string{"USERNAME=ambientfake"},
+			Files: map[string]string{file: "jwt-key: " + settingsJWTKey + "\n"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 without a token, got %d", got.Status)
+		}
+	})
+
+	shapes := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"a list", settingsRun{Files: map[string]string{file: "username: [bobfake]\n"}}},
+		{"a mapping", settingsRun{Files: map[string]string{file: "username: {bobfake: true}\n"}}},
+		{"a list and a password", settingsRun{Files: map[string]string{file: "username: [bobfake]\npassword: hunter2-fake\n"}}},
+		{"a mapping and a password from a flag", settingsRun{
+			Files: map[string]string{file: "username: {bobfake: true}\n"},
+			Args:  []string{"--password", "hunter2-fake"},
+		}},
+		{"a list and a JWT key", settingsRun{Files: map[string]string{file: "username: [bobfake]\njwt-key: " + settingsJWTKey + "\n"}}},
+	}
+
+	for _, tt := range shapes {
+		t.Run("next to a username in the settings file that is "+tt.name+" startup stops", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake"}, run.Env...)
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "\"username\"", "single value")
+			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
+
+	// With a password it is a login, as the README documents
+	passwords := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"from the password flag", settingsRun{Args: []string{"--password", "fakepass"}}},
+		{"from the PASSWORD variable", settingsRun{Env: []string{"PASSWORD=fakepass"}}},
+		{"from the FILE_SERVER_PASSWORD variable", settingsRun{Env: []string{"FILE_SERVER_PASSWORD=fakepass"}}},
+		{"from the HTTP_PASS variable", settingsRun{Env: []string{"HTTP_PASS=fakepass"}}},
+		{"from the settings file", settingsRun{Files: map[string]string{file: "password: fakepass\n"}}},
+	}
+
+	for _, tt := range passwords {
+		t.Run("next to a password "+tt.name+" it is the login", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake"}, run.Env...)
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "ambientfake", "fakepass", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
+}
+
+// settingsListJourneys covers the extensions to download rather than display,
+// written as a list in the settings file and as comma separated text anywhere.
+func settingsListJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	site := map[string]string{
+		"photo.jpg":  "fake photo",
+		"app.min.js": "fake script",
+		"notes.pdf":  "fake notes",
+	}
+
+	with := func(files map[string]string) map[string]string {
+		all := map[string]string{}
+		for k, v := range site {
+			all[k] = v
+		}
+
+		for k, v := range files {
+			all[k] = v
+		}
+
+		return all
+	}
+
+	downloads := func(t *testing.T, s *settingsServer, path string) bool {
+		t.Helper()
+
+		got := s.get(t, path, "", "", "")
+		if got.Status != http.StatusOK {
+			t.Fatalf("expected status 200 for %s, got %d", path, got.Status)
+		}
+
+		return strings.HasPrefix(got.Header.Get("Content-Disposition"), "attachment")
+	}
+
+	// expect checks which of the three files are offered as downloads
+	expect := func(t *testing.T, s *settingsServer, jpg, js, pdf bool) {
+		t.Helper()
+		s.serving(t)
+
+		for path, want := range map[string]bool{"/photo.jpg": jpg, "/app.min.js": js, "/notes.pdf": pdf} {
+			if got := downloads(t, s, path); got != want {
+				t.Errorf("expected %s to be a download: %v, got %v", path, want, got)
+			}
+		}
+	}
+
+	t.Run("a list in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions:\n  - jpg\n  - min.js\n"})}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("a one line list in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: [pdf, .jpg]\n"})}.start(t, bin)
+
+		expect(t, s, true, false, true)
+	})
+
+	t.Run("a list holding a mapping stops startup naming the setting", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "force-download-extensions: [{leaky: value}]\n"}}.start(t, bin)
+		out := s.refused(t)
+
+		settingsExpectContains(t, out, file, "force-download-extensions")
+		settingsExpectAbsent(t, out, "leaky")
+	})
+
+	t.Run("a list item holding a comma stays one item", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{
+			file:          "force-download-extensions: [\"one,two.txt\"]\n",
+			"one,two.txt": "fake notes",
+			"two.txt":     "fake notes",
+		}}.start(t, bin)
+		s.serving(t)
+
+		if !downloads(t, s, "/one,two.txt") {
+			t.Error("expected /one,two.txt to be a download")
+		}
+
+		if downloads(t, s, "/two.txt") {
+			t.Error("expected /two.txt to be displayed, not downloaded")
+		}
+	})
+
+	empties := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"a list in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [jpg, \"\"]\n"}}},
+		{"a list of one in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\"\"]\n"}}},
+		{"a list with nothing after the dash in the settings file", settingsRun{Files: map[string]string{
+			file: "force-download-extensions:\n  - jpg\n  -\n",
+		}}},
+		{"a list with only a space in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\" \", jpg]\n"}}},
+		{"text in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: jpg,,pdf\n"}}},
+		{"the environment", settingsRun{Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,"}}},
+		{"the command line", settingsRun{Args: []string{"--force-download-extensions", ",jpg"}}},
+	}
+
+	for _, tt := range empties {
+		t.Run("an empty item in "+tt.name+" stops startup naming the setting", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"force-download-extensions\"", "empty item")
+		})
+	}
+
+	t.Run("an empty list in the settings file downloads nothing", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: []\n"})}.start(t, bin)
+
+		expect(t, s, false, false, false)
+	})
+
+	t.Run("an empty text in the command line downloads nothing", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Args: []string{"--force-download-extensions", ""}}.start(t, bin)
+
+		expect(t, s, false, false, false)
+	})
+
+	// The comma forms have always worked
+	t.Run("comma separated text in the settings file", func(t *testing.T) {
+		s := settingsRun{Files: with(map[string]string{file: "force-download-extensions: jpg,min.js\n"})}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the command line", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Args: []string{"--force-download-extensions", "jpg,min.js"}}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("the command line flag repeated", func(t *testing.T) {
+		s := settingsRun{
+			Files: with(nil),
+			Args:  []string{"--force-download-extensions", "jpg", "--force-download-extensions", "min.js"},
+		}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the environment", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,min.js"}}.start(t, bin)
+
+		expect(t, s, true, true, false)
+	})
+
+	t.Run("comma separated text in the prefixed environment variable", func(t *testing.T) {
+		s := settingsRun{Files: with(nil), Env: []string{"FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS=pdf,min.js"}}.start(t, bin)
+
+		expect(t, s, false, true, true)
+	})
+
+	t.Run("the command line wins over a list in the settings file", func(t *testing.T) {
+		s := settingsRun{
+			Files: with(map[string]string{file: "force-download-extensions: [jpg]\n"}),
+			Args:  []string{"--force-download-extensions", "pdf"},
+		}.start(t, bin)
+
+		expect(t, s, false, false, true)
+	})
+}
+
+// settingsNameJourneys covers setting names the program does not know, values
+// of the wrong shape, and numbers given where text is expected.
+func settingsNameJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	unknown := []struct {
+		name    string
+		content string
+		want    []string
+		absent  []string
+	}{
+		{
+			name:    "a misspelled setting",
+			content: "pasword: hunter2-fake\n",
+			want:    []string{file, "pasword", "password"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a setting written with underscores",
+			content: "disable_markdown: true\n",
+			want:    []string{file, "disable_markdown", "disable-markdown"},
+		},
+		{
+			name:    "a setting that does not exist",
+			content: "title: fine\nunheard-of: 1\n",
+			want:    []string{file, "unheard-of"},
+		},
+		{
+			name:    "several unknown settings",
+			content: "first-oddity: 1\nsecond-oddity: 2\n",
+			want:    []string{"first-oddity", "second-oddity"},
+		},
+		{
+			name:    "a misspelled setting merged from a mapping",
+			content: "<<: {pasword: hunter2-fake}\ntitle: fine\n",
+			want:    []string{file, "pasword", "password"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a misspelled setting without a value",
+			content: "username: bobfake\npasword:\n",
+			want:    []string{file, "line 2", "\"pasword\"", "\"password\""},
+			absent:  []string{"bobfake"},
+		},
+		{
+			name:    "a setting that does not exist without a value",
+			content: "title: fine\nunheard-of: ~\n",
+			want:    []string{file, "unknown setting", "line 2"},
+		},
+		{
+			name:    "a misspelled setting with an empty mapping",
+			content: "pasword: {}\n",
+			want:    []string{file, "line 1", "\"pasword\"", "\"password\""},
+		},
+		{
+			name:    "a name with a dot",
+			content: "title.text: fine\n",
+			want:    []string{file, "line 1", "\"title.text\""},
+		},
+		{
+			name:    "a secret setting with a dot",
+			content: "title: fine\npassword.x: hunter2-fake\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a missing space after each colon",
+			content: "{username:bobfake, password:hunter2-fake}\n",
+			want:    []string{file, "line 1", "\"username\"", "\"password\"", "colon and a space"},
+			absent:  []string{"bobfake", "hunter2-fake"},
+		},
+		{
+			name:    "a missing space after one colon",
+			content: "{username: bobfake,\npassword:hunter2-fake}\n",
+			want:    []string{file, "line 2", "\"password\"", "colon and a space"},
+			absent:  []string{"bobfake", "hunter2-fake"},
+		},
+		{
+			name:    "a missing colon",
+			content: "{username: bobfake, password, correct-fake}\n",
+			want:    []string{file, "unknown setting", "line 1"},
+			absent:  []string{"bobfake", "correct-fake"},
+		},
+		{
+			name:    "an equals sign instead of a colon",
+			content: "title: fine\npassword=hunter2-fake:\n",
+			want:    []string{file, "line 2", "\"password\"", "colon and a space"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "a setting that has digits written with an underscore",
+			content: "custom_404: missing-fake.html\n",
+			want:    []string{file, "line 1", "\"custom_404\"", "\"custom-404\""},
+		},
+		{
+			name:    "a misspelled setting that has digits",
+			content: "custom-404-cod: 410\n",
+			want:    []string{file, "line 1", "\"custom-404-cod\"", "\"custom-404-code\""},
+		},
+		{
+			name:    "an unknown name holding digits",
+			content: "title: fine\nhunter2-fake: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "digits run into the name of a secret setting",
+			content: "title: fine\njwt-key12345: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"12345"},
+		},
+		{
+			name:    "a misspelled setting merged from an anchored mapping",
+			content: "base: &base {pasword: hunter2-fake}\n<<: *base\n",
+			want:    []string{file, "\"pasword\"", "\"password\""},
+			absent:  []string{"hunter2-fake"},
+		},
+		{
+			name:    "an equals sign after a name that is not a setting",
+			content: "apikey=hunter-fake: x\n",
+			want:    []string{file, "unknown setting", "line 1"},
+			absent:  []string{"hunter-fake"},
+		},
+		{
+			name:    "a short value run into the name of a secret setting",
+			content: "title: fine\npasswordqz: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"passwordqz"},
+		},
+		{
+			name:    "a value run into the name of a secret setting",
+			content: "title: fine\npasswordhunter-fake: x\n",
+			want:    []string{file, "unknown setting", "line 2"},
+			absent:  []string{"hunter-fake"},
+		},
+	}
+
+	for _, tt := range unknown {
+		t.Run(tt.name+" in the settings file stops startup naming it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	// Names are read whatever their capitals, so only one of these would be used
+	repeated := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			name:    "in different capitals",
+			content: "username: bobfake\nPassword: first-fake\npassword: second-fake\n",
+			want:    []string{"\"password\"", "line 3"},
+		},
+		{
+			name:    "in capitals in a merged mapping",
+			content: "<<: {Username: other-fake}\nusername: bobfake\npassword: first-fake\n",
+			want:    []string{"\"username\"", "line 2"},
+		},
+		{
+			name:    "in different capitals without a value",
+			content: "username: bobfake\npassword: first-fake\nJWT-Key:\njwt-key: ~\n",
+			want:    []string{"\"jwt-key\"", "line 4"},
+		},
+	}
+
+	for _, tt := range repeated {
+		t.Run("a setting written twice "+tt.name+" stops startup naming it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "different capitals")
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "bobfake", "first-fake", "second-fake", "other-fake")
+		})
+	}
+
+	guesses := []struct {
+		name string
+		want string
+	}{
+		{"pasword", "password"},
+		{"passwd", "password"},
+		{"usrname", "username"},
+		{"jwt_key", "jwt-key"},
+		{"jwtkey", "jwt-key"},
+		{"tile", "title"},
+		{"table", ""},
+		{"disable-markdwon", "disable-markdown"},
+		{"pass", ""},
+		{"host", ""},
+		{"user", ""},
+		{"key", ""},
+		{"core", ""},
+	}
+
+	for _, tt := range guesses {
+		t.Run("the unknown setting "+tt.name+" only gets a suggestion close to it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.name + ": fake\n"}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.name)
+
+			if tt.want == "" {
+				settingsExpectAbsent(t, out, "did you mean")
+				return
+			}
+
+			settingsExpectContains(t, out, "did you mean \""+tt.want+"\"")
+		})
+	}
+
+	shapes := []struct {
+		name    string
+		content string
+		setting string
+		absent  []string
+	}{
+		{"a list for the JWT key", "jwt-key: [leaky-key-one, leaky-key-two]\n", "jwt-key", []string{"leaky-key"}},
+		{"a list for the password", "username: bob\npassword: [leaky-pass-one]\n", "password", []string{"leaky-pass"}},
+		{"a mapping for the username", "username: {leaky: name}\n", "username", []string{"leaky"}},
+		{"a list for the port", "port: [1, 2]\n", "port", nil},
+		{"a mapping for the title", "title: {a: b}\n", "title", nil},
+		{"a list for a true or false setting", "cors: [true]\n", "cors", nil},
+	}
+
+	for _, tt := range shapes {
+		t.Run(tt.name+" stops startup naming the setting", func(t *testing.T) {
+			run := settingsRun{Files: map[string]string{file: tt.content}}
+			if tt.setting == "port" {
+				run.NoPortFlag = true
+			}
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.setting)
+			settingsExpectAbsent(t, out, tt.absent...)
+		})
+	}
+
+	// Numbers have always worked wherever text is expected
+	t.Run("a number as the password still logs in", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: bobfake\npassword: 12345\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "bobfake", "12345", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200 with the right password, got %d", got.Status)
+		}
+
+		if got := s.get(t, "/hello.txt", "bobfake", "wrong", ""); got.Status != http.StatusUnauthorized {
+			t.Errorf("expected status 401 with a wrong password, got %d", got.Status)
+		}
+	})
+
+	t.Run("a number as the title still shows", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "title: 2024\n"}}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>2024</title>") {
+			t.Errorf("expected the title 2024 in the page, got:\n%s", got.Body)
+		}
+	})
+}
+
+// settingsValueJourneys covers values from the environment and the settings
+// file that cannot be used, and the words accepted for true and false.
+func settingsValueJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	refusals := []struct {
+		name string
+		run  settingsRun
+		want []string
+	}{
+		{
+			name: "a port that is a service address in the environment",
+			run:  settingsRun{Env: []string{"FILE_SERVER_PORT=tcp://10.0.0.1:80"}, NoPortFlag: true},
+			want: []string{"FILE_SERVER_PORT", "tcp://10.0.0.1:80"},
+		},
+		{
+			name: "a status code that is not a number in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404_CODE=abc"}},
+			want: []string{"CUSTOM_404_CODE", "abc"},
+		},
+		{
+			name: "a true or false setting that is neither in the environment",
+			run:  settingsRun{Env: []string{"GZIP=sometimes"}},
+			want: []string{"GZIP", "sometimes"},
+		},
+		{
+			name: "a port that is not a number in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "port: eighty\n"}, NoPortFlag: true},
+			want: []string{file, "port", "eighty"},
+		},
+		{
+			name: "a true or false setting that is neither in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "cors: perhaps\n"}},
+			want: []string{file, "cors", "perhaps"},
+		},
+	}
+
+	for _, tt := range refusals {
+		t.Run(tt.name+" stops startup naming the setting", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), tt.want...)
+		})
+	}
+
+	// The time claims are only checked when the setting is on, and the
+	// token used here has none.
+	words := []struct {
+		value   string
+		enforce bool
+	}{
+		{"yes", true}, {"YES", true}, {"Yes", true}, {"on", true}, {"ON", true}, {"On", true},
+		{"no", false}, {"NO", false}, {"No", false}, {"off", false}, {"OFF", false}, {"Off", false},
+		{"true", true}, {"True", true}, {"TRUE", true}, {"1", true}, {"t", true},
+		{"false", false}, {"False", false}, {"FALSE", false}, {"0", false}, {"f", false},
+	}
+
+	check := func(t *testing.T, s *settingsServer, enforce bool) {
+		t.Helper()
+		s.serving(t)
+
+		want := http.StatusOK
+		if enforce {
+			want = http.StatusUnauthorized
+		}
+
+		if got := s.get(t, "/hello.txt", "", "", settingsToken(t)); got.Status != want {
+			t.Errorf("expected status %d for a token without expiry, got %d", want, got.Status)
+		}
+	}
+
+	for _, tt := range words {
+		t.Run("the word "+tt.value+" in the settings file is understood", func(t *testing.T) {
+			s := settingsRun{
+				Files: map[string]string{file: "ensure-unexpired-jwt: " + tt.value + "\n"},
+				Args:  []string{"--jwt-key", settingsJWTKey},
+			}.start(t, bin)
+
+			check(t, s, tt.enforce)
+		})
+
+		t.Run("the word "+tt.value+" in the environment is understood", func(t *testing.T) {
+			s := settingsRun{
+				Env:  []string{"ENSURE_UNEXPIRED_JWT=" + tt.value},
+				Args: []string{"--jwt-key", settingsJWTKey},
+			}.start(t, bin)
+
+			check(t, s, tt.enforce)
+		})
+	}
+}
+
+// settingsLink returns a setup step that creates a link called name in the
+// working directory.
+func settingsLink(target, name string) func(t *testing.T, dir string) {
+	return func(t *testing.T, dir string) {
+		t.Helper()
+
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Skipf("unable to create a link: %v", err)
+		}
+	}
+}
+
+// settingsFileJourneys covers the settings file being found, read and parsed.
+func settingsFileJourneys(t *testing.T, bin string) {
+	const file = ".http-server.yaml"
+
+	broken := []struct {
+		name    string
+		content string
+		line    string
+	}{
+		{
+			name:    "a repeated setting",
+			content: "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
+			line:    "line 3",
+		},
+		{
+			name:    "text instead of settings",
+			content: "password hunter2-fake\n",
+			line:    "line 1",
+		},
+		{
+			name:    "a list instead of settings",
+			content: "- hunter2-fake\n- bobfake\n",
+			line:    "line 1",
+		},
+	}
+
+	for _, tt := range broken {
+		t.Run("a file with "+tt.name+" stops startup naming the file and line", func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin)
+			out := s.refused(t)
+
+			settingsExpectContains(t, out, file, tt.line)
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "passwor...")
+		})
+	}
+
+	t.Run("a parse error without a line number quotes nothing", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "username: bobfake\npassword: *hunter2-fake\n"}}.start(t, bin)
+		out := s.refused(t)
+
+		settingsExpectContains(t, out, file, "YAML")
+		settingsExpectAbsent(t, out, "hunter2-fake", "bobfake")
+	})
+
+	documents := []struct {
+		name    string
+		content string
+	}{
+		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
+		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
+		{"an empty second document", "username: bobfake\npassword: hunter2-fake\n---\n"},
+	}
+
+	for _, tt := range documents {
+		t.Run("a file with "+tt.name+" stops startup", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, "more than one YAML document")
+			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
+
+	// Text after the document that is not another document is a mistake of its own
+	trailing := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML at line"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML at line"},
+	}
+
+	for _, tt := range trailing {
+		t.Run("a file with "+tt.name+" stops startup as a file that cannot be parsed", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.want)
+			settingsExpectAbsent(t, out, "more than one", "bobfake", "hunter2-fake", "stray-fake")
+		})
+	}
+
+	for _, name := range []string{
+		".http-server", ".http-server.yml", ".http-server.json", ".http-server.toml", ".http-server.ini",
+		".http-server.env", ".http-server.dotenv", ".http-server.hcl", ".http-server.tfvars",
+		".http-server.properties", ".http-server.props", ".http-server.prop",
+	} {
+		t.Run("the settings are also read from "+name, func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{name: "username: bobfake\npassword: hunter2-fake\n"}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
+
+	// With several of them in the folder, the one loaded is the first in this order
+	names := []string{
+		".http-server.json", ".http-server.toml", ".http-server.yaml", ".http-server.yml",
+		".http-server.properties", ".http-server.props", ".http-server.prop", ".http-server.hcl",
+		".http-server.tfvars", ".http-server.dotenv", ".http-server.env", ".http-server.ini", ".http-server",
+	}
+
+	for i, name := range names[:len(names)-1] {
+		t.Run(name+" is loaded ahead of the names after it", func(t *testing.T) {
+			files := map[string]string{}
+			for _, later := range names[i:] {
+				files[later] = "title: from " + later + "\n"
+			}
+
+			s := settingsRun{Files: files}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>from "+name+"</title>") {
+				t.Errorf("expected the title from %s in the page, got:\n%s", name, got.Body)
+			}
+		})
+	}
+
+	t.Run("a directory in place of the file stops startup", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file + "/": ""}}.start(t, bin)
+
+		settingsExpectContains(t, s.refused(t), file)
+	})
+
+	t.Run("a file nobody can read stops startup", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("file permissions are not enforced here")
+		}
+
+		s := settingsRun{
+			Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"},
+			Setup: func(t *testing.T, dir string) {
+				if err := os.Chmod(filepath.Join(dir, file), 0o000); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}.start(t, bin)
+		out := s.refused(t)
+
+		settingsExpectContains(t, out, file)
+		settingsExpectAbsent(t, out, "hunter2-fake", "bobfake")
+	})
+
+	t.Run("a pipe in place of the file stops startup instead of waiting on it", func(t *testing.T) {
+		if _, err := exec.LookPath("mkfifo"); err != nil {
+			t.Skip("mkfifo is not available")
+		}
+
+		s := settingsRun{
+			Setup: func(t *testing.T, dir string) {
+				if err := exec.Command("mkfifo", filepath.Join(dir, file)).Run(); err != nil {
+					t.Skipf("unable to create a pipe: %v", err)
+				}
+			},
+		}.start(t, bin)
+
+		settingsExpectContains(t, s.refused(t), file)
+	})
+
+	t.Run("a link that leads back to itself in place of the file stops startup", func(t *testing.T) {
+		s := settingsRun{Setup: settingsLink(file, file)}.start(t, bin)
+
+		settingsExpectContains(t, s.refused(t), file)
+	})
+
+	for _, name := range []string{file, ".http-server.yml", ".http-server"} {
+		t.Run("a link named "+name+" to a file that does not exist stops startup", func(t *testing.T) {
+			s := settingsRun{Setup: settingsLink("missing-fake.yaml", name)}.start(t, bin)
+
+			settingsExpectContains(t, s.refused(t), name, "link", "does not exist")
+		})
+	}
+
+	loads := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"a link to a file elsewhere", settingsRun{
+			Files: map[string]string{"elsewhere/settings": "username: bobfake\npassword: hunter2-fake\n"},
+			Setup: settingsLink(filepath.Join("elsewhere", "settings"), file),
+		}},
+		{"a file with its document marked", settingsRun{Files: map[string]string{
+			file: "# the login\n---\nusername: bobfake\npassword: hunter2-fake\n...\n",
+		}}},
+		{"a file with names in capitals", settingsRun{Files: map[string]string{
+			file: "Username: bobfake\nPASSWORD: hunter2-fake\n",
+		}}},
+		{"a file with settings merged from a mapping", settingsRun{Files: map[string]string{
+			file: "<<: {username: bobfake, password: hunter2-fake}\ntitle: fake\n",
+		}}},
+		{"a file that replaces settings merged from a mapping", settingsRun{Files: map[string]string{
+			file: "<<: {username: otherfake, password: other-pass-fake}\nusername: bobfake\npassword: hunter2-fake\n",
+		}}},
+		{"a file with a name written as an alias", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\ntitle: &name banner\n*name : fake\n",
+		}}},
+		{"a file with other settings left without a value", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\ntitle:\njwt-key: ~\nforce-download-extensions:\n",
+		}}},
+	}
+
+	for _, tt := range loads {
+		t.Run("the login is read from "+tt.name, func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
+
+	t.Run("no settings file starts the server", func(t *testing.T) {
+		s := settingsRun{}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+			t.Errorf("expected status 200, got %d", got.Status)
+		}
+	})
+
+	t.Run("an empty settings file starts the server", func(t *testing.T) {
+		s := settingsRun{Files: map[string]string{file: "# nothing to see\n"}}.start(t, bin)
+		s.serving(t)
+	})
+}
+
+// TestSettingsFileRecordedOnServer checks the absolute path of the loaded
+// settings file is recorded on the server, and left empty without one.
+func TestSettingsFileRecordedOnServer(t *testing.T) {
+	newCommand := func() *cobra.Command {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("title", "", "")
+		return cmd
+	}
+
+	resolve := func(t *testing.T, p string) string {
+		t.Helper()
+
+		got, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return got
+	}
+
+	for _, name := range []string{".http-server.yaml", ".http-server.yml"} {
+		t.Run("the loaded "+name+" is recorded", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("title: fake title\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Chdir(dir)
+
+			var srv server.Server
+			if err := bindCobraAndViper(newCommand(), &srv); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !filepath.IsAbs(srv.SettingsFile) {
+				t.Fatalf("expected an absolute path, got %q", srv.SettingsFile)
+			}
+
+			if got, want := resolve(t, srv.SettingsFile), resolve(t, filepath.Join(dir, name)); got != want {
+				t.Errorf("expected %q, got %q", want, got)
+			}
+		})
+	}
+
+	t.Run("no settings file leaves it empty", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+
+		var srv server.Server
+		if err := bindCobraAndViper(newCommand(), &srv); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if srv.SettingsFile != "" {
+			t.Errorf("expected no settings file, got %q", srv.SettingsFile)
+		}
+	})
+}

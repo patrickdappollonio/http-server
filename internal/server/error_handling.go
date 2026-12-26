@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"unicode"
 
 	"github.com/go-playground/validator/v10"
@@ -54,6 +55,9 @@ type ValidationError struct {
 	Tag   string
 	Value interface{}
 	Param string
+
+	// Secret marks credentials, whose Value is left out
+	Secret bool
 }
 
 // Error implements the error interface
@@ -72,6 +76,10 @@ func (v *ValidationError) Error() string {
 		humanMsg = fmt.Sprintf("%s: %s", v.Tag, v.Param)
 	}
 
+	if v.Secret {
+		return fmt.Sprintf("Parameter %q is invalid: %s", v.Field, humanMsg)
+	}
+
 	return fmt.Sprintf(
 		"Parameter %q is invalid: %s (current value: \"%v\")",
 		v.Field, humanMsg, v.Value,
@@ -81,10 +89,25 @@ func (v *ValidationError) Error() string {
 // FieldToValidationError converts a validator.FieldError from
 // the validator v10 package to a local ValidationError
 func FieldToValidationError(field validator.FieldError) *ValidationError {
-	return &ValidationError{
-		Field: field.Field(),
-		Tag:   field.Tag(),
-		Value: field.Value(),
-		Param: field.Param(),
+	err := &ValidationError{
+		Field:  field.Field(),
+		Tag:    field.Tag(),
+		Value:  field.Value(),
+		Param:  field.Param(),
+		Secret: isSecretField(field.StructField()),
 	}
+
+	// Don't keep what must not be shown
+	if err.Secret {
+		err.Value = nil
+	}
+
+	return err
+}
+
+// isSecretField reports whether a Server field is tagged as holding a secret
+func isSecretField(name string) bool {
+	f, ok := reflect.TypeOf(Server{}).FieldByName(name)
+
+	return ok && f.Tag.Get("secret") == "true"
 }

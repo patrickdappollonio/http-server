@@ -88,25 +88,25 @@ func TestShouldForceDownload(t *testing.T) {
 			want:       false,
 		},
 		{
-			name:       "should skip file that matches base filename in skip list",
+			name:       "should not skip file that only shares its base filename with the skip list",
 			filename:   "/path/to/file.js",
 			extensions: []string{"js"},
 			skipFiles:  []string{"file.js"},
-			want:       false,
+			want:       true,
 		},
 		{
-			name:       "should skip file that matches path suffix in skip list",
+			name:       "should not skip file that only ends like a path in the skip list",
 			filename:   "/path/to/file.js",
 			extensions: []string{"js"},
 			skipFiles:  []string{"to/file.js"},
-			want:       false,
+			want:       true,
 		},
 		{
-			name:       "skip list comparison should be case insensitive",
-			filename:   "file.JS",
+			name:       "should not skip file whose name differs in letter case from the skip list",
+			filename:   "/path/file.JS",
 			extensions: []string{"js"},
-			skipFiles:  []string{"file.js"},
-			want:       false,
+			skipFiles:  []string{"/path/file.js"},
+			want:       true,
 		},
 	}
 
