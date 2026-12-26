@@ -2,6 +2,9 @@ package server
 
 import (
 	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -29,7 +32,7 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		{"footnote", "Text[^1].\n\n[^1]: The note.\n", []string{`<a href="#fn:1"`, `<li id="fn:1">`, "The note."}},
 		{"admonition", "> [!WARNING]\n> Take *care*.\n", []string{`<div class="admonition admonition-warning">`, "<strong>Warning</strong>", "Take <em>care</em>."}},
 		{"unknown admonition", "> [!Custom]\n> Text.\n", []string{`<div class="admonition admonition-custom">`, "<strong>Custom</strong>"}},
-		{"diagram", "```mermaid\ngraph TD; A-->B;\n```\n", []string{`<pre class="mermaid">graph TD; A--&gt;B;`, `/mermaid-11.6.0.min.js"></script>`, "mermaid.initialize("}},
+		{"diagram", "```mermaid\ngraph TD; A-->B;\n```\n", []string{`<pre class="mermaid">graph TD; A--&gt;B;`, `/mermaid-11.17.2.min.js"></script>`, "mermaid.initialize("}},
 		{"heading anchor", "## Some title\n", []string{`<h2 class="content-header" id="some-title">Some title<a href="#some-title"`}},
 		{"image aligned to the right", "![photo](a.png#align-right)\n", []string{`<img src="a.png" align="right" alt="photo">`}},
 		{"image aligned to the center", "![photo](a.png#align-center)\n", []string{`<img src="a.png" align="center" alt="photo">`}},
@@ -218,5 +221,57 @@ func TestDisabledMarkdownIsServedAsFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Mermaid 11 builds write their own version in one of these forms. Other
+// libraries bundled in the same file carry a version of their own.
+var mermaidVersionForms = []*regexp.Regexp{
+	regexp.MustCompile(`name:"mermaid",version:"(\d+)\.(\d+)\.(\d+)"`),
+	regexp.MustCompile(`\{version:"(\d+)\.(\d+)\.(\d+)"\},[\w$]+=[\w$]+\(\(\)=>[\w$]+\.version,"getVersion"\)`),
+}
+
+func TestDiagramScriptIsAtLeastTheReleaseWithoutKnownScriptProblems(t *testing.T) {
+	// 11.16.1 is the first Mermaid 11 release with a fix for every published
+	// advisory about diagram text running scripts in the reader's browser.
+	oldest := []int{11, 16, 1}
+
+	files, targets := markdownPages("```mermaid\ngraph TD; A-->B;\n```\n")
+	addr := startSite(t, &Server{Path: newSite(t, files), FullMarkdownRender: true})
+
+	for _, target := range targets {
+		page := get(t, addr, target)
+		link := regexp.MustCompile(`<script src="([^"]+)"></script>`).FindStringSubmatch(page.body)
+		if link == nil {
+			t.Fatalf("GET %s = %d without a diagram script, want one", target, page.status)
+		}
+
+		script := get(t, addr, link[1])
+		if script.status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", link[1], script.status)
+		}
+
+		var found []string
+		for _, form := range mermaidVersionForms {
+			if match := form.FindStringSubmatch(script.body); match != nil {
+				found = match[1:]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("GET %s holds no Mermaid version, want one", link[1])
+		}
+
+		var version []int
+		for _, part := range found {
+			number, err := strconv.Atoi(part)
+			if err != nil {
+				t.Fatalf("GET %s holds Mermaid version %q, want numbers: %v", link[1], strings.Join(found, "."), err)
+			}
+			version = append(version, number)
+		}
+		if slices.Compare(version, oldest) < 0 {
+			t.Errorf("GET %s is Mermaid %s, want 11.16.1 or newer", link[1], strings.Join(found, "."))
+		}
 	}
 }
