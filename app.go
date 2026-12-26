@@ -203,14 +203,19 @@ func readSettingsFile(v *viper.Viper) (string, error) {
 	names = append(names, configFilePrefix)
 
 	for _, name := range names {
-		info, err := os.Stat(name)
-		if errors.Is(err, fs.ErrNotExist) {
+		// Lstat doesn't follow links, so only a name that isn't there is skipped
+		if _, err := os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 
-		path, absErr := filepath.Abs(name)
-		if absErr != nil {
+		path, err := filepath.Abs(name)
+		if err != nil {
 			path = name
+		}
+
+		info, err := os.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 		}
 
 		if err != nil {
