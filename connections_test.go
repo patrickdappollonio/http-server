@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -125,26 +126,55 @@ func TestSlowDownloadsAreNotCutOff(t *testing.T) {
 		"requestTimeout, idleTimeout = %d, %d", 500*time.Millisecond, 500*time.Millisecond))
 	p := loggingStartBuilt(t, bin, io.Discard, io.Discard, "--path", served)
 
-	resp, err := http.Get("http://" + p.addr + "/big.bin")
-	if err != nil {
-		t.Fatalf("GET /big.bin: %v", err)
-	}
-	defer resp.Body.Close()
+	for name, body := range map[string]io.Reader{
+		"request without a body": nil,
+		"request with a body":    strings.NewReader("hello"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	// The file is larger than what the system buffers, so the program is still
-	// sending during every pause.
-	var received int64
-	for range 3 {
-		time.Sleep(time.Second)
-		n, err := io.CopyN(io.Discard, resp.Body, 1<<20)
-		received += n
-		if err != nil {
-			t.Fatalf("the download stopped after %d bytes: %v", received, err)
-		}
-	}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+p.addr+"/big.bin", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET /big.bin: %v", err)
+			}
+			defer resp.Body.Close()
 
-	n, err := io.Copy(io.Discard, resp.Body)
-	if received += n; err != nil || received != size {
-		t.Errorf("the download ended after %d bytes with error %v, want all %d", received, err, size)
+			// The file is larger than what the system buffers, so the program is
+			// still sending during every pause.
+			var received int64
+			for range 3 {
+				time.Sleep(time.Second)
+				n, err := io.CopyN(io.Discard, resp.Body, 1<<20)
+				received += n
+				if err != nil {
+					t.Fatalf("the download stopped after %d bytes: %v", received, err)
+				}
+			}
+
+			n, err := io.Copy(io.Discard, resp.Body)
+			if received += n; err != nil || received != size {
+				t.Errorf("the download ended after %d bytes with error %v, want all %d", received, err, size)
+			}
+		})
 	}
+}
+
+func TestSeveralRequestsOnOneConnectionAreAnswered(t *testing.T) {
+	bin := loggingBuildWithInit(t, fmt.Sprintf(
+		"requestTimeout, idleTimeout = %d, %d", time.Second, time.Minute))
+	p := loggingStartBuilt(t, bin, io.Discard, io.Discard)
+
+	const requestWithBody = "GET /_/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"
+
+	conn := visitorConnect(t, p)
+	visitorSend(t, conn, visitorRequest+requestWithBody+visitorRequest, 3)
+
+	// Longer than a request may take, so a limit left over from the requests
+	// above would close the connection.
+	time.Sleep(1500 * time.Millisecond)
+	visitorSend(t, conn, visitorRequest, 1)
 }
