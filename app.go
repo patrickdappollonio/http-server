@@ -290,9 +290,10 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 }
 
 // invalidYAML describes a parse error of the settings file by its line alone.
+// The YAML library gives the line before some mistakes, or where their block starts.
 func invalidYAML(path string, err error) error {
 	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
-		return fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
+		return fmt.Errorf("unable to parse settings file %q: invalid YAML near line %s or after it", path, m[1])
 	}
 
 	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
