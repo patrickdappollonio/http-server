@@ -14,6 +14,7 @@ import (
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/util"
 	mermaid "go.abhg.dev/goldmark/mermaid"
 )
@@ -28,6 +29,15 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 	var buf bytes.Buffer
 	if _, err := io.Copy(&buf, f); err != nil {
 		return fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
+	}
+
+	rendererOptions := []renderer.Option{
+		renderer.WithNodeRenderers(
+			util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
+		),
+	}
+	if s.MarkdownAllowHTML {
+		rendererOptions = append(rendererOptions, html.WithUnsafe())
 	}
 
 	// Configure goldmark
@@ -45,11 +55,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 		goldmark.WithParserOptions(
 			parser.WithAutoHeadingID(),
 		),
-		goldmark.WithRendererOptions(
-			renderer.WithNodeRenderers(
-				util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
-			),
-		),
+		goldmark.WithRendererOptions(rendererOptions...),
 	)
 
 	// Render the markdown

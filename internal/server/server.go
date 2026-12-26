@@ -42,6 +42,7 @@ type Server struct {
 	DisableCacheBuster  bool
 	DisableMarkdown     bool
 	MarkdownBeforeDir   bool
+	MarkdownAllowHTML   bool
 	HideFilesInMarkdown bool
 	FullMarkdownRender  bool
 
