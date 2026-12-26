@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -19,18 +20,99 @@ TARGETS = {
 }
 
 
+BLOOD_TAG = "v0.0.23"
+BLOOD_COMMIT = "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+NOTICE_FILES = (
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/blood/LICENSE",
+    "licenses/blood/THIRD-PARTY-NOTICES.md",
+    "licenses/blood/UNICODE-LICENSE.txt",
+)
+
+
+def clone_mirror(destination):
+    subprocess.run(["gh", "repo", "clone", "anomalyco/blood", destination, "--",
+                    "--bare", "--depth=1", f"--branch={BLOOD_TAG}"], check=True)
+
+
+def verify_mirror(mirror):
+    commit = subprocess.check_output(
+        ["git", "--git-dir", mirror, "rev-parse", "--verify", f"refs/tags/{BLOOD_TAG}^{{commit}}"],
+        text=True,
+    ).strip()
+    if commit != BLOOD_COMMIT:
+        raise ValueError(f"{mirror}: {BLOOD_TAG} resolved to {commit}, expected {BLOOD_COMMIT}")
+
+
+def package_mirror(mirror):
+    if not mirror.exists():
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".blood-", dir=mirror.parent) as tmp:
+            staging = Path(tmp) / mirror.name
+            clone_mirror(staging)
+            verify_mirror(staging)
+            try:
+                # A verified bare repository is nonempty, so rename cannot replace another winner.
+                staging.rename(mirror)
+            except OSError:
+                if not mirror.is_dir():
+                    raise
+    verify_mirror(mirror)
+    return mirror
+
+
 def prepare():
     if not os.getenv("BLOOD_PKG_OFFICIAL_REPO"):
         cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
-        mirror = cache.resolve() / "http-server" / "blood-0.0.23.git"
-        if not mirror.exists():
-            mirror.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["gh", "repo", "clone", "anomalyco/blood", mirror, "--",
-                            "--bare", "--depth=1", "--branch=v0.0.23"], check=True)
-        os.environ["BLOOD_PKG_OFFICIAL_REPO"] = str(mirror)
+        mirror = cache.resolve() / "http-server" / f"blood-{BLOOD_COMMIT}.git"
+        os.environ["BLOOD_PKG_OFFICIAL_REPO"] = str(package_mirror(mirror))
     subprocess.run(["blood", "pkg", "fetch"], check=True)
-    subprocess.run(["blood", "run", "tools/embed-assets/main.blood", "--",
-                    "internal/server/assets", "assets_generated.blood"], check=True)
+    with tempfile.TemporaryDirectory(prefix=".embed-assets-", dir=".") as tmp:
+        output = Path(tmp) / "assets.blood"
+        subprocess.run(["blood", "run", "tools/embed-assets/main.blood", "--",
+                        "internal/server/assets", output], check=True)
+        output.replace("assets_generated.blood")
+
+
+def archive_name(target):
+    extension = "zip" if target.startswith("windows_") else "tar.gz"
+    return f"http-server_{target}.{extension}"
+
+
+def archive_files(target):
+    notices = NOTICE_FILES + (("licenses/musl.txt",) if target.startswith("linux_") else ())
+    binary = "http-server.exe" if target.startswith("windows_") else "http-server"
+    return binary, ("README.md", *notices)
+
+
+def extract_archive(archive_path, destination, target, source):
+    binary, files = archive_files(target)
+    expected = {binary, *files}
+    if target.startswith("windows_"):
+        with zipfile.ZipFile(archive_path) as archive:
+            names = archive.namelist()
+            if len(names) != len(expected) or set(names) != expected:
+                raise ValueError(f"{archive_path}: unexpected archive contents {names}")
+            for name in names:
+                mode = archive.getinfo(name).external_attr >> 16
+                if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                    raise ValueError(f"{archive_path}: {name} is not a regular file")
+            archive.extractall(destination)
+    else:
+        with tarfile.open(archive_path, "r:gz") as archive:
+            names = archive.getnames()
+            if len(names) != len(expected) or set(names) != expected:
+                raise ValueError(f"{archive_path}: unexpected archive contents {names}")
+            if not all(member.isfile() for member in archive):
+                raise ValueError(f"{archive_path}: expected regular files")
+            if not archive.getmember(binary).mode & 0o111:
+                raise ValueError(f"{archive_path}: {binary} is not executable")
+            archive.extractall(destination, filter="data")
+    for name in files:
+        if (destination / name).read_bytes() != (source / name).read_bytes():
+            raise ValueError(f"{archive_path}: contents of {name} differ from the source")
+    return destination / binary
 
 
 def archive(target, version):
@@ -47,8 +129,8 @@ def archive(target, version):
             raise SystemExit("Missing or ambiguous VERSION declaration in options.blood")
         options.write_text(source.replace(stamp, f'pub const VERSION: str = "{version}"'),
                            encoding="utf-8")
-        windows = target.startswith("windows_")
-        binary = work / ("http-server.exe" if windows else "http-server")
+        executable, files = archive_files(target)
+        binary = work / executable
         env = {**os.environ, "BLOOD_CPU": "generic"}
         if target.startswith("darwin_"):
             env["MACOSX_DEPLOYMENT_TARGET"] = "14.4"
@@ -56,18 +138,17 @@ def archive(target, version):
         lto = ["--lto", "full"] if target == "darwin_x86_64" else []
         subprocess.run(["blood", "build", "--target", TARGETS[target], *lto, "-o", binary.name],
                        cwd=work, env=env, check=True)
-        files = [Path("LICENSE"), Path("README.md"), binary]
-        notices = Path("THIRD_PARTY_NOTICES.md")
-        if notices.is_file():
-            files.append(notices)
-        if windows:
-            with zipfile.ZipFile(dist / f"http-server_{target}.zip", "w", zipfile.ZIP_DEFLATED) as out:
-                for file in files:
-                    out.write(file, file.name)
+        staged_archive = work / archive_name(target)
+        members = {executable: binary, **{name: Path(name) for name in files}}
+        if target.startswith("windows_"):
+            with zipfile.ZipFile(staged_archive, "w", zipfile.ZIP_DEFLATED) as out:
+                for name, file in members.items():
+                    out.write(file, name)
         else:
-            with tarfile.open(dist / f"http-server_{target}.tar.gz", "w:gz") as out:
-                for file in files:
-                    out.add(file, file.name)
+            with tarfile.open(staged_archive, "w:gz") as out:
+                for name, file in members.items():
+                    out.add(file, name)
+        staged_archive.replace(dist / staged_archive.name)
 
 
 def main():
