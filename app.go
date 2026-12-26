@@ -286,8 +286,16 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
-		if f.Name == usernameSetting && ambientUsername(v, flags, settingsFile) {
-			return
+		if f.Name == usernameSetting {
+			// The system can set USERNAME, so it doesn't make up for a mistake in the file
+			if _, _, _, err := fileSetting(v, f, settingsFile); err != nil {
+				problems = append(problems, err)
+				return
+			}
+
+			if ambientUsername(v, flags, settingsFile) {
+				return
+			}
 		}
 
 		value, source, found, err := lookupSetting(v, f, settingsFile)
@@ -595,6 +603,12 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, s
 		}
 	}
 
+	return fileSetting(v, f, settingsFile)
+}
+
+// fileSetting finds the value of a flag in the settings file, and returns the
+// same as lookupSetting.
+func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool, err error) {
 	if !v.IsSet(f.Name) {
 		return "", "", false, nil
 	}
