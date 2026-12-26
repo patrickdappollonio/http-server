@@ -25,6 +25,11 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 	}
 
 	// Load the redirections file
+	info, err := os.Stat(s.getPathToRedirectionsFile())
+	if err == nil && !isRegular(info) {
+		return fmt.Errorf("redirections file %q is not a regular file", s.getPathToRedirectionsFile())
+	}
+
 	b, err := os.ReadFile(s.getPathToRedirectionsFile())
 	if err != nil {
 		if os.IsNotExist(err) {

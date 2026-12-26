@@ -97,14 +97,7 @@ func usePublic[T any](s *Server, name string, fn func(location string) (T, error
 // statPublic describes the file or folder that name leads to.
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	return usePublic(s, name, func(location string) (os.FileInfo, error) {
-		info, err := os.Stat(location)
-		if err != nil {
-			return nil, err //nolint:wrapcheck // the error already names the path
-		}
-		if isAnyOf(info, s.privateFiles()) {
-			return nil, errNotPublic
-		}
-		return info, nil
+		return s.checkPublic(os.Stat(location))
 	})
 }
 
@@ -113,24 +106,42 @@ func (s *Server) openPublic(name string) (*os.File, error) {
 	return usePublic(s, name, s.openChecked)
 }
 
-// openChecked opens the file or folder at location, which has no links, unless
-// it is the settings or rules file.
+// openChecked opens the file or folder at location if checkPublic allows it.
 func (s *Server) openChecked(location string) (*os.File, error) {
+	// Opening a named pipe waits for a writer, so look at the file first.
+	if _, err := s.checkPublic(os.Stat(location)); err != nil {
+		return nil, err
+	}
+
 	f, err := os.Open(location) //nolint:gosec // callers pass resolved locations
 	if err != nil {
 		return nil, err //nolint:wrapcheck // the error already names the path
 	}
 
-	info, err := f.Stat()
-	if err == nil && isAnyOf(info, s.privateFiles()) {
-		err = errNotPublic
-	}
-	if err != nil {
+	if _, err := s.checkPublic(f.Stat()); err != nil {
 		f.Close()
-		return nil, err //nolint:wrapcheck // the error already names the path
+		return nil, err
 	}
 
 	return f, nil
+}
+
+// checkPublic takes the result of a stat call and returns errNotPublic if it
+// describes the settings file, the rules file, or neither a file nor a folder.
+func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
+	if err != nil {
+		return nil, err
+	}
+	if (!info.IsDir() && !isRegular(info)) || isAnyOf(info, s.privateFiles()) {
+		return nil, errNotPublic
+	}
+	return info, nil
+}
+
+// isRegular returns true for files with stored content, unlike pipes and
+// devices. Go reports some of them on Windows, like cloud files, as irregular.
+func isRegular(info os.FileInfo) bool {
+	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
 // privateFiles describes the settings and rules files in use, whatever their
