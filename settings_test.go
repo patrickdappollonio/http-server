@@ -401,58 +401,6 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		{"a value that is not a number", []string{"--port=hunter2-fake"}, []string{"\"--port\"", "whole number"}},
 		{"a value that is not true or false", []string{"--gzip=hunter2-fake"}, []string{"\"--gzip\"", "true or false"}},
 		{"a value that is not a list", []string{"--force-download-extensions", "hunter2-fake\""}, []string{"\"--force-download-extensions\""}},
-		{"a path prefix that swallows the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
-		{"a title that swallows the password flag", []string{"--title", "--password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
-		{"a list that swallows the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, []string{"\"--force-download-extensions\"", "\"--password\""}},
-		{"the short path flag that swallows a flag", []string{"-d", "--gzip"}, []string{"\"--path\"", "\"--gzip\""}},
-		{
-			"a password that swallows the short path flag",
-			[]string{"--username", "bobfake", "--password", "-d", "site-fake"},
-			[]string{"\"--password\"", "\"-d\"", "equals sign"},
-		},
-		{
-			"a password that swallows a short flag and its value",
-			[]string{"--username", "bobfake", "--password", "-p8080"},
-			[]string{"\"--password\"", "\"-p\""},
-		},
-		{
-			"a password that swallows the help flag",
-			[]string{"--username", "bobfake", "--password", "--help"},
-			[]string{"\"--password\"", "\"--help\""},
-		},
-		{
-			"a password that swallows the short help flag",
-			[]string{"--username", "bobfake", "--password", "-h"},
-			[]string{"\"--password\"", "\"-h\""},
-		},
-		{
-			"a password that swallows the version flag",
-			[]string{"--username", "bobfake", "--password", "--version"},
-			[]string{"\"--password\"", "\"--version\""},
-		},
-		{
-			"a password that swallows the short version flag",
-			[]string{"--username", "bobfake", "--password", "-v"},
-			[]string{"\"--password\"", "\"-v\""},
-		},
-		{
-			"a password that swallows a flag before it is given again",
-			[]string{"--username", "bobfake", "--password", "--gzip", "--password", "second-fake"},
-			[]string{"\"--password\"", "\"--gzip\""},
-		},
-		{
-			"a list that swallows a flag the second time it is given",
-			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
-			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
-		},
-		{
-			"a list with a later item that is a flag",
-			[]string{"--force-download-extensions", "jpg,--gzip"},
-			[]string{"\"--force-download-extensions\"", "\"--gzip\""},
-		},
-		{"a title that swallows a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
-		{"a path prefix that swallows a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, []string{"\"--pathprefix\"", "\"--password\""}},
-		{"a title that swallows a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, []string{"\"--title\"", "\"--password\""}},
 		{"a setting without its dashes after the short path flag", []string{"-d", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
 		{"a setting without its dashes after the path flag", []string{"--path", "password=hunter2-fake"}, []string{"path", "\"--password\""}},
 		{"a misspelled setting without its dashes after the path flag", []string{"--path", "pasword=hunter2-fake"}, []string{"path", "\"--password\""}},
@@ -467,6 +415,68 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, tt.want...)
 			settingsExpectAbsent(t, out, "hunter", "\"assword", "assword=")
+		})
+	}
+
+	// A value after a space that starts with a dash may be the next flag, taken
+	// because the flag before it lost its value, so no part of it is printed.
+	login := []string{"--username", "bobfake", "--password"}
+
+	dashes := []struct {
+		name   string
+		args   []string
+		flag   string
+		absent []string
+	}{
+		{"a path prefix followed by the password flag", []string{"--pathprefix", "--password=hunter2-fake"}, "--pathprefix", []string{"password"}},
+		{"a path prefix followed by a misspelled flag", []string{"--pathprefix", "--pasword=hunter2-fake"}, "--pathprefix", []string{"pasword"}},
+		{"a title followed by the password flag", []string{"--title", "--password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag and a colon", []string{"--title", "--password:hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag and its value in one argument", []string{"--title", "--password hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by the password flag run into its value", []string{"--title", "--passwordhunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a shortened password flag", []string{"--title", "--pass=hunter2-fake"}, "--title", []string{"pass"}},
+		{"a title followed by a misspelled flag", []string{"--title", "--pasword=hunter2-fake"}, "--title", []string{"pasword"}},
+		{"a title followed by a flag written with one dash", []string{"--title", "-password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a flag typed with a long dash", []string{"--title", "\u2013password=hunter2-fake"}, "--title", []string{"password"}},
+		{"a title followed by a flag typed with the longest dash", []string{"--title", "\u2014password=hunter2-fake"}, "--title", []string{"password"}},
+		{"the short path flag followed by a flag", []string{"-d", "--gzip"}, "--path", []string{"gzip"}},
+		{"a password followed by two dashes alone", append(login[:3:3], "--"), "--password", nil},
+		{"a password followed by the short path flag", append(login[:3:3], "-d", "site-fake"), "--password", []string{"\"-d\"", "site-fake"}},
+		{"a password followed by a short flag and its value", append(login[:3:3], "-p8080"), "--password", []string{"\"-p\"", "8080"}},
+		{"a password followed by the help flag", append(login[:3:3], "--help"), "--password", []string{"help"}},
+		{"a password followed by the short help flag", append(login[:3:3], "-h"), "--password", []string{"\"-h\""}},
+		{"a password followed by the version flag", append(login[:3:3], "--version"), "--password", []string{"version"}},
+		{"a password followed by the short version flag", append(login[:3:3], "-v"), "--password", []string{"\"-v\""}},
+		{
+			"a password followed by a flag before it is given again",
+			append(login[:3:3], "--gzip", "--password", "second-fake"),
+			"--password",
+			[]string{"gzip", "second-fake"},
+		},
+		{"a list followed by the password flag", []string{"--force-download-extensions", "--password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{
+			"a list followed by a flag the second time it is given",
+			[]string{"--force-download-extensions", "jpg", "--force-download-extensions", "--gzip"},
+			"--force-download-extensions",
+			[]string{"gzip"},
+		},
+		{"a list with a flag after a comma", []string{"--force-download-extensions", "jpg,--gzip"}, "--force-download-extensions", []string{"gzip"}},
+		{"a list with a flag after a comma and a space", []string{"--force-download-extensions", "jpg, --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag after a space", []string{"--force-download-extensions", "jpg --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag after a quote", []string{"--force-download-extensions", "jpg,\"--password=hunter2-fake\""}, "--force-download-extensions", []string{"password"}},
+		{"a list with a flag typed with a long dash after a comma", []string{"--force-download-extensions", "jpg,\u2013password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a comma", []string{"--force-download-extensions=jpg,--gzip"}, "--force-download-extensions", []string{"gzip"}},
+		{"a list after an equals sign with a flag after a comma and a space", []string{"--force-download-extensions=jpg, --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a space", []string{"--force-download-extensions=jpg --password=hunter2-fake"}, "--force-download-extensions", []string{"password"}},
+		{"a list after an equals sign with a flag after a quote", []string{"--force-download-extensions=jpg,\"--password=hunter2-fake\""}, "--force-download-extensions", []string{"password"}},
+	}
+
+	for _, tt := range dashes {
+		t.Run(tt.name+" stops startup naming only the flag it was given to", func(t *testing.T) {
+			out := settingsRun{Args: tt.args}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\""+tt.flag+"\"", "equals sign")
+			settingsExpectAbsent(t, out, append([]string{"hunter"}, tt.absent...)...)
 		})
 	}
 
