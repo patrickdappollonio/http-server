@@ -71,7 +71,7 @@ If an unsupported format is specified, the server will return a 400 Bad Request 
 
 If you want to disable the directory listing feature, you can use the `--disable-directory-listing` option (or one of the available options via environment variables or configuration file). This will prevent the directory listing page from showing up, and instead, the user will see a `404 Not Found` error.
 
-Disabling directory listing also disables the [Markdown rendering feature](#markdown-support), as the Markdown rendering feature is only available when the directory listing feature is enabled.
+Disabling directory listing does not turn off the [Markdown rendering feature](#markdown-support): Markdown files opened by their own address still render as described there. To turn that off too, add `--disable-markdown`.
 
 ### Title change
 
@@ -95,6 +95,10 @@ When file highlighting is in use, Markdown title anchors are not supported, and 
 
 When working as a directory listing tool, if the directory contains a `README.md`, `readme.md` or `index.md` file (either with `.md` or `.markdown` extension), it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it will render _after_ the directory listing. To render it _before_ you can use `--markdown-before-dir`.
 
+Those same files also render when a visitor opens them by their own address, such as `/docs/README.md`. Any other Markdown file is served as plain Markdown text, unless `--render-all-markdown` is set, which renders every `.md` and `.markdown` file opened by its address.
+
+`--disable-markdown` turns off all of the above, even when `--render-all-markdown` is also set: Markdown files are then served like any other file.
+
 The goal of this feature is to quickly provide the option for site operators to provide instructions to end users in the form of a document. You can combine the markdown rendering feature with the file highlighting feature to direct the end user's attention to specific files too, for example.
 
 When using markdown, consider:
@@ -107,15 +111,22 @@ When using markdown, consider:
   * Links to files within the directory being printed are also supported
   * Images loaded from the directory in use are supported, as well as 3rd party images
 * **Limitations**
-  * Raw HTML within markdown files is not supported, and it will be replaced with `<-- raw HTML omitted -->`
+  * Raw HTML within markdown files is left out by default, with `<!-- raw HTML omitted -->` in its place. See [Raw HTML](#raw-html) to allow it
+  * Text inside a Mermaid diagram is not checked by `http-server`. See [Mermaid diagrams](#mermaid-diagrams)
+  * Links and images whose address could run a script, such as `javascript:`, are kept without their address. This also applies to `file:` and `data:` addresses, except for embedded PNG, GIF, JPEG and WebP images
   * Code fences' syntax highlighting is not supported
   * Title anchors are not supported when file highlighting is in use, and viceversa
-  * Direct links straight to a Markdown file are not rendered as HTML. Markdown files are only rendered within the directory listing feature.
-  * Markdown files in directory listing mode won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+  * Markdown files that render as a page won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+
+#### Raw HTML
+
+`--markdown-allow-html` (or `MARKDOWN_ALLOW_HTML=true`, or `markdown-allow-html: true` in the configuration file) keeps raw HTML and any link address in rendered Markdown files. Use it only when everyone who can write Markdown files in the served folder is trusted: they can then run scripts in the browser of whoever opens the page.
+
+This only covers Markdown. Ordinary `.html` files in the served folder are served as they are and can still run scripts, and so can other files a browser opens as a page, such as `.svg`.
 
 #### Image alignment
 
-Since raw HTML is not supported, `http-server` supports Markdown image alignment. To use it, update the image URL in Markdown to end with one of the following:
+Since raw HTML is left out by default, `http-server` supports Markdown image alignment. To use it, update the image URL in Markdown to end with one of the following:
 
 * `#align-left` to align the image to the left
 * `#align-right` to align the image to the right
@@ -126,6 +137,10 @@ If you don't specify an alignment, the image will be set to its own paragraph bl
 #### Mermaid diagrams
 
 `http-server` supports Mermaid diagrams. Create a code block with the `mermaid` language, and the diagram will be rendered as an SVG image. Rendering happens client-side, and the Mermaid library (found in [`internal/server/assets`](../internal/server/assets)) is loaded only if a Mermaid code block is found.
+
+The text of a diagram is not filtered by `http-server`: it is handed as written to Mermaid in the visitor's browser, with Mermaid's default settings, and Mermaid decides what to do with any HTML in it. The bundled release is Mermaid 11.17.2. It has the fixes for the security advisories GitHub lists for earlier 11.x releases, which include diagram text running a script. Diagrams that ran a script in Chromium with the release bundled before no longer do, and a diagram that asked for a looser security level for itself did not get one.
+
+A problem found in Mermaid later applies to these pages until the bundled file is updated. If that matters for the people who can write Markdown files in the served folder, `--disable-markdown` is the only way to turn diagrams off.
 
 ### Markdown banner
 

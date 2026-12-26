@@ -109,6 +109,7 @@ Flags:
       --hide-files-in-markdown              hide file and directory listing in markdown rendering
       --hide-links                          hide the links to this project's source code visible in the header and footer
       --jwt-key string                      signing key for JWT authentication
+      --markdown-allow-html                 keep raw HTML and script links in rendered markdown: use only if everyone who can write markdown files there is trusted
       --markdown-before-dir                 render markdown content before the directory listing
       --password string                     password for basic authentication
   -d, --path string                         path to the directory you want to serve (default "./")
