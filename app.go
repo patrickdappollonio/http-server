@@ -137,19 +137,25 @@ func run() error {
 	return rootCmd.Execute()
 }
 
-// sendPipeToLogger reads from the pipe and sends the output to the logger
+// sendPipeToLogger reads from the pipe and sends the output to the logger.
+// Lines have no length limit, so no log line is ever refused.
 func sendPipeToLogger(logger *log.Logger, pipe io.Reader) {
-	// Scan the log messages per line
-	scanner := bufio.NewScanner(pipe)
+	reader := bufio.NewReader(pipe)
 
 	// Print every new line to the logger
-	for scanner.Scan() {
-		logger.Println(scanner.Text())
-	}
+	for {
+		line, err := reader.ReadString('\n')
+		if line != "" {
+			logger.Println(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"))
+		}
 
-	// Err renders the first non-EOF error found
-	if err := scanner.Err(); err != nil {
-		logger.Println("Error writing pipe:", err)
+		if err != nil {
+			if err != io.EOF {
+				logger.Println("Error writing pipe:", err)
+			}
+
+			return
+		}
 	}
 }
 
