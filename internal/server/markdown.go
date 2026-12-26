@@ -48,7 +48,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 			extension.DefinitionList,
 			&mermaid.Extender{
 				RenderMode: mermaid.RenderModeClient,
-				MermaidURL: s.assetpath("mermaid-11.6.0.min.js"),
+				MermaidURL: s.assetpath("mermaid-11.17.2.min.js"),
 			},
 			&mdrendering.AdmonitionExtension{},
 		),
