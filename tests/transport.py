@@ -2,6 +2,7 @@ import argparse
 import http.client
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -272,10 +273,27 @@ def check_compression(binary, root):
         assert re.search(rb"pending transfer: .*reset.* after 0 bytes", out, re.I), out
 
 
+def build_short_drain(work):
+    source = Path(__file__).resolve().parents[1]
+    work.mkdir()
+    for path in [*source.glob("*.blood"), source / "package.lock"]:
+        shutil.copyfile(path, work / path.name)
+    transport = work / "transport.blood"
+    code = transport.read_text(encoding="utf-8")
+    deadline = "priv const DRAIN_NS: u64 = 300_000_000_000"
+    if code.count(deadline) != 1:
+        raise RuntimeError("expected a single five-minute drain deadline in transport.blood")
+    transport.write_text(code.replace(deadline, "priv const DRAIN_NS: u64 = 350_000_000"), encoding="utf-8")
+    subprocess.run(["blood", "build", "-o", "http-server"], cwd=work, check=True)
+    return work / "http-server"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--short-drain-binary", type=Path, help="build with DRAIN_NS set to 350000000")
+    drain = parser.add_mutually_exclusive_group()
+    drain.add_argument("--build-short-drain", action="store_true", help="build a temporary server for deadline checks")
+    drain.add_argument("--short-drain-binary", type=Path, help="build with DRAIN_NS set to 350000000")
     args = parser.parse_args()
     failures = []
     with tempfile.TemporaryDirectory(prefix="http-server-transport-") as folder:
@@ -283,7 +301,9 @@ def main():
         (root / "site").mkdir()
         (root / "site/small.txt").write_bytes(SMALL_BODY)
         (root / "site/large.bin").write_bytes(bytes(DOWNLOAD_SIZE))
-        if args.short_drain_binary:
+        if args.build_short_drain:
+            check_deadline(build_short_drain(root / "build"), root)
+        elif args.short_drain_binary:
             check_deadline(args.short_drain_binary.resolve(), root)
         for check in (check_framing, check_burst, check_logs, check_log_pressure, check_compression, check_backoff):
             try:

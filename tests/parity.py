@@ -66,7 +66,7 @@ def run_cli(binary, root, name, flags, version, allow_unprinted_version):
         if stdout == expected or (allow_unprinted_version and not stdout):
             observation["stdout"] = b"http-server version {build-version}\n"
         else:
-            observation["error"] = f"{flags[0]} expected {expected!r}, got {stdout!r}"
+            observation["error"] = f"{flags[-1]} expected {expected!r}, got {stdout!r}"
     return observation
 
 
@@ -330,7 +330,12 @@ def observe(binary, root, selected, version, allow_unprinted_version=False, exte
     if "cli" in selected:
         for name, flags in cli.items():
             try:
-                cases[f"cli/{name}"] = run_cli(binary, root, name, flags, version, allow_unprinted_version)
+                result = run_cli(binary, root, name, flags, version, allow_unprinted_version)
+                if name in {"version", "short-version"} and "error" not in result:
+                    positional = run_cli(binary, root, name, ("ignored", *flags), version, allow_unprinted_version)
+                    if positional != result:
+                        result["error"] = f"{flags[0]} after a positional argument gave {positional!r}"
+                cases[f"cli/{name}"] = result
             except (OSError, subprocess.TimeoutExpired) as error:
                 cases[f"cli/{name}"] = {"error": str(error)}
     for name, scenario in scenarios.items():
@@ -374,9 +379,18 @@ def rejected_config_expectations(scenarios):
     return expected
 
 
+def protected_response(response):
+    return {**response, "headers": {**response["headers"], "cache-control": ["private, no-store"]}}
+
+
 def corrected_expectations(release, root):
     corrected = deepcopy(release)
     corrected.update(rejected_config_expectations(SCENARIOS))
+    for group in ("jwt", "timed-jwt"):
+        for probe in SCENARIOS[group].requests:
+            if probe.name != "health":
+                name = f"{group}/{probe.name}"
+                corrected[name] = protected_response(release[name])
     for name, (length, sha256, tag) in CORRECTED_BODIES.items():
         response = corrected[name]
         response["body"] = {"bytes": length, "sha256": sha256}
@@ -455,6 +469,10 @@ def supplemental_expectations(release):
     for name, value in release.items():
         if name.startswith("timed-jwt/"):
             expected[name.replace("timed-jwt/", "timed-jwt-flag/")] = value
+
+    expected["timed-jwt-flag/health"] = release["jwt/health"]
+    for name in ("slash-redirect", "missing", "closed-range"):
+        expected[f"timed-jwt-flag/{name}"] = protected_response(release[f"default/{name}"])
 
     expected["safety/startup"] = {
         "exit": 0, "stderr": "Gzip enabled for all requests\n",
