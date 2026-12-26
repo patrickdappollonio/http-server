@@ -62,11 +62,17 @@ def package_mirror(mirror):
     return mirror
 
 
+def official_repo():
+    repo = os.getenv("BLOOD_PKG_OFFICIAL_REPO")
+    if repo:
+        return repo
+    cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
+    mirror = cache.resolve() / "http-server" / f"blood-{BLOOD_COMMIT}.git"
+    return str(package_mirror(mirror))
+
+
 def prepare():
-    if not os.getenv("BLOOD_PKG_OFFICIAL_REPO"):
-        cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
-        mirror = cache.resolve() / "http-server" / f"blood-{BLOOD_COMMIT}.git"
-        os.environ["BLOOD_PKG_OFFICIAL_REPO"] = str(package_mirror(mirror))
+    os.environ["BLOOD_PKG_OFFICIAL_REPO"] = official_repo()
     subprocess.run(["blood", "pkg", "fetch"], check=True)
     with tempfile.TemporaryDirectory(prefix=".embed-assets-", dir=".") as tmp:
         output = Path(tmp) / "assets.blood"

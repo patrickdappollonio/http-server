@@ -6,6 +6,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -13,6 +14,10 @@ from pathlib import Path
 
 from lifecycle import DOWNLOAD_SIZE, PREFIX_SIZE, SMALL_BODY, check_next_request, paused_download
 from parity import NETWORK_TIMEOUT, PROCESS_TIMEOUT, environment, free_port, send_request, stop_server, wait_for_server
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import build
 
 
 @contextmanager
@@ -274,9 +279,8 @@ def check_compression(binary, root):
 
 
 def build_short_drain(work):
-    source = Path(__file__).resolve().parents[1]
     work.mkdir()
-    for path in [*source.glob("*.blood"), source / "package.lock"]:
+    for path in [*ROOT.glob("*.blood"), ROOT / "package.lock"]:
         shutil.copyfile(path, work / path.name)
     transport = work / "transport.blood"
     code = transport.read_text(encoding="utf-8")
@@ -284,7 +288,8 @@ def build_short_drain(work):
     if code.count(deadline) != 1:
         raise RuntimeError("expected a single five-minute drain deadline in transport.blood")
     transport.write_text(code.replace(deadline, "priv const DRAIN_NS: u64 = 350_000_000"), encoding="utf-8")
-    subprocess.run(["blood", "build", "-o", "http-server"], cwd=work, check=True)
+    env = {**os.environ, "BLOOD_PKG_OFFICIAL_REPO": build.official_repo()}
+    subprocess.run(["blood", "build", "-o", "http-server"], cwd=work, env=env, check=True)
     return work / "http-server"
 
 
