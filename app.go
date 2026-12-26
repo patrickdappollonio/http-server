@@ -268,22 +268,30 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 
 		// An empty file has no document to read
 		if err != nil && !errors.Is(err, io.EOF) {
-			if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
-				return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
-			}
-
-			return "", nil, fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+			return "", nil, invalidYAML(path, err)
 		}
 
 		// Only the first document is loaded, and the rest would be ignored
-		if err := documents.Decode(&next); !errors.Is(err, io.EOF) {
+		switch err := documents.Decode(&next); {
+		case err == nil:
 			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+		case !errors.Is(err, io.EOF):
+			return "", nil, invalidYAML(path, err)
 		}
 
 		return path, &contents, nil
 	}
 
 	return "", nil, nil
+}
+
+// invalidYAML describes a parse error of the settings file by its line alone.
+func invalidYAML(path string, err error) error {
+	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
+		return fmt.Errorf("unable to parse settings file %q: invalid YAML at line %s", path, m[1])
+	}
+
+	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
 }
 
 // withoutPath drops the operation and path a file system error carries,
