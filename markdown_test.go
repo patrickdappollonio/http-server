@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -105,5 +107,42 @@ func TestStartupSaysWhenMarkdownRenders(t *testing.T) {
 			settingsExpectContains(t, out, tt.says...)
 			settingsExpectAbsent(t, out, tt.silent...)
 		})
+	}
+}
+
+func TestLoadedSettingsFileStaysHiddenUnderOtherNames(t *testing.T) {
+	const secret = "# keep private"
+
+	s := settingsRun{
+		Files: map[string]string{
+			".http-server.yaml": "render-all-markdown: true\n" + secret + "\n",
+			"docs/copy.txt":     "public",
+		},
+		Setup: func(t *testing.T, dir string) {
+			for _, name := range []string{"shared.txt", "docs/shared.yaml", "docs/README.md"} {
+				if err := os.Link(filepath.Join(dir, ".http-server.yaml"), filepath.Join(dir, filepath.FromSlash(name))); err != nil {
+					t.Skipf("hard links are not available: %v", err)
+				}
+			}
+		},
+	}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	for _, target := range []string{"/.http-server.yaml", "/shared.txt", "/docs/shared.yaml", "/docs/README.md"} {
+		if got := s.get(t, target, "", "", ""); got.Status != http.StatusNotFound || strings.Contains(got.Body, "keep private") {
+			t.Errorf("GET %s = %d %q, want 404", target, got.Status, got.Body)
+		}
+	}
+
+	for target, want := range map[string]string{
+		"/?output=plain-list":      "docs/\nhello.txt\n",
+		"/docs/?output=plain-list": "copy.txt\n",
+	} {
+		if got := s.get(t, target, "", "", ""); got.Body != want {
+			t.Errorf("GET %s lists %q, want %q", target, got.Body, want)
+		}
+	}
+	if got := s.get(t, "/docs/", "", "", ""); got.Status != http.StatusOK || strings.Contains(got.Body, "keep private") {
+		t.Errorf("GET /docs/ = %d %q, want a listing without the settings", got.Status, got.Body)
 	}
 }
