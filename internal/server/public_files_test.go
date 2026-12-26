@@ -959,3 +959,43 @@ func TestUnreadableFileAnswersWithoutDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"folder/README.md/page.txt": "page",
+		"folder/notes.txt":          "notes",
+		"both/README.md/page.txt":   "page",
+		"both/index.md":             "Welcome *visitor*",
+	})
+	addr := startSite(t, &Server{Path: served})
+
+	wantListing := func(t *testing.T, target string, wants ...string) {
+		t.Helper()
+
+		got := get(t, addr, target)
+		if got.status != http.StatusOK {
+			t.Fatalf("GET %s = %d %q, want 200", target, got.status, got.body)
+		}
+		for _, want := range wants {
+			if !strings.Contains(got.body, want) {
+				t.Errorf("GET %s does not show %q", target, want)
+			}
+		}
+	}
+
+	t.Run("a folder", func(t *testing.T) {
+		wantListing(t, "/folder/", "README.md", "notes.txt")
+	})
+	t.Run("a folder beside a page to render", func(t *testing.T) {
+		wantListing(t, "/both/", "README.md", "Welcome <em>visitor</em>")
+	})
+	t.Run("a link to a folder", func(t *testing.T) {
+		link(t, "../folder", served, "linked/README.md")
+		wantListing(t, "/linked/", "README.md")
+	})
+	t.Run("a link to a folder beside a page to render", func(t *testing.T) {
+		writeFiles(t, served, map[string]string{"mixed/index.md": "Welcome *visitor*"})
+		link(t, "../folder", served, "mixed/README.md")
+		wantListing(t, "/mixed/", "README.md", "Welcome <em>visitor</em>")
+	})
+}
