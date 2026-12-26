@@ -23,7 +23,13 @@ test "request paths cannot escape the configured directory" {
     assert safe_relative("sub/../file.txt") == .Some("file.txt")
     assert safe_relative("../file.txt").is_none()
     assert safe_relative("sub/../../file.txt").is_none()
-    assert safe_relative("..\\file.txt").is_none()
+    if std.os.target() is .Windows {
+        assert safe_relative("..\\file.txt").is_none()
+        assert safe_relative("a:b.txt").is_none()
+    } else {
+        assert safe_relative("a:b.txt") == .Some("a:b.txt")
+        assert safe_relative("a\\b.txt") == .Some("a\\b.txt")
+    }
 }
 
 test "log query sorts fields and redacts repeated and encoded tokens" {
@@ -56,7 +62,7 @@ test "wire request uses decoded path and form parameters, preserving raw query" 
     let .Ok(h) = try http.parse_head(raw, raw.len()) else { assert false; return }
     let .Some(r) = read_request(raw, h) else { assert false; return }
     assert r.path == "/a b"
-    let bad = "GET /line%0A HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let bad = "GET /line%00 HTTP/1.1\r\nHost: localhost\r\n\r\n"
     let .Ok(head) = try http.parse_head(bad, bad.len()) else { assert false; return }
     assert read_request(bad, head).is_none()
     assert r.ranges == "bytes=0-3"
@@ -274,5 +280,104 @@ test "HTTP/1.0 headers for streamed gzip files use connection close" {
         let headers = std.text.from_utf8_lossy(job.response.tx.view_of())
         assert headers.starts_with("HTTP/1.0 200 OK") && headers.contains("Content-Encoding: gzip")
         assert job.response.close && !headers.contains("Transfer-Encoding:") && !headers.contains("Content-Length:")
+    }
+}
+
+priv fn get_target(c: Config, target: str) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    let raw = "GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let head = http.parse_head(raw, raw.len()) ?? return message(400, "")
+    let .Some(r) = read_request(raw, head) else { return message(400, "") }
+    let opened = Vec.new_linear<std.os.Fd>()
+    let reply = route(c, [], r, mut opened)
+    for file in move opened { std.sys.Fs.close(move file) ?? () }
+    reply
+}
+
+test "listed native filenames round trip through encoded requests" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("native")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all(root)?
+        let c = Config { path: root.clone(), force_download_extensions: ["txt"] }
+        assert get_target(c, "/raw\nline").status == 400
+        assert get_target(c, "/raw\rline").status == 400
+        if std.os.target() is .Windows {
+            for target in ["/a%5Cb", "/a%0Ab", "/a%FFb"] { assert get_target(c, target).status == 400 }
+            return
+        }
+        for (name, target) in [("a:b.txt", "/a:b.txt"), ("a\\b.txt", "/a%5Cb.txt"), ("line\n\r\tbreak.txt", "/line%0A%0D%09break.txt")] {
+            std.sys.write_text("$root/$name", name)?
+            let page = std.text.from_utf8(get_target(c, "/").bytes)?
+            assert page.contains("href=\"$target\"")
+            let reply = get_target(c, target)
+            assert reply.status == 200 && reply.size == name.len()
+            assert reply.headers.contains("Content-Disposition: attachment;")
+            assert !reply.headers.contains("line\n")
+        }
+        assert get_target(c, "/a%3Ab.txt").status == 200
+        assert get_target(c, "/line%0A%0D%09break.txt").headers.contains("filename=\"line%0A%0D%09break.txt\"")
+        std.sys.Fs.make_dir_all("$root/folder\n")?
+        let redirect = get_target(c, "/folder%0A")
+        assert redirect.headers.contains("Location: /folder%0A/\r\n")
+        assert !std.text.from_utf8(redirect.bytes)?.contains("folder\n")
+        provide { std.sys.Stdio.Capture } {
+            let _ = get_target(c, "/missing%0Aline")
+            let log = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert log.contains("missing%0Aline") && !log.contains("missing\n")
+        }
+        let html = std.text.from_utf8(get_target(c, "/").bytes)?
+        assert !html.contains("line\n")
+        let json = std.text.from_utf8(get_target(c, "/?output=json").bytes)?
+        assert json.contains("line\\n\\r\\tbreak.txt") && json.contains("a\\\\b.txt")
+    }
+}
+
+test "native filenames outside UTF-8 retain distinct links and plain bytes" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, UnixLink } {
+        let dir = std.r#test.TempDir.with_prefix("bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all(root)?
+        let opts = ParsedOptions {}
+        opts.config.path = root.clone()
+        assert validate_options(mut opts).is_ok()
+        let c = opts.config
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$root/")
+        raw.push_bytes(b"abc\xff.txt")
+        let file = std.path.OsPath.from_bytes(raw.view_of())
+        std.sys.Fs.write_os(file, std.bytes.of_str("test"))?
+        defer std.sys.Fs.remove_os(file) ?? ()
+        let cancelled = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancelled)
+        provide { NativeLinks, CancellableReads(cancelled) } {
+            let plain = get_target(c, "/?output=plain-list")
+            assert plain.bytes.view_of() == b"abc\xff.txt\n"
+            std.sys.write_text("$root/abc�.txt", "other")?
+            let page = std.text.from_utf8(get_target(c, "/").bytes)?
+            assert page.contains("href=\"/abc%FF.txt\" data-name=\"abc�.txt\"")
+            assert page.contains("href=\"/abc%EF%BF%BD.txt\"")
+            let json = std.text.from_utf8(get_target(c, "/?output=json").bytes)?
+            assert json.contains("abc�.txt")
+            let reply = get_target(c, "/abc%FF.txt")
+            assert reply.status == 200 && reply.size == 4
+            assert get_target(c, "/abc%EF%BF%BD.txt").size == 5
+            std.sys.write_text("$root/abc%FF.txt", "literal")?
+            assert get_target(c, "/abc%25FF.txt").size == 7
+            std.sys.Fs.symlink("abc�.txt", "$root/link")?
+            std.sys.Fs.rename_os(std.path.OsPath.from_str("$root/link"), file)?
+            assert get_target(c, "/abc%FF.txt").size == 5
+            std.sys.write_text("$root/.http-server-example", "hidden")?
+            std.os.link("$root/.http-server-example", "$root/alias.txt")?
+            assert get_target(c, "/alias.txt").status == 404
+            let outside = dir.join("message.html")?
+            std.sys.write_text(outside, "fixture")?
+            c.custom_404 = outside
+            c.custom_404_code = 200
+            assert get_target(c, "/missing").bytes == std.bytes.of_str("fixture")
+        }
     }
 }

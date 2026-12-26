@@ -22,12 +22,19 @@ priv fn request_field(rx: [u8], h: http.RequestHead, key: str) -> str {
 }
 
 priv fn read_request(rx: [u8], h: http.RequestHead) -> Option<Request> {
-    let path = ""
-    std.enc.push_percent_decode(mut path, http.path(rx, h)) ?? return .None
-    if path.is_empty() || path.contains("\\") { return .None }
-    for i in 0..path.len() {
-        if path.byte(i) < 32 || path.byte(i) == 127 { return .None }
+    let raw = http.path_bytes(rx, h)
+    for b in raw {
+        if b < 32 || b == 127 { return .None }
     }
+    let bytes = std.enc.percent_decode_bytes(raw) ?? return .None
+    if bytes.is_empty() || bytes.contains(0) { return .None }
+    if std.os.target() is .Windows {
+        for b in bytes {
+            if b < 32 || b == 127 || b == '\\' { return .None }
+        }
+        if !std.bytes.is_valid_utf8(bytes) { return .None }
+    }
+    let path = path_key(bytes)
     .Some(Request {
         method: http.method_name(h.method)
         proto: if h.minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
@@ -87,7 +94,7 @@ priv fn log_query(query: str) -> str {
 }
 
 priv fn safe_relative(path: str) -> Option<str> {
-    if path.contains("\\") || path.contains("\0") || std.path.has_win_prefix(path) { return .None }
+    if std.os.target() is .Windows && (path.contains("\\") || path.contains("\0") || std.path.has_win_prefix(path)) { return .None }
     let parts: Vec<str> = []
     for part in path.split("/") {
         if part == ".." {

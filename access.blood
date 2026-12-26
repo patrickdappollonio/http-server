@@ -66,7 +66,7 @@ priv fn serving_root(c: Config) -> str needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 priv fn entry_meta(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
-    std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    std.sys.stat_meta(dir.fstatat_bytes(path_bytes(name), std.os.AT_SYMLINK_NOFOLLOW)?)
 }
 
 priv fn hidden_spelling(root: str, relative: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -75,14 +75,14 @@ priv fn hidden_spelling(root: str, relative: str) -> bool needs { std.sys.Fs } f
         if filtered(part) { return true }
         let lower = std.text.ascii_lower_str(part)
         if filtered(lower) {
-            let reserved = std.sys.Fs.stat(disk_join(parent, lower)) catch {
+            let reserved = path_stat(disk_join(parent, lower)) catch {
                 std.sys.IoError { kind: .NotFound, .. } => {
                     parent = disk_join(parent, part)
                     continue
                 },
                 err => fail err,
             }
-            if reserved.file_id() == std.sys.Fs.stat(disk_join(parent, part))?.file_id() { return true }
+            if reserved.file_id() == path_stat(disk_join(parent, part))?.file_id() { return true }
         }
         parent = disk_join(parent, part)
     }
@@ -100,12 +100,12 @@ priv fn hidden_entry(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc }
     canonical.file_id() == candidate.file_id()
 }
 
-priv fn hidden_ids(dir: std.os.DirFd, entries: Vec<std.sys.DirEntry>) -> Vec<std.sys.FileId>
+priv fn hidden_ids(dir: std.os.DirFd, entries: Vec<str>) -> Vec<std.sys.FileId>
     needs { std.os.Libc } fails { std.os.Errno } {
     let ids: Vec<std.sys.FileId> = []
-    for entry in entries {
-        if !hidden_entry(dir, entry.name) { continue }
-        let meta = entry_meta(dir, entry.name)?
+    for name in entries {
+        if !hidden_entry(dir, name) { continue }
+        let meta = entry_meta(dir, name)?
         if meta.file_id() is .Some(id) { ids.push(id) }
     }
     ids
@@ -115,7 +115,7 @@ priv fn hidden_alias(dir: std.os.DirFd, name: str, meta: std.sys.Stat) -> bool
     needs { std.os.Libc } fails { std.os.Errno } {
     let .Some(id) = meta.file_id() else { fail std.os.Errno { code: std.os.EINVAL } }
     if std.os.target() is .Windows || meta.nlink != 1 || !std.text.is_ascii(name) || filtered(std.text.ascii_lower_str(name)) {
-        let hidden = hidden_ids(dir, dir.list_dir()?)?
+        let hidden = hidden_ids(dir, directory_names(dir)?)?
         return hidden.contains(id)
     }
     false
@@ -126,7 +126,7 @@ priv fn open_child(dir: std.os.DirFd, name: str, directory: bool) -> std.os.Fd
     if name.is_empty() || name == "." || name == ".." || filtered(name) { fail std.os.Errno { code: std.os.ENOENT } }
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     if directory { flags = flags | std.os.o_directory() }
-    let fd = dir.open_at_bytes(name, flags, 0)?
+    let fd = dir.open_at_bytes(path_bytes(name), flags, 0)?
     errdefer std.os.close_quiet(move fd)
     let meta = std.sys.stat_meta(fd.fstat()?)
     if hidden_alias(dir, name, meta)? { fail std.os.Errno { code: std.os.ENOENT } }
@@ -169,7 +169,7 @@ priv fn open_checked(c: Config, root: str, disk: str, expected: std.sys.Stat) ->
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if !within_root(root, disk) { fail std.sys.io(.NotFound, disk) }
     let .Some(root_id) = (if c.root_id.is_some() { c.root_id } else { std.sys.Fs.stat(root)?.file_id() }) else { fail std.sys.io(.Invalid, root) }
-    let fd = if std.sys.allows_native_watch() {
+    let fd = if c.native_root || std.sys.allows_native_watch() {
         try {
             open_beneath(root, root_id, disk, expected.kind is .Dir)?
         } catch {
@@ -184,8 +184,8 @@ priv fn open_checked(c: Config, root: str, disk: str, expected: std.sys.Stat) ->
     if stat.kind != expected.kind || stat.file_id() != expected.file_id() {
         fail std.sys.io(.Invalid, disk)
     }
-    if std.sys.Fs.resolve(disk)? != disk { fail std.sys.io(.Invalid, disk) }
-    let current = std.sys.Fs.stat(disk)?
+    if resolved_path(disk)? != disk { fail std.sys.io(.Invalid, disk) }
+    let current = path_stat(disk)?
     if current.file_id() != stat.file_id() {
         if private_input(c, current)? { fail std.sys.io(.NotFound, disk) }
         fail std.sys.io(.Invalid, disk)
@@ -201,16 +201,16 @@ priv struct FileEntry {
 
 priv fn link_source(c: Config, root: str, path: str, link: std.sys.Stat, target: std.sys.Stat) -> Option<PageSource>
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    let resolved = std.sys.Fs.resolve(path)?
+    let resolved = resolved_path(path)?
     if !within_root(root, resolved) || !(target.kind is .File | .Dir) { return .None }
     let flavor = std.path.host_flavor()
     if hidden_spelling(root, std.path.relative_in(flavor, root, resolved))? { return .None }
-    if link.file_id().is_none() || std.sys.Fs.stat(path)?.file_id() != link.file_id() {
+    if link.file_id().is_none() || path_stat(path)?.file_id() != link.file_id() {
         fail std.sys.io(.Invalid, path)
     }
-    let meta = if std.sys.allows_native_watch() && resolved != root {
+    let meta = if (c.native_root || std.sys.allows_native_watch()) && resolved != root {
         let parent = std.path.parent_in(flavor, resolved) ?? fail std.sys.io(.Invalid, path)
-        let fd = open_checked(c, root, parent, std.sys.Fs.stat(parent)?)?
+        let fd = open_checked(c, root, parent, path_stat(parent)?)?
         let dir = std.os.DirFd.from_raw(std.os.into_raw(move fd))
         defer std.os.DirFd.close_quiet(move dir)
         let name = disk_name(resolved)
@@ -222,7 +222,7 @@ priv fn link_source(c: Config, root: str, path: str, link: std.sys.Stat, target:
             std.os.Errno { code } => fail std.sys.io_of(code, resolved),
         }
     } else {
-        std.sys.Fs.stat(resolved)?
+        path_stat(resolved)?
     }
     if target.file_id().is_none() || meta.file_id() != target.file_id() || meta.kind != target.kind {
         fail std.sys.io(.Invalid, path)
@@ -238,7 +238,7 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
         for entry in std.sys.Fs.list(disk)? {
             if filtered(entry.name) { continue }
             let path = disk_join(disk, entry.name)
-            let stat = std.sys.Fs.stat(path)?
+            let stat = path_stat(path)?
             let file = FileEntry { name: entry.name.clone(), stat }
             if stat.kind is .Symlink {
                 let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
@@ -253,26 +253,26 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
     }
     let dir = std.os.DirFd.from_raw(std.os.into_raw(move fd))
     defer std.os.DirFd.close_quiet(move dir)
-    let entries = dir.list_dir() catch {
+    let entries = directory_names(dir) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, disk),
     }
     let hidden = hidden_ids(dir, entries) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, disk),
     }
-    for entry in entries {
-        if filtered(entry.name) { continue }
-        let stat = entry_meta(dir, entry.name) catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, disk_join(disk, entry.name)),
+    for name in entries {
+        if filtered(name) { continue }
+        let stat = entry_meta(dir, name) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, disk_join(disk, name)),
         }
         let .Some(id) = stat.file_id() else { continue }
         if hidden.contains(id) { continue }
-        let file = FileEntry { name: entry.name.clone(), stat }
+        let file = FileEntry { name: name.clone(), stat }
         if stat.kind is .Symlink {
-            let path = disk_join(disk, entry.name)
-            let target = dir.fstatat(entry.name, 0) catch {
+            let path = disk_join(disk, name)
+            let target = dir.fstatat_bytes(path_bytes(name), 0) catch {
                 std.os.Errno { code } => {
                     if code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.ELOOP {
-                        let current = entry_meta(dir, entry.name) catch {
+                        let current = entry_meta(dir, name) catch {
                             std.os.Errno { code: cause } => fail std.sys.io_of(cause, path),
                         }
                         if current.file_id() == .Some(id) { continue }
@@ -288,7 +288,7 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
 }
 
 priv fn access_diagnostic(operation: str, path: str, kind: std.sys.IoKind) -> str {
-    "[WARNING] >>> unable to $operation ${std.text.fmt_quoted(path)}: ${kind.message()}"
+    "[WARNING] >>> unable to $operation ${std.text.fmt_quoted(escape_controls(path))}: ${kind.message()}"
 }
 
 priv fn access_failure(operation: str, path: str, kind: std.sys.IoKind) -> Reply

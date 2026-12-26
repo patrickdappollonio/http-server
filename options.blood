@@ -4,6 +4,7 @@ pub const VERSION: str = "development"
 
 pub struct Config {
     private_inputs: Vec<PrivateInput> = [],
+    native_root: bool = false,
     root_id: Option<std.sys.FileId> = .None,
     pub port: u64 = 5000,
     pub path: str = "./",

@@ -107,15 +107,17 @@ test "directory listings and readmes stay within the served tree" {
     }
 }
 
-test "terminal columns respect tabs and newlines in filenames" {
+test "terminal columns escape controls and distinguish literal percent escapes" {
     provide { std.sys.MemFs, std.os.Libc } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("site/left\tright", "")?
         std.sys.write_text("site/new\nline", "")?
+        std.sys.write_text("site/new%0Aline", "")?
         let page = render_page(Config { timezone: "UTC" }, "/", "site", "terminal", false)
-        assert page.body.contains("\nType  Name  Size   Modified\n")
-        assert page.body.contains("\nFILE  left  right  0  ")
-        assert page.body.contains("\nFILE  new\nline  0  ")
+        assert page.body.contains("\nType  Name          Size  Modified\n")
+        assert page.body.contains("\nFILE  left%09right  0     ")
+        assert page.body.contains("\nFILE  new%0Aline    0     ")
+        assert page.body.contains("\nFILE  new%250Aline  0     ")
     }
 }
 

@@ -1,0 +1,122 @@
+namespace fileserver
+
+// Unix paths cannot contain NUL, so it can mark a non-UTF-8 byte without
+// colliding with a literal replacement character or an escaped URL.
+priv fn path_key(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(path) { return path }
+    let key = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len {
+        let width = std.bytes.utf8_step(bytes, i) ?? 0
+        if width == 0 {
+            key.push_byte(0)
+            key.push_byte(std.enc.hex_digit_upper(bytes[i].to_u64() >> 4))
+            key.push_byte(std.enc.hex_digit_upper(bytes[i].to_u64()))
+            i += 1
+        } else {
+            key.push_bytes(bytes[i..i + width])
+            i += width
+        }
+    }
+    key.into_str_lossy()
+}
+
+priv fn path_bytes(key: str) -> Vec<u8> {
+    if !key.contains("\0") { return std.bytes.of_str(key) }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < key.len() {
+        if key.byte(i) == 0 && i + 2 < key.len() {
+            let hi = std.enc.hex_nibble(key.byte(i + 1)) ?? 0
+            let lo = std.enc.hex_nibble(key.byte(i + 2)) ?? 0
+            if hi >= 8 {
+                bytes.push((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(key.byte(i))
+        i += 1
+    }
+    bytes
+}
+
+priv fn display_path(key: str) -> str {
+    if !key.contains("\0") { return key.clone() }
+    std.text.from_utf8_lossy(path_bytes(key))
+}
+
+priv fn escape_controls(key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in path_bytes(key) {
+        if b < 32 || b == 127 {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64()))
+        } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn path_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.contains("\0") { return std.sys.Fs.stat(path)? }
+    std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path_bytes(path)))?
+}
+
+priv shareable extern service UnixLink {
+    @target(os: "linux", os: "macos") fn read(path: std.ffi.CStr, mut buffer: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+}
+
+priv fn link_target(path: str) -> str needs { UnixLink } fails { std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_bytes(path_bytes(path)) ?? fail std.sys.io(.Invalid, path)
+        let size: u64 = 256
+        while size <= 1_048_576 {
+            let buffer = std.bytes.Bytes.zeroed(size)
+            let slice = buffer.slice_mut(0, size)
+            let n = UnixLink.read(name, mut slice) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail std.sys.io_of(code, path)
+                },
+            }
+            if n.to_u64() < size { return path_key(buffer.view_range(0, n.to_u64())) }
+            size *= 2
+        }
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+priv layer NativeLinks: std.sys.Fs needs { std.sys.Fs, UnixLink } {
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if std.os.target() is .Windows { return std.sys.Fs.read_link(path)? }
+        link_target(path)?
+    }
+    ..
+}
+
+priv fn resolved_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !path.contains("\0") {
+        match try std.sys.Fs.resolve(path) {
+            .Ok(resolved) => return resolved,
+            .Err(err) => if !(err.kind is .Invalid) || std.os.target() is .Windows { fail err },
+        }
+    }
+    let walk = std.path.resolve_start("/", path)
+    while std.path.resolve_next(mut walk) is .Some(candidate) {
+        if path_stat(candidate)?.kind is .Symlink {
+            std.path.resolve_link(mut walk, std.sys.Fs.read_link(candidate)?, path)?
+        }
+    }
+    std.path.resolve_finish(walk)
+}
+
+priv fn directory_names(dir: std.os.DirFd) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let names: Vec<str> = []
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    while cursor.next(dir, mut buffer, 32768)? is .Some(entry) {
+        names.push(path_key(buffer.view_range(entry.name_off, entry.name_off + entry.name_len)))
+    }
+    names
+}

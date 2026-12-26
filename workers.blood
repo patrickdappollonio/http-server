@@ -84,7 +84,7 @@ priv fn prepare_response(c: Config, rules: Vec<Rule>, r: Request, mut response: 
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     let reply = route(c, rules, r, mut response.files)
     if reply.status == 500 { log_line("[ERROR] prepare response: HTTP 500 before sending headers") }
-    response.summary = "${r.method} \"${r.path}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
+    response.summary = "${r.method} \"${escape_controls(r.path)}${log_query(r.query)}\" -- ${r.proto} ${reply.status} ${status_text(reply.status)}"
     prepare_reply(mut response, r, move reply)
 }
 

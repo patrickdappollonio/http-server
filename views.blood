@@ -4,6 +4,7 @@ pub struct Page {
     pub status: u64,
     pub content_type: str,
     pub body: str,
+    raw_body: Option<Vec<u8>> = .None,
     diagnostic: str = "",
 }
 
@@ -98,13 +99,13 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
         files.push(ListingEntry {
             markdown,
             name: entry.name.clone(),
-            sort_key: std.text.lower(entry.name),
+            sort_key: std.text.lower(display_path(entry.name)),
             directory: meta.kind is .Dir,
             size: meta.len,
             modified: meta.modified,
         })
     }
-    let current = std.sys.Fs.stat(disk) catch {
+    let current = path_stat(disk) catch {
         std.sys.IoError { kind, .. } => return .Err(page_io_failure("check directory", disk, kind)),
     }
     if current.file_id() != stat.file_id() { return .Err(page_io_failure("check directory", disk, .Invalid)) }

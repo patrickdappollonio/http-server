@@ -70,7 +70,7 @@ priv fn disk_file(c: Config, r: Request, disk: str, requested: str, expected: st
     let reply = file_plan(r, media_type(name, sample.view_of()), stat.len, stat.modified)
     if status != 0 { reply.status = status }
     if force_download(c, stat, requested, name) {
-        reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(name)}\r\n")
+        reply.headers.push("Content-Disposition: attachment; filename=${std.text.fmt_quoted(escape_controls(name))}\r\n")
     }
     if c.disable_etag || reply.sections.is_empty() || reply.status < 200 || reply.status >= 300 { return reply }
     if should_compress(c, r, reply) {
