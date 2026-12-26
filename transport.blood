@@ -10,17 +10,30 @@ priv linear struct Client {
     pending: bool = false
     body_sent: u64 = 0
     registered: bool = true
-    busy: bool = false
+}
+
+priv const MAX_WAITING: u64 = 32768
+priv const MAX_QUEUED_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_BUFFERED_BYTES: u64 = 128 * 1024 * 1024
+
+priv struct Waiting {
+    token: u64
+    request: Option<Request>
+    bytes: u64
 }
 
 priv linear struct Clients {
     peers: Vec<Client>
     indices: Map<u64, u64>
     busy: u64 = 0
+    waiting: std.VecDeque<Waiting> = std.VecDeque.new()
+    queued_bytes: u64 = 0
+    buffered_bytes: u64 = 0
     rejection: u64 = 0
 }
 
 priv fn add_client(mut clients: Clients, move client: Client) {
+    clients.buffered_bytes += client.response.tx.cap()
     clients.indices.insert(client.token.raw, clients.peers.len_linear())
     clients.peers.push_linear(move client)
 }
@@ -28,6 +41,7 @@ priv fn add_client(mut clients: Clients, move client: Client) {
 priv fn take_client(mut clients: Clients, token: u64) -> Client fails { NotFound } {
     let i = clients.indices.get(token)?
     let client = clients.peers.swap_remove(i)?
+    clients.buffered_bytes -= client.response.tx.cap()
     let _ = clients.indices.remove(token)
     if i < clients.peers.len_linear() {
         clients.indices.insert(clients.peers.view_linear()[i].token.raw, i)
@@ -61,30 +75,31 @@ priv fn duration_text(ns: u64) -> str {
     "${ns / divisor}$rest$unit"
 }
 
-priv fn reject(mut client: Client, mut next: u64, status: u64, reason: str) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn reject(mut client: Client, mut next: u64, r: Request, status: u64, reason: str) needs { std.sys.Stdio, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= next {
         log_line("[WARNING] rejected request: $reason (HTTP $status)")
         next = now + 1_000_000_000
     }
+    client.pending = false
     client.response.close = true
     let reply = if status == 405 { message(405, "405 method not allowed") }
         else { message(status, "$status ${status_text(status)}") }
-    prepare_reply(mut client.response, Request {}, move reply)
+    prepare_reply(mut client.response, r, move reply)
 }
 
-priv fn submit(jobs: std.sync.Channel<Job>, mut client: Client, move request: Option<Request>)
+priv fn submit(jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client, move request: Option<Request>)
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
-    client.body_sent = client.response.size
     let job = Job {
         token: client.token.raw, request, cancelled: client.cancelled.share()
         response: std.mem.replace(mut client.response, transfer())
     }
     let rejected = match jobs.try_send(move job) {
-        .Ok(()) => { client.pending = true; return },
+        .Ok(()) => { clients.busy += 1; client.pending = true; return },
         .Err(.Closed { item }) => item,
         .Err(.Full { item }) => item,
     }
+    client.pending = false
     log_line("[ERROR] dispatch worker: unavailable after ${rejected.response.size} bytes")
     if rejected.request is .Some(r) {
         client.response.close = true
@@ -95,18 +110,30 @@ priv fn submit(jobs: std.sync.Channel<Job>, mut client: Client, move request: Op
     discard_job(move rejected)
 }
 
+priv fn schedule(jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client, move request: Option<Request>, bytes: u64)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    client.body_sent = client.response.size
+    if clients.busy < MAX_JOBS && clients.waiting.is_empty() {
+        submit(jobs, mut clients, mut client, move request)
+    } else {
+        clients.waiting.push_back(Waiting { token: client.token.raw, request, bytes })
+        clients.queued_bytes += bytes
+        client.pending = true
+    }
+}
+
 priv fn prepare_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let limits = http.ConnLimits { max_head: 1048576, max_headers: 16384 }
     match http.next_head(client.rx.view_of(), mut client.scan, limits) {
         .More => return,
         .Refused { status, .. } => {
-            if status == 501 { reject(mut client, mut clients.rejection, 405, "unsupported method") }
-            else { reject(mut client, mut clients.rejection, status.to_u64(), "invalid header") }
+            if status == 501 { reject(mut client, mut clients.rejection, Request {}, 405, "unsupported method") }
+            else { reject(mut client, mut clients.rejection, Request {}, status.to_u64(), "invalid header") }
         },
         .Whole { head, end } => {
             let .Some(r) = read_request(client.rx.view_of(), head) else {
-                reject(mut client, mut clients.rejection, 400, "invalid request target")
+                reject(mut client, mut clients.rejection, Request {}, 400, "invalid request target")
                 return
             }
             client.rx.consume(end)
@@ -115,12 +142,11 @@ priv fn prepare_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>
             client.response.started = std.sys.Clock.now()
             if r.path == "${c.prefix}_/health" {
                 prepare_response(c, rules, r, mut client.response)
-            } else if clients.busy >= MAX_JOBS {
-                reject(mut client, mut clients.rejection, 503, "worker queue full")
+            } else if clients.waiting.len() >= MAX_WAITING || clients.queued_bytes + end > MAX_QUEUED_BYTES ||
+                clients.buffered_bytes >= MAX_BUFFERED_BYTES {
+                reject(mut client, mut clients.rejection, r, 503, "worker queue full")
             } else {
-                client.busy = true
-                clients.busy += 1
-                submit(jobs, mut client, .Some(move r))
+                schedule(jobs, mut clients, mut client, .Some(move r), end)
             }
         },
     }
@@ -152,7 +178,7 @@ priv fn advance_client(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>,
         if client.response.current < client.response.sections.len() {
             client.response.sent = 0
             client.response.tx = std.bytes.Bytes.new()
-            submit(jobs, mut client, .None)
+            schedule(jobs, mut clients, mut client, .None, 0)
             return true
         }
         if !client.response.summary.is_empty() {
@@ -161,10 +187,6 @@ priv fn advance_client(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>,
         }
         if client.response.close || draining { return false }
         finish_transfer(std.mem.replace(mut client.response, transfer()))
-        if client.busy {
-            clients.busy -= 1
-            client.busy = false
-        }
     }
     if !client.rx.is_empty() { prepare_request(c, rules, jobs, mut clients, mut client) }
     true
@@ -172,7 +194,9 @@ priv fn advance_client(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>,
 
 priv fn arm_client(mut poller: std.sys.Poller, client: Client) -> bool needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
     let fd = client.socket.borrow()
-    let interest = if client.response.tx.is_empty() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    let interest = if client.pending && !(std.os.target() is .Windows) {
+        std.sys.Interest.of(.Readable).with(.Edge)
+    } else if client.response.tx.is_empty() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
     if client.registered {
         std.sys.Poll.modify_fd(mut poller, fd, client.token, interest) catch {
             std.sys.IoError { kind, .. } => {
@@ -198,7 +222,6 @@ priv fn retain_client(mut poller: std.sys.Poller, mut clients: Clients, move cli
         add_client(mut clients, move client)
     } else {
         if client.registered { std.sys.Poll.deregister_fd(mut poller, client.socket.borrow()) ?? () }
-        if client.busy && !client.pending { clients.busy -= 1 }
         close_client(move client)
     }
 }
@@ -208,10 +231,27 @@ priv fn handle_event(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, e
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let client = take_client(mut clients, event.token.raw) ?? return
     if client.pending {
-        if event.error {
-            log_line("[ERROR] pending transfer: socket error after ${client.body_sent} bytes")
+        let code = std.os.get_option(client.socket, std.os.SOL_SOCKET, std.os.SO_ERROR) catch {
+            std.os.Errno { code } => code,
+        }
+        if event.error || code != 0 {
+            let kind = if code == 0 { "poll error" } else { std.sys.io_of(code, "").kind.message() }
+            log_line("[ERROR] pending transfer: $kind after ${client.body_sent} bytes")
             retain_client(mut poller, mut clients, move client, false)
+        } else if !(std.os.target() is .Windows) {
+            add_client(mut clients, move client)
         } else {
+            if client.rx.len() < 1048576 {
+                let n = std.sys.Net.recv_upto(client.socket, mut client.rx, 16384) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 1,
+                    std.sys.IoError { kind, .. } => {
+                        log_line("[ERROR] pending transfer: ${kind.message()} after ${client.body_sent} bytes")
+                        retain_client(mut poller, mut clients, move client, false)
+                        return
+                    },
+                }
+                if n > 0 { add_client(mut clients, move client); return }
+            }
             std.sys.Poll.deregister_fd(mut poller, client.socket.borrow()) catch {
                 std.sys.IoError { kind, .. } => {
                     log_line("[ERROR] suspend client registration: ${kind.message()}")
@@ -228,16 +268,16 @@ priv fn handle_event(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>, e
     retain_client(mut poller, mut clients, move client, active)
 }
 
-priv fn receive_results(results: std.sync.Channel<Job>, mut poller: std.sys.Poller, mut clients: Clients)
+priv fn receive_results(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Job>, mut poller: std.sys.Poller, mut clients: Clients)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     loop {
         let result = match results.try_recv() {
             .Ok(result) => result,
             .Err(_) => break,
         }
+        clients.busy -= 1
         let client = take_client(mut clients, result.token) catch {
             NotFound {} => {
-                clients.busy -= 1
                 discard_job(move result)
                 continue
             },
@@ -246,6 +286,20 @@ priv fn receive_results(results: std.sync.Channel<Job>, mut poller: std.sys.Poll
         std.sync.Shared.release_atomic(move cancelled)
         finish_transfer(std.mem.replace(mut client.response, move response))
         client.pending = false
+        retain_client(mut poller, mut clients, move client, true)
+    }
+    while clients.busy < MAX_JOBS {
+        let .Some(item) = clients.waiting.pop_front() else { break }
+        clients.queued_bytes -= item.bytes
+        let client = take_client(mut clients, item.token) ?? continue
+        if clients.buffered_bytes >= MAX_BUFFERED_BYTES {
+            if item.request is .Some(r) {
+                reject(mut client, mut clients.rejection, r, 503, "response buffers full")
+                retain_client(mut poller, mut clients, move client, true)
+                continue
+            }
+        }
+        submit(jobs, mut clients, mut client, move item.request)
         retain_client(mut poller, mut clients, move client, true)
     }
 }
@@ -377,7 +431,7 @@ priv fn accept_connections(c: Config, rules: Vec<Rule>, signals: std.sys.SignalW
                 handle_event(c, rules, jobs, event, false, mut poller, mut clients)
             }
         }
-        receive_results(results, mut poller, mut clients)
+        receive_results(jobs, results, mut poller, mut clients)
     }
     for i in 0..listeners.len() {
         if backoff[i].retry != 0 { continue }
@@ -390,7 +444,7 @@ priv fn accept_connections(c: Config, rules: Vec<Rule>, signals: std.sys.SignalW
 priv const DRAIN_NS: u64 = 300_000_000_000
 
 priv fn run_loop(c: Config, rules: Vec<Rule>, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<Job>,
-    results: std.sync.Channel<Job>, mut poller: std.sys.Poller, mut deadline: u64)
+    results: std.sync.Channel<Job>, mut poller: std.sys.Poller, mut deadline: u64) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError } {
     let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
@@ -411,17 +465,11 @@ priv fn run_loop(c: Config, rules: Vec<Rule>, signals: std.sys.SignalWatcher, jo
         }
     }
     let events: Vec<std.sys.PollEvent> = []
-    let warned = false
+    let transfer_deadline = deadline - 50_000_000
     while !clients.peers.is_empty_linear() {
         let now = std.sys.Clock.now()
-        if !warned && now + 100_000_000 >= deadline {
-            std.sys.Stdio.eprintln("[WARNING] shutdown deadline approaching with ${clients.peers.len_linear()} unfinished transfers")
-            warned = true
-        }
-        if now >= deadline {
-            fail operation("drain ${clients.peers.len_linear()} unfinished transfers", .TimedOut)
-        }
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(50_000_000, deadline - now))) catch {
+        if now >= transfer_deadline { return clients.peers.len_linear() }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(50_000_000, transfer_deadline - now))) catch {
             std.sys.IoError { kind, .. } => fail operation("wait for transfers", kind),
         }
         for event in events {
@@ -429,6 +477,7 @@ priv fn run_loop(c: Config, rules: Vec<Rule>, signals: std.sys.SignalWatcher, jo
                 handle_event(c, rules, jobs, event, true, mut poller, mut clients)
             }
         }
-        receive_results(results, mut poller, mut clients)
+        receive_results(jobs, results, mut poller, mut clients)
     }
+    0
 }

@@ -43,7 +43,10 @@ priv layer QueuedOutput(sink: std.sync.Sink<LogEntry>, dropped: std.sync.Shared<
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
 }
 
-priv fn report_loss(lost: u64, failed: u64, cause: str) needs { std.sys.Stdio } {
+priv fn report_loss(lost: u64, failed: u64, cause: str, errors: u64, error_cause: str) needs { std.sys.Stdio } {
+    if errors != 0 {
+        std.sys.Stdio.write_out_no_sigpipe("http-server: dropped $errors log entries due to write stderr errors ($error_cause)\n") ?? ()
+    }
     if lost == 0 && failed == 0 { return }
     let reason = if failed == 0 { "" } else { ", $failed due to write stdout errors ($cause)" }
     std.sys.Stdio.write_err_bytes_no_sigpipe("http-server: dropped ${lost + failed} log entries$reason\n") ?? ()
@@ -60,10 +63,17 @@ priv fn write_logs(move writer: Writer) needs { std.sys.Stdio, std.sys.Clock } {
     let failed: u64 = 0
     let next: u64 = 0
     let cause = ""
+    let errors: u64 = 0
+    let error_cause = ""
     loop {
         let entry = writer.queue.recv() ?? break
         if entry.error {
-            std.sys.Stdio.write_err_bytes_no_sigpipe(entry.text) ?? ()
+            std.sys.Stdio.write_err_bytes_no_sigpipe(entry.text) catch {
+                std.sys.IoError { kind, .. } => {
+                    errors += 1
+                    error_cause = kind.message()
+                },
+            }
         } else {
             std.sys.Stdio.write_out_no_sigpipe(entry.text) catch {
                 std.sys.IoError { kind, .. } => {
@@ -75,14 +85,15 @@ priv fn write_logs(move writer: Writer) needs { std.sys.Stdio, std.sys.Clock } {
         let now = std.sys.Clock.now()
         if now >= next {
             let lost = writer.dropped.with { count => count.swap(0, .Relaxed) }
-            if lost != 0 || failed != 0 {
-                report_loss(lost, failed, cause)
+            if lost != 0 || failed != 0 || errors != 0 {
+                report_loss(lost, failed, cause, errors, error_cause)
                 failed = 0
+                errors = 0
                 next = now + 1_000_000_000
             }
         }
     }
-    report_loss(writer.dropped.with { count => count.load(.Relaxed) }, failed, cause)
+    report_loss(writer.dropped.with { count => count.load(.Relaxed) }, failed, cause, errors, error_cause)
 }
 
 priv fn await_thread(move thread: std.sys.Thread<()>, deadline: u64)
@@ -92,4 +103,16 @@ priv fn await_thread(move thread: std.sys.Thread<()>, deadline: u64)
         std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
     }
     std.sys.Thread.join(move thread)
+}
+
+priv fn warn_unfinished(count: u64, deadline: u64, log: Log) needs { std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let message = "[WARNING] shutdown deadline reached with $count unfinished transfers\n"
+    match std.sys.Thread.spawn(move message, std.sys.Thread.Options {}, { move text =>
+        std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.write_out_no_sigpipe(text) ?? (),
+        }
+    }) {
+        .Ok(thread) => await_thread(move thread, deadline),
+        .Err(error) => enqueue(log.sink, log.dropped, error.arg, true),
+    }
 }

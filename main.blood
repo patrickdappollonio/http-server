@@ -44,10 +44,12 @@ priv fn launch() -> Result<(), str>
         if config.gzip { std.sys.Stdio.eprintln("${log_timestamp()} Gzip enabled for all requests") }
         log_line("Starting server...")
     }
-    serve(config, rules, log, signals, mut deadline) catch {
+    let unfinished = serve(config, rules, log, signals, mut deadline) catch {
         std.sys.IoError { kind, path } => return .Err(server_error(config.port, path, kind)),
     }
-    provide { QueuedOutput(log.sink, log.dropped) } { log_line("Server closed. Bye!") }
+    if unfinished == 0 {
+        provide { QueuedOutput(log.sink, log.dropped) } { log_line("Server closed. Bye!") }
+    }
     .Ok(())
 }
 

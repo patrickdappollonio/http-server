@@ -3,23 +3,24 @@ import http.client
 import os
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import time
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
-from lifecycle import DOWNLOAD_SIZE, SMALL_BODY, check_next_request, paused_download
+from lifecycle import DOWNLOAD_SIZE, PREFIX_SIZE, SMALL_BODY, check_next_request, paused_download
 from parity import NETWORK_TIMEOUT, PROCESS_TIMEOUT, environment, free_port, send_request, stop_server, wait_for_server
 
 
 @contextmanager
-def server(binary, root, *flags, output=None, child_setup=None):
+def server(binary, root, *flags, output=None, errors=None, child_setup=None):
     port = free_port()
     with tempfile.TemporaryFile(dir=root) as log:
         process = subprocess.Popen(
             [binary, "-d", "site", "-p", str(port), *flags], cwd=root, env=environment(root),
-            stdin=subprocess.DEVNULL, stdout=log if output is None else output, stderr=log,
+            stdin=subprocess.DEVNULL, stdout=log if output is None else output, stderr=log if errors is None else errors,
             start_new_session=True, preexec_fn=child_setup,
         )
         try:
@@ -29,6 +30,28 @@ def server(binary, root, *flags, output=None, child_setup=None):
             if process.stdout:
                 process.stdout.close()
             stop_server(process)
+
+
+def check_burst(binary, root):
+    with server(binary, root) as (_, port, _), ExitStack() as stack:
+        connections = []
+        for _ in range(384):
+            connection = stack.enter_context(closing(http.client.HTTPConnection("127.0.0.1", port, timeout=NETWORK_TIMEOUT)))
+            connection.request("GET", "/_/health")
+            assert connection.getresponse().read() == b"OK"
+            connections.append(connection)
+        for connection in connections:
+            connection.request("GET", "/small.txt")
+        for connection in connections:
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == SMALL_BODY, response.status
+    body = bytes(DOWNLOAD_SIZE)
+    with server(binary, root) as (_, port, _), ExitStack() as stack:
+        for _ in range(128):
+            stack.enter_context(paused_download(port, body))
+        check_next_request(port, "with paused downloads")
+        with paused_download(port, body) as (_, response):
+            assert response.read() == body[PREFIX_SIZE:]
 
 
 def check_logs(binary, root):
@@ -73,6 +96,11 @@ def check_log_pressure(binary, root):
             stop_server(process)
             log.seek(0)
             assert b"write stdout" in log.read()
+        with open("/dev/full", "wb") as full, server(binary, root, "--gzip", errors=full) as (process, port, log):
+            check_next_request(port, "when stderr failed")
+            stop_server(process)
+            log.seek(0)
+            assert b"dropped 1 log entries due to write stderr" in log.read()
 
 
 def check_backoff(binary, root):
@@ -110,17 +138,22 @@ def check_deadline(binary, root):
     with server(binary, root) as (process, port, log):
         with paused_download(port, bytes(DOWNLOAD_SIZE)):
             process.terminate()
-            assert process.wait(timeout=PROCESS_TIMEOUT) == 1
+            assert process.wait(timeout=PROCESS_TIMEOUT) == 0
         log.seek(0)
         out = log.read()
         assert b"1 unfinished transfers" in out and b"Server closed" not in out, out
-    with server(binary, root, output=subprocess.PIPE) as (process, port, _):
-        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=NETWORK_TIMEOUT)) as connection:
-            for _ in range(128):
-                connection.request("GET", "/_/health?q=" + "a" * 1024)
-                assert connection.getresponse().read() == b"OK"
-        process.terminate()
-        assert process.wait(timeout=PROCESS_TIMEOUT) == 1
+    for paused in (False, True):
+        with server(binary, root, output=subprocess.PIPE) as (process, port, log):
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=NETWORK_TIMEOUT)) as connection:
+                for _ in range(128):
+                    connection.request("GET", "/_/health?q=" + "a" * 1024)
+                    assert connection.getresponse().read() == b"OK"
+            with paused_download(port, bytes(DOWNLOAD_SIZE)) if paused else nullcontext():
+                process.terminate()
+                assert process.wait(timeout=PROCESS_TIMEOUT) == 1
+            if paused:
+                log.seek(0)
+                assert b"1 unfinished transfers" in log.read()
 
 
 def wait_until_open(process, path):
@@ -160,6 +193,17 @@ def check_compression(binary, root):
         with socket.create_connection(("127.0.0.1", port), timeout=NETWORK_TIMEOUT) as client:
             client.sendall(request)
             wait_until_open(process, path)
+            client.sendall(b"GET /small.txt HTTP/1.1\r\nHost: fixture.test\r\n\r\n")
+            check_next_request(port, "with a pipelined request")
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        deadline = time.monotonic() + 0.15
+        while any(fd.resolve() == path for fd in Path(f"/proc/{process.pid}/fd").iterdir()):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("compression continued after a pipelined client reset")
+            time.sleep(0.001)
+        with socket.create_connection(("127.0.0.1", port), timeout=NETWORK_TIMEOUT) as client:
+            client.sendall(request)
+            wait_until_open(process, path)
             check_next_request(port, "before an incomplete read")
             path.write_bytes(b"")
             with http.client.HTTPResponse(client) as response:
@@ -169,7 +213,9 @@ def check_compression(binary, root):
         check_next_request(port, "after an incomplete read")
         stop_server(process)
         log.seek(0)
-        assert b"prepare response: HTTP 500" in log.read()
+        out = log.read()
+        assert b"prepare response: HTTP 500" in out
+        assert re.search(rb"pending transfer: .*reset.* after 0 bytes", out, re.I), out
 
 
 def main():
@@ -185,7 +231,7 @@ def main():
         (root / "site/large.bin").write_bytes(bytes(DOWNLOAD_SIZE))
         if args.short_drain_binary:
             check_deadline(args.short_drain_binary.resolve(), root)
-        for check in (check_logs, check_log_pressure, check_compression, check_backoff):
+        for check in (check_burst, check_logs, check_log_pressure, check_compression, check_backoff):
             try:
                 check(args.binary.resolve(), root)
             except (AssertionError, RuntimeError, OSError, http.client.HTTPException) as error:

@@ -177,9 +177,9 @@ priv fn start_workers(c: Config, rules: Vec<Rule>, log: Log, wake: std.sys.Waker
     }
 }
 
-priv fn serve(c: Config, rules: Vec<Rule>, log: Log, signals: std.sys.SignalWatcher, mut deadline: u64)
+priv fn serve(c: Config, rules: Vec<Rule>, log: Log, signals: std.sys.SignalWatcher, mut deadline: u64) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Random,
-        std.sys.Process, std.sys.Threads, std.os.Libc } fails { std.sys.IoError } {
+        std.sys.Process, std.sys.Threads, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { kind, .. } => fail operation("open poller", kind),
     }
@@ -200,7 +200,11 @@ priv fn serve(c: Config, rules: Vec<Rule>, log: Log, signals: std.sys.SignalWatc
         for thread in move workers { await_thread(move thread, deadline) }
     }
     start_workers(c, rules, log, wake, jobs, results, mut workers)?
-    provide { QueuedOutput(log.sink, log.dropped) } {
+    let unfinished = provide { QueuedOutput(log.sink, log.dropped) } {
         run_loop(c, rules, signals, jobs, results, mut poller, mut deadline)?
     }
+    if unfinished != 0 {
+        warn_unfinished(unfinished, deadline, log)
+    }
+    unfinished
 }

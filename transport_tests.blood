@@ -155,15 +155,58 @@ test "the health route and queued pipeline stay independent of a full pool" {
     provide { std.sys.Host, FakeSocket, std.os.Libc } {
         let jobs = std.sync.Channel.new<Job>(1)
         defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
-        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new(), busy: MAX_JOBS }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new(), queued_bytes: MAX_QUEUED_BYTES }
         let client = fake_client(10)
         defer close_client(move client)
-        client.rx.push_str("GET /_/health HTTP/1.1\r\nHost: test\r\n\r\nGET /file HTTP/1.1\r\nHost: test\r\n\r\n")
+        client.rx.push_str("GET /_/health HTTP/1.1\r\nHost: test\r\n\r\nHEAD /file HTTP/1.0\r\nHost: test\r\n\r\n")
         prepare_request(Config {}, [], jobs, mut clients, mut client)
         assert (client.response.tx.to_str() ?? "").ends_with("\r\n\r\nOK")
         assert advance_client(Config {}, [], jobs, mut clients, mut client, false)
-        assert (client.response.tx.to_str() ?? "").starts_with("HTTP/1.1 503 ")
+        assert (client.response.tx.to_str() ?? "").starts_with("HTTP/1.0 503 ")
+        assert (client.response.tx.to_str() ?? "").ends_with("\r\n\r\n")
         let Clients { peers, .. } = move clients
         for peer in move peers { close_client(move peer) }
+    }
+}
+
+test "queued file requests run in order as workers finish before clients read their responses" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, FakeSocket, std.sys.Poll.Test, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let jobs = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let results = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move results) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for client in move peers { close_client(move client) }
+        }
+        for id in 10..(MAX_JOBS + 14) {
+            std.sys.Poll.register(mut poller, id.to_i32(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+            let client = fake_client(id)
+            client.rx.push_str("GET /file HTTP/1.1\r\nHost: test\r\n\r\n")
+            prepare_request(Config {}, [], jobs, mut clients, mut client)
+            assert client.pending && client.response.tx.is_empty()
+            add_client(mut clients, move client)
+        }
+        close_client(take_client(mut clients, MAX_JOBS + 11)?)
+        for id in 10..(MAX_JOBS + 14) {
+            if id == MAX_JOBS + 11 { continue }
+            let job = match jobs.try_recv() {
+                .Ok(job) => job,
+                .Err(_) => fail NotFound {},
+            }
+            assert job.token == id
+            job.response.tx.push_str("waiting for reader")
+            match results.try_send(move job) {
+                .Ok(()) => (),
+                .Err(.Full { item }) => { discard_job(move item); fail NotFound {} },
+                .Err(.Closed { item }) => { discard_job(move item); fail NotFound {} },
+            }
+            receive_results(jobs, results, mut poller, mut clients)
+        }
+        assert clients.queued_bytes == 0 && clients.busy == 0
+        assert clients.peers.len_linear() == MAX_JOBS + 3
     }
 }
