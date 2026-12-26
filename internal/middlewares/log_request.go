@@ -87,11 +87,6 @@ type tokenNode struct {
 	longest        int32 // length of the longest token that ends here, 0 for none
 }
 
-// Any reports whether the request carries a token.
-func (t *Tokens) Any() bool {
-	return len(t.values) > 0
-}
-
 // In reports whether text holds one of the tokens, encoded or not.
 func (t *Tokens) In(text string) bool {
 	return len(t.spans(text)) > 0
@@ -119,7 +114,7 @@ func (t *Tokens) HideIn(rawURL string) string {
 
 // spans returns the parts of text that are a token, encoded or not.
 func (t *Tokens) spans(text string) []span {
-	if !t.Any() {
+	if len(t.values) == 0 {
 		return nil
 	}
 	if t.nodes == nil {

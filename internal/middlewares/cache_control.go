@@ -3,6 +3,7 @@ package middlewares
 import (
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // PrivateCache is a middleware that lets only the visitor's own browser keep a
@@ -51,7 +52,7 @@ func NoStoreTokenRedirects(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(&tokenRedirectWriter{
 			ResponseWriter: w,
-			requestToken:   RequestTokens(r).Any() || len(tokenParamSpans(r.URL.RequestURI())) > 0,
+			requestToken:   strings.TrimSpace(bearerToken(r)) != "" || len(tokenParamSpans(r.URL.RequestURI())) > 0,
 		}, r)
 	})
 }

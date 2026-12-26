@@ -1,6 +1,8 @@
 package middlewares
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -26,8 +28,8 @@ func signMethod(signingKey []byte) func(*jwt.Token) (interface{}, error) {
 // TokenParam is the query parameter a request can carry its JWT token in.
 const TokenParam = "token"
 
-// RequestTokens returns every JWT token r carries: the one in its
-// Authorization header and the value of each of its token parameters.
+// RequestTokens returns every JWT token r carries: the values with the shape
+// of a signed token in its Authorization header and in its token parameters.
 func RequestTokens(r *http.Request) *Tokens {
 	candidates := []string{bearerToken(r)}
 
@@ -45,12 +47,35 @@ func RequestTokens(r *http.Request) *Tokens {
 
 	tokens := &Tokens{}
 	for _, token := range candidates {
-		if token = strings.TrimSpace(token); token != "" {
+		if token = strings.TrimSpace(token); hasTokenShape(token) {
 			tokens.values = append(tokens.values, token)
 		}
 	}
 
 	return tokens
+}
+
+// hasTokenShape reports whether value has the shape of a signed JWT token:
+// three base64url parts joined by dots, the first a JSON object with an "alg".
+func hasTokenShape(value string) bool {
+	parts := strings.SplitN(value, ".", 4)
+	if len(parts) != 3 {
+		return false
+	}
+
+	var header map[string]any
+	for i, part := range parts {
+		decoded, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil {
+			return false
+		}
+		if i == 0 && json.Unmarshal(decoded, &header) != nil {
+			return false
+		}
+	}
+
+	alg, _ := header["alg"].(string)
+	return alg != ""
 }
 
 // bearerToken returns the JWT token in the Authorization header of r.
