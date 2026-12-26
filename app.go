@@ -393,14 +393,28 @@ func closestSetting(name string, known []string) string {
 	// Names are written with dashes, and underscores are an easy mistake
 	name = strings.ReplaceAll(name, "_", "-")
 
-	best, bestDistance := "", 3
+	best, bestDistance := "", 0
 	for _, candidate := range known {
-		if d := editDistance(name, candidate); d < bestDistance {
+		d := editDistance(name, candidate)
+		if d <= allowedTypos(max(len(name), len(candidate))) && (best == "" || d < bestDistance) {
 			best, bestDistance = candidate, d
 		}
 	}
 
 	return best
+}
+
+// allowedTypos returns how many single character edits still make a name of
+// this length a likely misspelling, since most short words are close.
+func allowedTypos(length int) int {
+	switch {
+	case length < 5:
+		return 0
+	case length < 8:
+		return 1
+	default:
+		return 2
+	}
 }
 
 // editDistance returns the number of single character edits that turn a into b.
