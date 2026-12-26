@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/mdrendering"
@@ -73,12 +74,16 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 	// Find a file name among the available options that can be rendered
 	var foundFilename string
 	for _, f := range files {
-		for _, allowed := range allowedIndexFiles {
-			if f.Name() == allowed {
-				foundFilename = allowed
-				break
-			}
+		if !slices.Contains(allowedIndexFiles, f.Name()) {
+			continue
 		}
+
+		// f describes a link itself, not the folder it may lead to
+		if info, err := s.statPublic(filepath.Join(pathLocation, f.Name())); err == nil && info.IsDir() {
+			continue
+		}
+
+		foundFilename = f.Name()
 	}
 
 	// If we couldn't find one, we exit
