@@ -35,3 +35,36 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Moves "latest" and the major tag only for the highest stable version.
+  # Jobs run one at a time, in order, and none is dropped while queued, so
+  # overlapping releases cannot leave a shared tag on an older version. The
+  # decision uses the tags that exist when the job runs, not when it queued.
+  shared-tags:
+    name: Update shared image tags
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shared-image-tags
+      queue: max
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch current tags
+        run: git fetch --tags --force
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry: "ghcr.io"
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move shared tags
+        env:
+          IMAGE: ghcr.io/patrickdappollonio/docker-http-server
+          TAG: ${{ github.ref_name }}
+        run: |
+          for name in $(scripts/release-tags.sh "$TAG"); do
+            docker buildx imagetools create --tag "$IMAGE:$name" "$IMAGE:$TAG"
+          done
