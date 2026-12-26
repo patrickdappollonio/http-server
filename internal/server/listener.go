@@ -38,7 +38,7 @@ func (s *Server) ListenAndServe() error {
 	// Closed once the stop request is logged, so the farewell comes after it
 	stopLogged := make(chan struct{})
 
-	// Closed once the farewell is logged, the last line of a normal stop
+	// Closed once the farewell is logged, so a normal stop does not lose it
 	farewellLogged := make(chan struct{})
 
 	// Start the server asynchronously
