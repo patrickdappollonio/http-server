@@ -880,6 +880,14 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 	for i := range 9900 {
 		fmt.Fprintf(&manyTokens, "&token=%x", 0x10000+i)
 	}
+
+	// Values with the shape of a signed token, and a text that starts each of
+	// them over and over.
+	const signedStart = "eyJhbGciOiJIUzI1NiJ9.e30."
+	var manySigned strings.Builder
+	for i := range 9900 {
+		fmt.Fprintf(&manySigned, "&token=%s%x", signedStart, 0x10000+i)
+	}
 	rules := "/old?! /new temporary\n/go?! https://example.test/x temporary"
 
 	tests := []struct {
@@ -890,6 +898,9 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		{name: "file with a long parameter", target: "/a.txt?x=" + strings.Repeat("ab", 200_000) + manyTokens.String(), wantStatus: 401},
 		{name: "redirect on this site", target: "/old?x=1" + manyTokens.String(), wantStatus: 302},
 		{name: "redirect to another site", target: "/go?x=1" + manyTokens.String(), wantStatus: 302},
+		{name: "file with a long parameter and values shaped like signed tokens", target: "/a.txt?x=" + strings.Repeat(signedStart+"1", 15_000) + manySigned.String(), wantStatus: 401},
+		{name: "redirect on this site with values shaped like signed tokens", target: "/old?x=1" + manySigned.String(), wantStatus: 302},
+		{name: "redirect to another site with values shaped like signed tokens", target: "/go?x=1" + manySigned.String(), wantStatus: 302},
 	}
 
 	for _, tt := range tests {
