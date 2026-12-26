@@ -564,6 +564,145 @@ func TestRedirectLogHidesToken(t *testing.T) {
 	}
 }
 
+func TestRequestLogHidesToken(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	encoded := percentEncode(token)
+	partlyEncoded := percentEncode(token[:20]) + token[20:]
+	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
+	const passed = `: user: "alice"`
+
+	files := map[string]string{
+		"a.txt":                            "hello",
+		"docs/" + token + "/a.txt":         "hello",
+		"docs/" + partlyEncoded + "/a.txt": "hello",
+		"docs/x" + other + "y/a.txt":       "hello",
+		"docs/" + token + other + "/a.md":  "hello",
+	}
+
+	tests := []struct {
+		name        string
+		target      string
+		header      string
+		noJWT       bool
+		wantPassed  string // empty when no sign-in is logged
+		wantRequest string
+	}{
+		{
+			name:        "token copied into the path",
+			target:      "/docs/" + token + "/a.txt?token=" + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token copied into the path encoded",
+			target:      "/docs/" + encoded + "/a.txt?token=" + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token copied into the path encoded twice",
+			target:      "/docs/" + url.PathEscape(partlyEncoded) + "/a.txt?token=" + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token copied under another name",
+			target:      "/a.txt?session=" + token + "&token=" + token + "&x=1",
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?session=REDACTED&token=REDACTED&x=1" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token copied encoded inside a longer value",
+			target:      "/a.txt?session=x" + encoded + "y&token=" + token,
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?session=xREDACTEDy&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token of the Authorization header copied into the path and under another name",
+			target:      "/docs/" + token + "/a.txt?session=" + token,
+			header:      "Authorization: Bearer " + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "second token parameter copied into the path and under another name",
+			target:      "/docs/x" + other + "y/a.txt?token=" + token + "&%74oken=" + other + "&copy=" + other,
+			wantPassed:  `JWT auth passed for url "/docs/xREDACTEDy/a.txt"` + passed,
+			wantRequest: `GET "/docs/xREDACTEDy/a.txt?copy=REDACTED&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "tokens of the header and of a parameter side by side in the path",
+			target:      "/docs/" + token + other + "/a.md?token=" + other,
+			header:      "Authorization: Bearer " + token,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTEDREDACTED/a.md"` + passed,
+			wantRequest: `GET "/docs/REDACTEDREDACTED/a.md?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token parameter copied under another name without JWT",
+			target:      "/a.txt?token=pass%2Bword+1&b=pass%2Bword+1",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?b=REDACTED&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token in the token parameter only",
+			target:      "/a.txt?x=1&token=" + token + "&b=2",
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?b=2&token=REDACTED&x=1" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token in the Authorization header only",
+			target:      "/a.txt?x=1&tokens=2",
+			header:      "Authorization: Bearer " + token,
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?tokens=2&x=1" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "no token",
+			target:      "/docs/../a.txt?x=1&b=a%20b",
+			noJWT:       true,
+			wantRequest: `GET "/docs/../a.txt?b=a+b&x=1" -- HTTP/1.1 200 OK`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{JWTSigningKey: logEscapeKey}
+			if tt.noJWT {
+				s.JWTSigningKey = ""
+			}
+			site := startRouterSite(t, s, files)
+
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, tt.header)
+			}
+			site.get(t, tt.target, headers...)
+			site.Close()
+
+			var gotPassed, gotRequest string
+			for line := range strings.SplitSeq(site.log.String(), "\n") {
+				switch {
+				case strings.HasPrefix(line, "JWT auth passed"):
+					gotPassed = line
+				case strings.HasPrefix(line, "GET "):
+					gotRequest, _, _ = strings.Cut(line, " (served in ")
+				}
+			}
+			if gotPassed != tt.wantPassed {
+				t.Errorf("GET %s logged the sign-in as %q, want %q", tt.target, gotPassed, tt.wantPassed)
+			}
+			if gotRequest != tt.wantRequest {
+				t.Errorf("GET %s logged the request as %q, want %q", tt.target, gotRequest, tt.wantRequest)
+			}
+			for _, secret := range []string{token, other} {
+				if strings.Contains(site.log.String(), secret) {
+					t.Errorf("GET %s left a token in the log:\n%s", tt.target, site.log.String())
+				}
+			}
+		})
+	}
+}
+
 func TestCacheControlBehindLogin(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	const (
