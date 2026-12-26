@@ -67,6 +67,81 @@ func isInvisible(r rune) bool {
 		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
+// HoldsToken reports whether text holds one of tokens, encoded or not.
+func HoldsToken(text string, tokens []string) bool {
+	for _, token := range tokens {
+		if len(tokenSpans(text, token)) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// span is the part of a text from start up to end.
+type span struct{ start, end int }
+
+// tokenSpans returns the parts of text that are token, encoded or not.
+func tokenSpans(text, token string) []span {
+	if len(text) < len(token) {
+		return nil
+	}
+
+	var spans []span
+	for start := 0; ; {
+		i := strings.Index(text[start:], token)
+		if i < 0 {
+			break
+		}
+
+		start += i + len(token)
+		spans = append(spans, span{start - len(token), start})
+	}
+
+	decoded, positions := decodeFully(text)
+	for start := 0; ; {
+		i := strings.Index(decoded[start:], token)
+		if i < 0 {
+			break
+		}
+
+		start += i + len(token)
+		spans = append(spans, span{positions[start-len(token)], positions[start]})
+	}
+
+	return spans
+}
+
+// decodeFully undoes the query encoding of text however many times it was
+// applied. It also returns where in text each decoded byte starts, followed by
+// the length of text.
+func decodeFully(text string) (string, []int) {
+	decoded := make([]byte, 0, len(text))
+	positions := make([]int, 0, len(text)+1)
+
+	for i := range len(text) {
+		c := text[i]
+		if c == '+' {
+			c = ' '
+		}
+		decoded = append(decoded, c)
+		positions = append(positions, i)
+
+		// A decoded byte can complete another escape sequence.
+		for n := len(decoded) - 3; n >= 0 && decoded[n] == '%'; n = len(decoded) - 3 {
+			b, err := strconv.ParseUint(string(decoded[n+1:]), 16, 8)
+			if err != nil {
+				break
+			}
+
+			decoded = append(decoded[:n], byte(b))
+			positions = positions[:n+1]
+		}
+	}
+
+	return string(decoded), append(positions, len(text))
+}
+
 // LogRequest middleware
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

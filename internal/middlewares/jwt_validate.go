@@ -3,6 +3,7 @@ package middlewares
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,6 +23,34 @@ func signMethod(signingKey []byte) func(*jwt.Token) (interface{}, error) {
 	}
 }
 
+// TokenParam is the query parameter a request can carry its JWT token in.
+const TokenParam = "token"
+
+// RequestTokens returns the JWT tokens r carries, first the one it is
+// authenticated with.
+func RequestTokens(r *http.Request) []string {
+	var tokens []string
+	for _, token := range []string{
+		strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
+		r.URL.Query().Get(TokenParam),
+	} {
+		if token = strings.TrimSpace(token); token != "" {
+			tokens = append(tokens, token)
+		}
+	}
+
+	return tokens
+}
+
+// IsTokenParam reports whether pair, a "key=value" part of a raw query, is the
+// token parameter in any encoding.
+func IsTokenParam(pair string) bool {
+	key, _, _ := strings.Cut(pair, "=")
+	key, err := url.QueryUnescape(key)
+
+	return err == nil && key == TokenParam
+}
+
 // ValidateJWTHS256 validates a JWT token using the HS256 algorithm,
 // the token can be passed in the "Authorization" header or in the
 // "token" query parameter.
@@ -31,10 +60,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 			var claims jwt.MapClaims
 
 			// Get the token from the "Authorization" header or from the "token" query parameter
-			token := firstNonEmpty(
-				strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "),
-				r.URL.Query().Get("token"),
-			)
+			token := firstNonEmpty(RequestTokens(r)...)
 
 			// Check if the token is not empty
 			if token == "" {
