@@ -111,7 +111,7 @@ When using markdown, consider:
   * Links to files within the directory being printed are also supported
   * Images loaded from the directory in use are supported, as well as 3rd party images
 * **Limitations**
-  * Raw HTML within markdown files is left out by default, and each tag is replaced with `<!-- raw HTML omitted -->`. See [Raw HTML](#raw-html) to allow it
+  * Raw HTML within markdown files is left out by default, with `<!-- raw HTML omitted -->` in its place. See [Raw HTML](#raw-html) to allow it
   * Text inside a Mermaid diagram is not checked by `http-server`. See [Mermaid diagrams](#mermaid-diagrams)
   * Links and images whose address could run a script, such as `javascript:`, are kept without their address. This also applies to `file:` and `data:` addresses, except for embedded PNG, GIF, JPEG and WebP images
   * Code fences' syntax highlighting is not supported
