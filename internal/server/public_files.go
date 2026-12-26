@@ -199,12 +199,8 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 		return "", errNotPublic
 	}
 
-	info, err := s.checkPublic(os.Stat(location))
-	if err != nil {
+	if err := s.checkPublicFile(os.Stat(location)); err != nil {
 		return "", err
-	}
-	if info.IsDir() {
-		return "", errNotPublic
 	}
 
 	return location, nil
