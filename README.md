@@ -60,7 +60,11 @@ There are three ways to configure the container:
 
 A setting that cannot be used stops the server at startup with a message that says what is wrong, instead of being ignored. This covers values that don't fit the setting (such as a port that is not a number), names in the configuration file that are not settings, a setting written twice in the configuration file in different capitals, an empty item in a list, and a configuration file that cannot be read or parsed, has more than one YAML document, or is a link to a missing file.
 
-The command line only takes flags. A word that is not a flag stops the server, so the folder to serve is given with `--path`, and a true or false flag is written alone (`--gzip`) or with an equals sign (`--gzip=false`). A flag followed by another flag where its value goes also stops the server. To give a value that starts with a dash, join it to its flag with an equals sign, as in `--title=-draft-`.
+The command line only takes flags. A word that is not a flag stops the server, so the folder to serve is given with `--path`, and a true or false flag is written alone (`--gzip`) or with an equals sign (`--gzip=false`). A value that comes after a space and starts with a dash, plain or long (`–`, `—`), also stops the server, because it may be the next flag: join such a value to its flag with an equals sign, as in `--title=-draft-`. In a list such as `--force-download-extensions`, only the first item can start with a dash, so repeat the flag for any other item that does. A path given with `--path` or `-d` that is not a folder stops the server, even when another path is given as well, if it reads as a flag written with one dash (`-disable-etag`) or may hold a secret.
+
+A path, custom 404 page, custom stylesheet or path prefix that cannot be used is left out of the message when it may hold a secret, which is when it has an equals sign or contains `pass` or `jwt` in any letter case: a mistyped setting can put a password there. The message names the setting instead.
+
+When the configuration file is not valid YAML, the line in the message is where to start looking: the mistake is near it or further down.
 
 In the configuration file and in environment variables, true or false settings take `true`, `false`, `yes`, `no`, `on`, `off`, `1` and `0`.
 
