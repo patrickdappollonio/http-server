@@ -47,9 +47,13 @@ func (s *Server) Validate() error {
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
-		if _, err := os.Stat(s.CustomNotFoundPage); err != nil {
+		if _, err := s.resolveNotFoundPage(); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("custom not found file %q does not exist", s.CustomNotFoundPage)
+			}
+
+			if errors.Is(err, errNotPublic) {
+				return fmt.Errorf("custom not found file %q must be a regular file other than the configuration or redirections file", s.CustomNotFoundPage)
 			}
 
 			return fmt.Errorf("unable to process custom 404 page at %q: %w", s.CustomNotFoundPage, err)

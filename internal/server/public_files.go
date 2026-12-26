@@ -138,6 +138,34 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	return info, nil
 }
 
+// resolveNotFoundPage returns where the custom 404 page leads to, which may be
+// outside the served folder, or errNotPublic if it can't be shown to visitors.
+func (s *Server) resolveNotFoundPage() (string, error) {
+	page, err := filepath.Abs(s.CustomNotFoundPage)
+	if err != nil {
+		return "", fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
+	}
+
+	location, err := evalLinks(page)
+	if err != nil {
+		return "", err
+	}
+
+	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
+		return "", errNotPublic
+	}
+
+	info, err := s.checkPublic(os.Stat(location))
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errNotPublic
+	}
+
+	return location, nil
+}
+
 // isRegular returns true for files with stored content, unlike pipes and
 // devices. Go reports some of them on Windows, like cloud files, as irregular.
 func isRegular(info os.FileInfo) bool {

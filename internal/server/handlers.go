@@ -125,7 +125,11 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 		statusCode = http.StatusNotFound
 	}
 
-	f, err := os.Open(s.CustomNotFoundPage)
+	var f *os.File
+	location, err := s.resolveNotFoundPage()
+	if err == nil {
+		f, err = s.openChecked(location)
+	}
 	if err != nil {
 		s.printWarningf("unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
 		httpErrorf(http.StatusNotFound, w, "404 not found")
