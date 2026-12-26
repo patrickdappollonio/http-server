@@ -1388,7 +1388,6 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
 		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
 		{"an empty second document", "username: bobfake\npassword: hunter2-fake\n---\n"},
-		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n"},
 	}
 
 	for _, tt := range documents {
@@ -1397,6 +1396,26 @@ func settingsFileJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, file, "more than one YAML document")
 			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
+
+	// Text after the document that is not another document is a mistake of its own
+	trailing := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML at line"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML at line"},
+	}
+
+	for _, tt := range trailing {
+		t.Run("a file with "+tt.name+" stops startup as a file that cannot be parsed", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.want)
+			settingsExpectAbsent(t, out, "more than one", "bobfake", "hunter2-fake", "stray-fake")
 		})
 	}
 
