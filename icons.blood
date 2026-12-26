@@ -1,0 +1,37 @@
+namespace fileserver
+
+priv fn listing_icon(file: ListingEntry) -> str {
+    if file.directory { return "fas fa-folder" }
+    let name = file.name
+    if name == "LICENSE" { return "fas fa-certificate" }
+    if name == "go.mod" || name == "go.sum" { return "fab fa-golang" }
+    if name == ".gitignore" || name == ".gitconfig" { return "fab fa-git-alt" }
+    if name == "Makefile" || name == ".profile" { return "fas fa-terminal" }
+    if name == ".dockerignore" || name.starts_with("docker-compose") ||
+        name.starts_with("Dockerfile") || name.starts_with("dockerfile") {
+        return "fab fa-docker"
+    }
+    if name.starts_with("Pipfile") || name.starts_with("pipfile") { return "fab fa-python" }
+    let dot = std.text.rfind(name, ".") ?? { return "fas fa-file" }
+    match name[dot..name.len()] {
+        ".lock" => "fas fa-lock",
+        ".go" => "fab fa-golang",
+        ".md" => "fab fa-markdown",
+        ".conf" => "fas fa-gear",
+        ".sh" | ".env" | ".bash_history" | ".bash_profile" | ".bashrc" => "fas fa-terminal",
+        ".log" => "fas fa-file-lines",
+        ".aac" | ".aiff" | ".flac" | ".m4a" | ".mp3" | ".ogg" | ".wav" | ".wma" => "fas fa-file-audio",
+        ".c" | ".cpp" | ".cs" | ".css" | ".h" | ".html" | ".java" | ".json" |
+            ".php" | ".rb" | ".rs" | ".swift" | ".toml" | ".ts" | ".txt" | ".xml" |
+            ".yaml" | ".yml" => "fas fa-code",
+        ".bmp" | ".gif" | ".ico" | ".jpeg" | ".jpg" | ".png" | ".svg" | ".tif" |
+            ".tiff" => "fas fa-file-image",
+        ".avi" | ".flv" | ".mkv" | ".mov" | ".mp4" | ".mpeg" | ".mpg" | ".ogv" |
+            ".webm" | ".wmv" => "fas fa-file-video",
+        ".js" | ".jsx" => "fab fa-js-square",
+        ".py" => "fab fa-python",
+        ".eot" | ".otf" | ".ttf" | ".woff" | ".woff2" => "fas fa-font",
+        ".7z" | ".bz2" | ".gz" | ".rar" | ".tar" | ".zip" => "fas fa-file-zipper",
+        _ => "fas fa-file",
+    }
+}

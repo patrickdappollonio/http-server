@@ -1,0 +1,249 @@
+namespace fileserver
+
+priv fn named_media_type(name: str) -> str {
+    if name == "Dockerfile" { return "text/x-dockerfile" }
+    if name == "Gemfile" { return "text/plain" }
+    if name == "Makefile" { return "text/x-makefile" }
+    if name == "Pipfile" { return "text/plain" }
+    if name == "package.json" { return "application/json" }
+    if name == "package-lock.json" { return "application/json" }
+    if name == "yarn.lock" { return "text/plain" }
+    if name == "pom.xml" { return "application/xml" }
+    if name == "build.gradle" { return "text/x-gradle" }
+    if name == "requirements.txt" { return "text/plain" }
+    if name == "Cargo.toml" { return "text/plain" }
+    let pos = std.text.rfind(name, ".") ?? return ""
+    let extension = name[pos..name.len()].clone()
+    match extension {
+        ".aac" => "audio/aac",
+        ".aiff" | ".aif" => "audio/aiff",
+        ".flac" => "audio/flac",
+        ".m4a" => "audio/mp4",
+        ".mid" | ".midi" => "audio/midi",
+        ".mp3" => "audio/mpeg",
+        ".oga" => "audio/ogg",
+        ".opus" => "audio/ogg",
+        ".wav" => "audio/wav",
+        ".weba" => "audio/webm",
+        ".wma" => "audio/x-ms-wma",
+        ".adp" => "audio/adpcm",
+        ".amr" => "audio/amr",
+        ".kar" => "audio/midi",
+        ".mpga" => "audio/mpeg",
+        ".ra" => "audio/x-realaudio",
+        ".ram" => "audio/x-pn-realaudio",
+        ".s3m" => "audio/s3m",
+        ".xm" => "audio/xm",
+        ".3gp" | ".3gpp" => "video/3gpp",
+        ".3g2" | ".3gpp2" => "video/3gpp2",
+        ".avi" => "video/x-msvideo",
+        ".flv" => "video/x-flv",
+        ".mkv" => "video/x-matroska",
+        ".mp4" => "video/mp4",
+        ".mov" => "video/quicktime",
+        ".mpeg" => "video/mpeg",
+        ".ogv" => "video/ogg",
+        ".webm" => "video/webm",
+        ".ts" => "video/mp2t",
+        ".wmv" => "video/x-ms-wmv",
+        ".mj2" => "video/mj2",
+        ".mjp2" => "video/mj2",
+        ".f4v" => "video/x-f4v",
+        ".dvb" => "video/vnd.dvb.file",
+        ".dpg" => "application/vnd.dpgraph",
+        ".apng" => "image/apng",
+        ".avif" => "image/avif",
+        ".bmp" => "image/bmp",
+        ".gif" => "image/gif",
+        ".heic" => "image/heic",
+        ".heif" => "image/heif",
+        ".jpeg" | ".jpg" => "image/jpeg",
+        ".png" => "image/png",
+        ".raw" => "image/x-raw",
+        ".svg" => "image/svg+xml",
+        ".svgz" => "image/svg+xml",
+        ".tif" | ".tiff" => "image/tiff",
+        ".webp" => "image/webp",
+        ".jpe" => "image/jpeg",
+        ".jfif" => "image/jpeg",
+        ".jxr" => "image/jxr",
+        ".jng" => "image/x-jng",
+        ".dpx" => "image/dpx",
+        ".fits" => "image/fits",
+        ".heics" => "image/heic-sequence",
+        ".heifs" => "image/heif-sequence",
+        ".doc" => "application/msword",
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".odf" => "application/vnd.oasis.opendocument.formula",
+        ".pdf" => "application/pdf",
+        ".rtf" => "application/rtf",
+        ".txt" | ".ini" | ".env" | ".lock" | ".conf" | ".dockerfile" => "text/plain",
+        ".md" => "text/markdown",
+        ".tex" => "application/x-tex",
+        ".bib" => "application/x-bibtex",
+        ".docm" => "application/vnd.ms-word.document.macroenabled.12",
+        ".dot" => "application/msword",
+        ".dotm" => "application/vnd.ms-word.template.macroenabled.12",
+        ".dotx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        ".xml" => "application/xml",
+        ".xhtml" => "application/xhtml+xml",
+        ".xul" => "application/vnd.mozilla.xul+xml",
+        ".csv" => "text/csv",
+        ".json" => "application/json",
+        ".json5" => "application/json5",
+        ".markdown" => "text/markdown",
+        ".man" => "text/troff",
+        ".dtd" => "application/xml-dtd",
+        ".mml" => "text/mathml",
+        ".xlf" => "application/xliff+xml",
+        ".ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        ".xls" => "application/vnd.ms-excel",
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xltx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        ".odp" => "application/vnd.oasis.opendocument.presentation",
+        ".ppt" => "application/vnd.ms-powerpoint",
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pot" => "application/vnd.ms-powerpoint",
+        ".potm" => "application/vnd.ms-powerpoint.template.macroenabled.12",
+        ".potx" => "application/vnd.openxmlformats-officedocument.presentationml.template",
+        ".ppam" => "application/vnd.ms-powerpoint.addin.macroenabled.12",
+        ".ppd" => "application/vnd.cups-ppd",
+        ".c" => "text/x-csrc",
+        ".css" => "text/css",
+        ".cpp" => "text/x-c++src",
+        ".h" => "text/x-chdr",
+        ".hpp" => "text/x-c++hdr",
+        ".dart" => "application/dart",
+        ".go" => "text/x-go",
+        ".java" => "text/x-java-source",
+        ".kt" => "text/x-kotlin",
+        ".pl" => "application/x-perl",
+        ".py" => "text/x-python",
+        ".rb" => "application/x-ruby",
+        ".rs" => "text/rust",
+        ".scala" => "text/x-scala",
+        ".sh" => "application/x-sh",
+        ".swift" => "text/x-swift",
+        ".bash" => "application/x-shellscript",
+        ".bashrc" => "application/x-shellscript",
+        ".js" | ".mjs" => "text/javascript",
+        ".jsx" => "text/jsx",
+        ".tsx" => "text/tsx",
+        ".eot" => "application/vnd.ms-fontobject",
+        ".otf" => "font/otf",
+        ".ttf" => "font/ttf",
+        ".woff" => "font/woff",
+        ".woff2" => "font/woff2",
+        ".7z" => "application/x-7z-compressed",
+        ".arc" => "application/x-freearc",
+        ".bin" => "application/octet-stream",
+        ".bz" => "application/x-bzip",
+        ".bz2" => "application/x-bzip2",
+        ".gz" => "application/gzip",
+        ".rar" => "application/vnd.rar",
+        ".tar" => "application/x-tar",
+        ".xz" => "application/x-xz",
+        ".lz" => "application/x-lzip",
+        ".zip" => "application/zip",
+        ".z" => "application/x-compress",
+        ".zlib" => "application/x-zlib",
+        ".apk" => "application/vnd.android.package-archive",
+        ".xapk" => "application/vnd.android.package-archive",
+        ".aab" => "application/x-authorware-bin",
+        ".ipa" => "application/octet-stream",
+        ".crt" => "application/x-x509-ca-cert",
+        ".pem" => "application/x-pem-file",
+        ".p12" => "application/x-pkcs12",
+        ".pfx" => "application/x-pkcs12",
+        ".html" | ".htm" => "text/html",
+        ".ico" => "image/vnd.microsoft.icon",
+        ".ics" => "text/calendar",
+        ".scss" => "text/x-scss",
+        ".sass" => "text/x-sass",
+        ".less" => "text/css",
+        ".yaml" | ".yml" => "application/x-yaml",
+        ".log" => "text/plain",
+        ".xsd" => "application/xml",
+        ".xsl" => "application/xml",
+        ".xslt" => "application/xslt+xml",
+        ".srt" => "application/x-subrip",
+        ".sql" => "application/sql",
+        ".tgz" => "application/x-gzip",
+        ".wasm" => "application/wasm",
+        _ => "",
+    }
+}
+
+priv fn legacy_media_type(sample: [u8]) -> str {
+    let has_printable_ascii = false
+    for b in sample {
+        if b <= 0x08 || b == 0x0b || (b >= 0x0e && b <= 0x1a) || (b >= 0x1c && b <= 0x1f) {
+            return "application/octet-stream"
+        }
+        if b >= 0x21 && b <= 0x7e { has_printable_ascii = true }
+    }
+    let charset = detect_charset(sample)
+    if !charset.is_empty() { return "text/plain; charset=$charset" }
+    if has_printable_ascii { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn sniff_media_type(sample: [u8], options: std.mime.SniffOptions) -> str {
+    if sample.len() >= 12 && std.bytes.starts_with(sample, b"FORM") && std.bytes.starts_with(sample[8..12], b"AIFF") {
+        return "audio/aiff"
+    }
+    if std.bytes.starts_with(sample, b"Rar!\x1a\x07\x00") || std.bytes.starts_with(sample, b"Rar!\x1a\x07\x01\x00") {
+        return "application/x-rar-compressed"
+    }
+    if std.bytes.starts_with(sample, b"ttcf") { return "font/collection" }
+    match std.mime.sniff_with(sample, options) {
+        "application/gzip" => "application/x-gzip",
+        "audio/wav" => "audio/wave",
+        "audio/ogg" => "application/ogg",
+        "video/x-msvideo" => "video/avi",
+        other => other,
+    }
+}
+
+priv fn media_type(name: str, sample: [u8]) -> str {
+    let kind = named_media_type(name)
+    if kind.is_empty() {
+        let options = std.mime.SniffOptions { scriptable: true }
+        kind = sniff_media_type(sample, options)
+        if kind == "application/octet-stream" || sample.is_empty() {
+            if std.mime.from_path(name) is .Some(fallback) {
+                kind = fallback
+                if kind.starts_with("text/") { kind.push("; charset=utf-8") }
+                return kind
+            }
+            if sample.is_empty() { return "text/plain; charset=utf-8" }
+            let end = std.bytes.utf8_safe_prefix_len(sample, sample.len())
+            if end == 0 || end == sample.len() || std.mime.sniff_with(sample[0..end], options) != "text/plain" {
+                return legacy_media_type(sample)
+            }
+            kind = "text/plain"
+        }
+    }
+    if sample.is_empty() || kind == "application/octet-stream" { return kind }
+    let charset = detect_charset(sample)
+    if !charset.is_empty() { kind.push("; charset=$charset") }
+    kind
+}
+
+priv fn force_download(c: Config, stat: std.sys.Stat, requested: str, name: str) -> bool needs { std.sys.Fs } {
+    if c.force_download_extensions.is_empty() { return false }
+    let path = std.text.lower(requested)
+    let file = std.text.lower(name)
+    if !c.custom_css_file.is_empty() {
+        if regular_file(c, c.custom_css_file) is .Some(css) {
+            if (try std.sys.Fs.stat(css)) is .Ok(style) && style.file_id().is_some() && style.file_id() == stat.file_id() { return false }
+        }
+    }
+    for value in c.force_download_extensions {
+        let ext = std.text.lower(value)
+        if path == ext || file == ext || file.ends_with(if ext.starts_with(".") { ext.clone() } else { ".$ext" }) {
+            return true
+        }
+    }
+    false
+}

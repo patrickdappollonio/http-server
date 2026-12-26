@@ -1,0 +1,216 @@
+namespace fileserver
+
+pub fn filtered(name: str) -> bool {
+    name == "_redirects" || name == "_redirections" || name.starts_with(".http-server")
+}
+
+priv fn log_timestamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let date = std.time.local(now) ?? std.time.utc(now)
+    std.time.format_civil(date, "%Y/%m/%d %T")
+}
+
+priv fn log_line(text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let stamp = log_timestamp()
+    for line in text.lines() {
+        if !line.is_empty() { std.sys.Stdio.write_out("$stamp $line\n") ?? () }
+    }
+}
+
+priv fn location_header(url: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = url
+    for b in bytes {
+        if b >= 127 || b < 32 {
+            out.push_byte('%')
+            let digits: std.enc.Case = if b >= 128 { .Lower } else { .Upper }
+            out.push_byte(std.enc.hex_digit_in(b.to_u64() / 16, digits))
+            out.push_byte(std.enc.hex_digit_in(b.to_u64() % 16, digits))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? "/"
+}
+
+priv fn has_uri_scheme(url: str) -> bool {
+    if url.is_empty() || !std.text.is_ascii_alpha(url.byte(0)) { return false }
+    for i in 1..url.len() {
+        let b = url.byte(i)
+        if b == ':' { return true }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
+priv fn redirect_to(r: Request, status: u64, destination: str, external: bool) -> Reply {
+    let url = ""
+    if external { url = destination.clone() } else { std.enc.push_percent_bytes(mut url, path_bytes(destination), .Path) }
+    if !external || (!url.starts_with("//") && !has_uri_scheme(url)) {
+        if !url.starts_with("/") {
+            let cut = std.text.rfind(r.escaped_path, "/") ?? 0
+            if cut < r.escaped_path.len() { url = "${r.escaped_path[0..cut + 1].clone()}$url" }
+        }
+        let end = url.find("?") ?? url.len()
+        let path = url[0..end].clone()
+        let clean = std.path.normalize_in(.Posix, path)
+        if path.ends_with("/") && !clean.ends_with("/") { clean.push("/") }
+        url = "$clean${url[end..url.len()]}"
+    }
+    let html = escape_controls(url).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")
+    let body = if r.method == "GET" { "<a href=\"$html\">${status_text(status)}</a>.\n\n" } else { "" }
+    let reply = message(status, body)
+    reply.headers = "Location: ${location_header(url)}\r\n"
+    reply.kind = "text/html; charset=utf-8"
+    reply.omit_length = r.method == "HEAD"
+    reply
+}
+
+priv fn contains_filtered(path: str) -> bool {
+    for part in path.split("/") {
+        if filtered(part) { return true }
+    }
+    false
+}
+
+priv fn within_root(root: str, path: str) -> bool {
+    within_root_in(std.path.host_flavor(), root, path)
+}
+
+priv fn checked_path(c: Config, path: str, dirs: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = serving_root(c)?
+    let disk = std.sys.Fs.resolve(path)?
+    if !within_root(root, disk) { return .None }
+    if hidden_spelling(root, std.path.relative_in(std.path.host_flavor(), root, disk))? { return .None }
+    let info = std.sys.Fs.stat(disk)?
+    if private_input(c, info)? { return .None }
+    if info.kind is .File || (dirs && info.kind is .Dir) { .Some(move disk) } else { .None }
+}
+
+pub fn served_path(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
+    checked_path(c, path, true) ?? .None
+}
+
+pub fn regular_file(c: Config, path: str) -> Option<str> needs { std.sys.Fs } {
+    checked_path(c, path, false) ?? .None
+}
+
+priv fn missing_file(c: Config, r: Request, path: str, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    log_line("[WARNING] >>> attempted to access non-existent path: ${std.text.fmt_quoted(escape_controls(path))}")
+    let custom = resolve_custom_page(c) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
+        std.sys.IoError { kind, .. } => return access_failure("resolve custom page", c.custom_404, kind),
+    }
+    let .Some(disk) = custom else { return message(404, "404 not found") }
+    let status = if c.custom_404_code == 0 { 404 } else { c.custom_404_code }
+    let info = std.sys.Fs.stat(disk) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return message(404, "404 not found"),
+        std.sys.IoError { kind, .. } => return access_failure("stat custom page", disk, kind),
+    }
+    disk_file(c, r, disk, c.custom_404, info, status, mut opened)
+}
+
+priv fn lookup_error(c: Config, r: Request, path: str, kind: std.sys.IoKind, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    if kind is .NotFound { return missing_file(c, r, path, mut opened) }
+    access_failure("stat directory", path, kind)
+}
+
+priv fn content(c: Config, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    let .Some(relative) = safe_relative(r.path[c.prefix.len()..r.path.len()].clone()) else { return message(404, "404 not found") }
+    let root = serving_root(c) catch {
+        std.sys.IoError { kind, .. } => return access_failure("resolve serving directory", c.path, kind),
+    }
+    let path = disk_join(root, relative)
+    let hidden = hidden_spelling(root, relative) catch {
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
+    }
+    if hidden { return message(404, "404 not found") }
+    let disk = resolved_path(path) catch {
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
+    }
+    if !within_root(root, disk) { return message(404, "404 not found") }
+    let info = path_stat(disk) catch {
+        std.sys.IoError { kind, .. } => return lookup_error(c, r, path, kind, mut opened),
+    }
+    if info.kind is .Dir {
+        if !r.path.ends_with("/") { return redirect_to(r, 301, "${r.path}/", false) }
+        let indexes: Vec<str> = ["index.html", "index.htm"]
+        for name in indexes {
+            let candidate = disk_join(disk, name)
+            let index = resolved_path(candidate) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => return access_failure("resolve index", candidate, kind),
+            }
+            let stat = path_stat(index) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => return access_failure("stat index", index, kind),
+            }
+            if within_root(root, index) && stat.kind is .File {
+                let hidden = private_input(c, stat) catch {
+                    std.sys.IoError { kind, .. } => return access_failure("check index", index, kind),
+                }
+                if hidden { continue }
+                return disk_file(c, r, index, disk_join(path, name), stat, 0, mut opened)
+            }
+        }
+        if c.disable_directory_listing { return message(404, "404 not found") }
+    } else if !(info.kind is .File) {
+        return message(404, "404 not found")
+    } else if !is_markdown_page(c, path) {
+        return disk_file(c, r, disk, path, info, 0, mut opened)
+    }
+    let page = checked_page(c, r.path, root, disk, query_value(r.query, "output"), info)
+    if !page.diagnostic.is_empty() { log_line(page.diagnostic) }
+    let reply = message(page.status, page.body)
+    if page.raw_body is .Some(bytes) {
+        reply.size = bytes.len()
+        reply.bytes = bytes
+    }
+    if !page.content_type.is_empty() { reply.kind = page.content_type }
+    reply
+}
+
+priv fn dispatch(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    if resolve_redirect(rules, r.path, r.query, !c.jwt_key.is_empty()) is .Some(to) {
+        let destination = if to.captures_token { "REDACTED" } else { log_destination(to.location) }
+        log_line("REDIR \"${escape_controls(r.path)}${log_query(r.query)}\" -> ${std.text.fmt_quoted(escape_controls(destination))} (status: ${to.status})")
+        return redirect_to(r, to.status, to.location, true)
+    }
+    let indexes: Vec<str> = ["index.html", "index.htm"]
+    for name in indexes {
+        if r.path.ends_with("/$name") { return redirect_to(r, 301, r.path[0..r.path.len() - name.len()].clone(), false) }
+    }
+    if r.path == "${c.prefix}_/health" { return message(200, "OK") }
+    let assets = assets_base(c)
+    if r.path.starts_with(assets) {
+        let reply = embedded_file(c, r, r.path[assets.len()..r.path.len()].clone())
+        if reply.status < 400 { reply.headers.push("Cache-Control: public, max-age=31536000\r\n") }
+        return reply
+    }
+    if c.prefix != "/" {
+        if r.path == "/" { return redirect_to(r, 302, c.prefix, false) }
+        if "${r.path}/" == c.prefix { return redirect_to(r, 301, c.prefix, false) }
+    }
+    if !r.path.starts_with(c.prefix) { return http_error(404, "404 page not found") }
+    let result = authenticate(c, r.auth, query_value(r.query, "token"), std.sys.Clock.wall().ns / 1_000_000_000, escape_controls(r.path))
+    if !result.log.is_empty() { log_line(result.log) }
+    if !result.allowed && c.jwt_key.is_empty() {
+        return Reply { status: 401, kind: "", headers: "WWW-Authenticate: Basic realm=\"http-server\"\r\n" }
+    }
+    let reply = if result.allowed { content(c, r, mut opened) } else { http_error(401, "unauthorized") }
+    if !c.jwt_key.is_empty() { reply.headers.push("Cache-Control: private, no-store\r\n") }
+    reply
+}
+
+priv fn route(c: Config, rules: Vec<Rule>, r: Request, mut opened: Vec<std.os.Fd>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    if r.method != "GET" && r.method != "HEAD" { return method_not_allowed() }
+    if contains_filtered(r.path) { return http_error(404, "404 not found") }
+    let reply = dispatch(c, rules, r, mut opened)
+    apply_headers(c, r, mut reply)
+    reply
+}

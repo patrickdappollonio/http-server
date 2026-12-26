@@ -1,0 +1,169 @@
+namespace fileserver
+
+test "headings have unique anchors generated from the Markdown source" {
+    let html = markdown_html("# Hi *you*\n## Hi you\n# 中", "/assets/")?
+    assert html == "<h1 class=\"content-header\" id=\"hi-you\">Hi <em>you</em><a href=\"#hi-you\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h1><h2 class=\"content-header\" id=\"hi-you-1\">Hi you<a href=\"#hi-you-1\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h2><h1 class=\"content-header\" id=\"heading\">中<a href=\"#heading\" tabindex=\"-1\"><i class=\"fas fa-link\"></i></a></h1>"
+}
+
+test "image fragments control alignment and titles are attribute escaped" {
+    let html = markdown_html("![**alt** &amp;](a#align-right 'my &amp; \"title\"') ![b](b#other)", "/assets/")?
+    assert html == "<p><img src=\"a\" align=\"right\" alt=\"alt &amp;\" title=\"my &amp; &quot;title&quot;\"> <img src=\"b#other\" alt=\"b\"></p>\n"
+}
+
+test "banners accept inline formatting only and escape dangerous links" {
+    let banner = banner_html("# **Hi**\n<script> ~~ok~~ [x](javascript:y) `a&b` https://x.com <https://x.com>")
+    assert banner == "<p># <strong>Hi</strong>&lt;script&gt; ~~ok~~ <a href=\"\">x</a> <code>a&amp;b</code> https://x.com <a href=\"https://x.com\">https://x.com</a></p>\n"
+    assert banner_html("") == ""
+}
+
+test "GFM tables, task lists and raw markup" {
+    let html = markdown_html("|A|B|\n|:-|-:|\n|~~x~~|y|\n\n- [x] done\n\n<div>HTML</div>\n", "/assets/")?
+    assert html == "<table>\n<thead>\n<tr>\n<th style=\"text-align:left\">A</th>\n<th style=\"text-align:right\">B</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align:left\"><del>x</del></td>\n<td style=\"text-align:right\">y</td>\n</tr>\n</tbody>\n</table>\n<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> done</li>\n</ul>\n<div>HTML</div>\n"
+}
+
+test "Mermaid uses the configured assets path once per document" {
+    let html = markdown_html("```mermaid\na --> b\n```\n\n~~~mermaid\nc\n~~~", "/test/assets/")?
+    assert html == "<pre class=\"mermaid\">a --&gt; b\n</pre><pre class=\"mermaid\">c\n</pre><script src=\"/test/assets/mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script>"
+    let note = markdown_html("First[^a]\n\n[^a]: Details\n\n    ~~~mermaid\n    graph LR\n    A --> B\n    ~~~", "/test/assets/")?
+    assert note.contains("</sup></p>\n<script src=\"/test/assets/mermaid-11.6.0.min.js\"></script><script>mermaid.initialize({startOnLoad: true});</script><div class=\"footnotes\"")
+    assert note.contains("<pre class=\"mermaid\">graph LR\nA --&gt; B\n</pre>&#160;")
+}
+
+test "admonitions preserve nested Markdown and escape the label" {
+    let note = markdown_html("> [!TIP]\n> **Hello**\n>\n> More", "/assets/")?
+    assert note.starts_with("<div class=\"admonition admonition-tip\">")
+    assert note.ends_with("</svg><strong>Tip</strong></p><p><strong>Hello</strong></p>\n<p>More</p>\n</div>")
+    assert (markdown_html("> [!x\" <y>]\n> body", "/")?).contains("x&quot; &lt;y&gt;")
+}
+
+test "definition lists and footnotes preserve reference order and backlinks" {
+    let html = markdown_html("Term\n: **definition**\n\nx[^b] y[^a] z[^b]\n\n[^a]: one\n[^b]: two\n[^c]: unused", "/assets/")?
+    assert html.starts_with("<dl>\n<dt>Term</dt>\n<dd><strong>definition</strong></dd>\n</dl>\n<p>x<sup id=\"fnref:1\">")
+    assert html.contains("<li id=\"fn:1\">\n<p>two&#160;")
+    assert html.contains("href=\"#fnref1:1\"")
+    assert !html.contains("unused")
+    let note = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n[id]: https://example.com", "/")?
+    assert note.contains("<p>See <a href=\"https://example.com\">link</a>.&#160;")
+    let local = markdown_html("First[^a].\n\n[^a]: See [link][id].\n\n    [id]: https://example.com", "/")?
+    assert local.contains("<p>See <a href=\"https://example.com\">link</a>.</p>\n&#160;<a href=\"#fnref:1\"")
+}
+
+test "explicit links allow single-label hosts and bare links require domain names" {
+    let html = markdown_html("http://localhost:8000 <http://localhost> https://x.test/a.", "/")?
+    assert html == "<p>http://localhost:8000 <a href=\"http://localhost\">http://localhost</a> <a href=\"https://x.test/a\">https://x.test/a</a>.</p>\n"
+    let fragments = markdown_html("https://example.org#one www.example.org#section.", "/")?
+    assert fragments == "<p><a href=\"https://example.org#one\">https://example.org#one</a> <a href=\"http://www.example.org#section\">www.example.org#section</a>.</p>\n"
+}
+
+test "loose task lists and definitions retain paragraph wrappers" {
+    let html = markdown_html("Term\n\n: definition\n\n    *more*\n\n- [ ] first\n\n- [x] second", "/")?
+    assert html.starts_with("<dl>\n<dt>Term</dt>\n<dd>\n<p>definition</p>\n<p><em>more</em></p>\n</dd>\n</dl>\n")
+    assert html.contains("<li>\n<p><input checked=\"\" disabled=\"\" type=\"checkbox\"> second</p>\n</li>")
+    let nested = markdown_html("Term\n: First\n\n    - Item A\n    - Item B\n\nAnother\n: Definition", "/")?
+    assert nested == "<dl>\n<dt>Term</dt>\n<dd>First\n<ul>\n<li>Item A</li>\n<li>Item B</li>\n</ul>\n</dd>\n<dt>Another</dt>\n<dd>Definition</dd>\n</dl>\n"
+    let linked = markdown_html("Term\n: First\n\n    - [link][id]\n\n[id]: https://example.com", "/")?
+    assert linked.contains("<li><a href=\"https://example.com\">link</a></li>")
+    let raw = markdown_html("Term\n: First\n\n    <div>\n      Hello\n    </div>\n", "/")?
+    assert raw.contains("<dd>First\n  <div>\n    Hello\n  </div>\n</dd>")
+    let last = markdown_html("Term\n:  First\n\n    <div>Hello</div>", "/")?
+    assert last.contains("<dd>First\n <div>Hello</div></dd>")
+    let short = markdown_html("Term\n: First\n\n  <div>Hello</div>\n", "/")?
+    assert short.contains("<dd>First\n<div>Hello</div>\n</dd>")
+}
+
+test "escaped footnotes and fenced definitions stay literal" {
+    let html = markdown_html("Escaped \\[^a] and cited[^a]\n\n[^a]: hello\n\n~~~\n[^b]: test\n~~~", "/")?
+    assert html.starts_with("<p>Escaped [^a] and cited<sup id=\"fnref:1\">")
+    assert html.contains("<pre><code>[^b]: test\n</code></pre>")
+}
+
+test "code and raw HTML preserve original line endings" {
+    let html = markdown_html("~~~go\r\na\r\nb\n~~~\r\n\r\n<div>x</div>\r\n\r\n<div>y</div>", "/")?
+    assert html == "<pre><code class=\"language-go\">a\r\nb\n</code></pre>\n<div>x</div>\r\n<div>y</div>"
+    let raw = markdown_html("First[^a].\r\n\r\n[^a]:  <div>Hello</div>  \r\n", "/")?
+    assert raw.contains("<li id=\"fn:1\">\n  <div>Hello</div>  \r\n&#160;")
+    let last = markdown_html("First[^a].\n\n[^a]: <div>Hello</div>", "/")?
+    assert last.contains("<li id=\"fn:1\">\n <div>Hello</div>&#160;")
+    let paragraph = markdown_html("First[^a].\n\n[^a]: <p>Example</p>\n", "/")?
+    assert paragraph.contains("<li id=\"fn:1\">\n <p>Example</p>\n&#160;")
+}
+
+test "wide ragged tables retain every column on every row" {
+    let columns: u64 = 40
+    let rows: u64 = 100
+    let source = "|"
+    for _ in 0..columns { source.push("head|") }
+    source.push("\n|")
+    for _ in 0..columns { source.push("---|") }
+    source.push("\n")
+    let row = "<tr>\n<td>first</td>\n"
+    for _ in 1..columns { row.push("<td></td>\n") }
+    row.push("</tr>\n")
+    let expected = "<tbody>\n"
+    for _ in 0..rows {
+        source.push("|first|\n")
+        expected.push(row)
+    }
+    expected.push("</tbody>\n</table>\n")
+    assert (markdown_html(source, "/")?).ends_with(expected)
+}
+
+test "table alignment is limited to supplied cells" {
+    let html = markdown_html("|A|B|C|\n|:-|-:|:-:|\n|first| |\n", "/")?
+    assert html.contains("<td style=\"text-align:left\">first</td>\n<td style=\"text-align:right\"></td>\n<td></td>\n")
+}
+
+test "quoted footnote definitions preserve their quote and backlinks" {
+    let html = markdown_html("> Note[^id] inside a quote.\n>\n> [^id]: Source text for the footnote.\n\nNormal paragraph.\n", "/")?
+    assert html.starts_with("<blockquote>\n<p>Note<sup id=\"fnref:1\"><a href=\"#fn:1\" class=\"footnote-ref\" role=\"doc-noteref\">1</a></sup> inside a quote.</p>\n</blockquote>\n<p>Normal paragraph.</p>\n")
+    assert html.contains("<li id=\"fn:1\">\n<p>Source text for the footnote.&#160;<a href=\"#fnref:1\"")
+    let nested = markdown_html(">\t> Cited[^a].\n>\t>\n>\t> [^a]: note\n", "/")?
+    assert nested.starts_with("<blockquote>\n<blockquote>\n<p>Cited<sup id=\"fnref:1\">")
+    assert nested.contains("</blockquote>\n</blockquote>\n<div class=\"footnotes\"")
+}
+
+test "repeated inline literals use the source position of their own event" {
+    let html = markdown_html("`[^a]` \\[^a] [^a] `http://localhost` <http://localhost>\n\n[^a]: note", "/")?
+    assert html.starts_with("<p><code>[^a]</code> [^a] <sup id=\"fnref:1\"><a href=\"#fn:1\" class=\"footnote-ref\" role=\"doc-noteref\">1</a></sup> <code>http://localhost</code> <a href=\"http://localhost\">http://localhost</a></p>\n")
+    assert !html.contains("fnref1:1")
+    let repeated = markdown_html("**bold** &amp; `` [^a]\n repeated ``  \n<span title='[^a]'>raw</span> [link](https://example.test/[^a]) \\[^a] [^a]\n\n[^a]: note", "/")?
+    assert repeated.starts_with("<p><strong>bold</strong> &amp; <code>[^a] repeated</code><br>\n<span title='[^a]'>raw</span> <a href=\"https://example.test/%5B%5Ea%5D\">link</a> [^a] <sup id=\"fnref:1\">")
+    assert !repeated.contains("fnref1:1")
+    let entity = markdown_html("&NotEqualTilde; intact [^a]\n\n[^a]: note", "/")?
+    assert entity.starts_with("<p>≂̸ intact <sup id=\"fnref:1\">")
+    let angle = markdown_html("<http://example.test/a&amp;b> [^a]\n\n[^a]: note", "/")?
+    assert angle.starts_with("<p><a href=\"http://example.test/a&amp;amp;b\">http://example.test/a&amp;amp;b</a> <sup id=\"fnref:1\">")
+}
+
+test "lightly indented lines continue the footnote paragraph" {
+    let html = markdown_html("Use[^id] + [^id].\n\n[^id]: x\n y\n\n    A separate paragraph.\n\nOutside.", "/")?
+    assert !html.contains("<p>y</p>")
+    assert html.contains("<p>Outside.</p>\n<div class=\"footnotes\"")
+    assert html.contains("<li id=\"fn:1\">\n<p>x\ny</p>\n<p>A separate paragraph.&#160;")
+    let adjacent = markdown_html("Cited[^a] and [^b].\n\n[^a]: First\nSecond\n [^b]: other\n  - extra\n", "/")?
+    assert adjacent.contains("<p>First\nSecond&#160;")
+    assert adjacent.contains("<li id=\"fn:2\">\n<p>other&#160;")
+    assert adjacent.contains("<ul>\n<li>extra</li>\n</ul>\n<div class=\"footnotes\"")
+}
+
+test "an indented paragraph stays inside its open definition" {
+    let html = markdown_html("Term\n: First line\n  Second line\n\n  Extra paragraph\n\n: Next definition\n", "/")?
+    assert html == "<dl>\n<dt>Term</dt>\n<dd>First line\nSecond line\n<p>Extra paragraph</p>\n</dd>\n<dd>\n<p>Next definition</p>\n</dd>\n</dl>\n"
+    let quoted = markdown_html("> Term\n> : First\n>\n>   Second\n>\n> : Next\n", "/")?
+    assert quoted == "<blockquote>\n<dl>\n<dt>Term</dt>\n<dd>First\n<p>Second</p>\n</dd>\n<dd>\n<p>Next</p>\n</dd>\n</dl>\n</blockquote>\n"
+    let lazy = markdown_html("Term\n: First\n\n  Second\nThird\n", "/")?
+    assert lazy == "<dl>\n<dt>Term</dt>\n<dd>First\n<p>Second\nThird</p>\n</dd>\n</dl>\n"
+}
+
+test "an admonition inside an open quote keeps its inner blockquote" {
+    let html = markdown_html("> quote\n>\n> > [!NOTE]\n> > Nested\n\nafter", "/")?
+    assert html.starts_with("<blockquote>\n<p>quote</p>\n<div class=\"admonition admonition-note\">")
+    assert html.contains("</svg><strong>Note</strong></p><blockquote>\n<p>Nested</p>\n</blockquote>\n</div></blockquote>\n<p>after</p>\n")
+}
+
+test "bare HTTP links require lowercase schemes" {
+    let html = markdown_html("HTTP://example.com. HTTPS://example.com. WWW.example.com. hTtPs://example.com. <HTTP://example.com> [explicit](HTTPS://example.com).", "/")?
+    assert html == "<p>HTTP://example.com. HTTPS://example.com. WWW.example.com. hTtPs://example.com. <a href=\"HTTP://example.com\">HTTP://example.com</a> <a href=\"HTTPS://example.com\">explicit</a>.</p>\n"
+    let ftp = markdown_html("ftp://example.test FTP://example.test", "/")?
+    assert ftp == "<p><a href=\"ftp://example.test\">ftp://example.test</a> FTP://example.test</p>\n"
+}

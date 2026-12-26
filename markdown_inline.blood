@@ -1,0 +1,337 @@
+namespace fileserver
+
+priv fn md_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("\x00", "�")
+}
+
+priv fn md_url(dest: str, banner: bool) -> str {
+    if banner {
+        let url = std.text.lower(dest.trim()).replace("\t", "").replace("\n", "").replace("\r", "")
+        if url.starts_with("javascript:") || url.starts_with("vbscript:") || url.starts_with("file:") ||
+           (url.starts_with("data:") && !url.starts_with("data:image/png;") &&
+            !url.starts_with("data:image/jpeg;") && !url.starts_with("data:image/gif;") &&
+            !url.starts_with("data:image/webp;")) {
+            return ""
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..dest.len() {
+        let b = dest.byte(i)
+        let escaped = b == '%' && i + 2 < dest.len() && std.text.is_ascii_hexdigit(dest.byte(i + 1)) && std.text.is_ascii_hexdigit(dest.byte(i + 2))
+        if escaped || std.text.is_ascii_alnum(b) || b is '-' | '.' | '_' | '~' | ':' | '/' | '?' | '#' | '@' | '!' | '$' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' {
+            out.push_byte(b)
+        } else if b == '&' {
+            out.push_str("&amp;")
+        } else {
+            out.push_byte('%')
+            out.push_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn md_title(title: Option<[u8]>) -> str {
+    if title is .Some(bytes) {
+        let text = md_escape(std.text.from_utf8_lossy(bytes))
+        return " title=\"$text\""
+    }
+    ""
+}
+
+priv fn md_tag(tag: md.Tag) -> str {
+    match tag {
+        .Em => "em",
+        .Strong => "strong",
+        .Del => "del",
+    }
+}
+
+priv struct MdInline {
+    priv banner: bool = false
+    priv image_depth: u64 = 0
+    priv image_title: str = ""
+    priv cursor: u64 = 0
+    priv pending: str = ""
+}
+
+priv fn md_locate(mut state: MdInline, source: [u8], text: [u8]) -> u64 {
+    let at = std.bytes.find(source, state.cursor, source.len, text)
+    if at < source.len { state.cursor = at + text.len }
+    at
+}
+
+priv fn md_entity_width(raw: [u8]) -> u64 {
+    let width: u64 = 0
+    md.parse_events("x", .CommonMark) { _, mut parser =>
+        parser.parse(raw) { event =>
+            if event is .Text { text } { width += text.len }
+        }
+    }
+    width
+}
+
+priv fn md_skip_text(mut state: MdInline, source: [u8], text: str) {
+    let at = state.cursor
+    let i: u64 = 0
+    let bytes: [u8] = text
+    if std.bytes.find_byte2(bytes, 0, bytes.len, '&', '\\') == bytes.len &&
+       std.bytes.starts_with(source[at..source.len], bytes) {
+        state.cursor += bytes.len
+        return
+    }
+    while at < source.len && i < bytes.len {
+        let b = source[at]
+        if b == '\\' && at + 1 < source.len && source[at + 1] == bytes[i] &&
+           bytes[i] >= 33 && bytes[i] <= 126 && !std.text.is_ascii_alnum(bytes[i]) {
+            at += 2
+            i += 1
+            continue
+        }
+        if b == '&' {
+            let limit = at + std.num.min(34, source.len - at)
+            let name = at + 1
+            if name < limit && source[name] == '#' { name += 1 }
+            let end = name
+            while end < limit && std.text.is_ascii_alnum(source[end]) { end += 1 }
+            if end < limit && end > name && source[end] == ';' &&
+               !std.bytes.starts_with(bytes[i..bytes.len], source[at..end + 1]) {
+                let first = i
+                i += 1
+                while i < bytes.len && bytes[i] & 192 == 128 { i += 1 }
+                if i < bytes.len && (end + 1 == source.len || bytes[i] != source[end + 1]) {
+                    let width = md_entity_width(source[at..end + 1])
+                    i = first + std.num.min(width, bytes.len - first)
+                }
+                at = end + 1
+                continue
+            }
+        }
+        if b == bytes[i] {
+            at += 1
+            i += 1
+        } else if std.text.is_ascii_space(b) {
+            at += 1
+        } else {
+            break
+        }
+    }
+    state.cursor = at
+}
+
+priv fn md_skip_code(mut state: MdInline, source: [u8]) {
+    let open = std.bytes.find_byte(source, state.cursor, source.len, '`')
+    let start = open
+    while start < source.len && source[start] == '`' { start += 1 }
+    let width = start - open
+    while start < source.len {
+        let close = std.bytes.find_byte(source, start, source.len, '`')
+        start = close
+        while start < source.len && source[start] == '`' { start += 1 }
+        if start - close == width {
+            state.cursor = start
+            return
+        }
+    }
+}
+
+priv fn md_skip_delimiter(mut state: MdInline, source: [u8], tag: md.Tag) {
+    let at = state.cursor
+    if at == source.len { return }
+    let width = match tag {
+        .Em => if source[at] is '*' | '_' { 1 } else { 0 },
+        .Strong => if source[at] is '*' | '_' { 2 } else { 0 },
+        .Del => if at + 1 < source.len && source[at] == '~' && source[at + 1] == '~' { 2 }
+                else if source[at] == '~' { 1 }
+                else { 0 },
+    }
+    state.cursor = std.num.min(source.len, at + width)
+}
+
+priv fn md_skip_link_target(mut state: MdInline, source: [u8]) {
+    let at = state.cursor
+    if at == source.len || source[at] != ']' { return }
+    at += 1
+    state.cursor = at
+    if at == source.len || !(source[at] is '[' | '(') { return }
+    let open = source[at]
+    let close = if open == '[' { ']' } else { ')' }
+    let depth: u64 = 1
+    let quoted: u8 = 0
+    at += 1
+    while at < source.len {
+        let b = source[at]
+        if b == '\\' && at + 1 < source.len {
+            at += 2
+            continue
+        }
+        if quoted != 0 {
+            if b == quoted { quoted = 0 }
+        } else if open == '(' && b == '<' {
+            quoted = '>'
+        } else if open == '(' && (b is '\'' | '"') && std.text.is_ascii_space(source[at - 1]) {
+            quoted = b
+        } else if b == close {
+            depth -= 1
+            if depth == 0 {
+                state.cursor = at + 1
+                return
+            }
+        } else if b == open {
+            if open == '[' { return }
+            depth += 1
+        }
+        at += 1
+    }
+}
+
+priv fn md_angle_link(mut state: MdInline, source: [u8], text: [u8]) -> Option<md.Span> {
+    let at = state.cursor
+    if at < source.len && source[at] == '<' {
+        let end = std.bytes.find_byte(source, at + 1, source.len, '>')
+        if end < source.len && md.is_angle_autolink(source[at + 1..end]) {
+            state.cursor = end + 1
+            return .Some(md.Span { start: at + 1, end })
+        }
+    }
+    let start = md_locate(mut state, source, text)
+    if start > at && start < source.len && source[start - 1] == '<' {
+        if state.cursor < source.len && source[state.cursor] == '>' { state.cursor += 1 }
+        return .Some(md.Span { start, end: start + text.len })
+    }
+    .None
+}
+
+priv fn md_auto_length(text: [u8], kind: md.AutoKind) -> u64 {
+    if kind is .Address { return 0 }
+    if kind is .Email { return text.len }
+    if kind is .Uri && !std.bytes.starts_with(text, b"http://") && !std.bytes.starts_with(text, b"https://") &&
+       !std.bytes.starts_with(text, b"ftp://") { return 0 }
+    let start = if kind is .Www { 0 } else {
+        let sep = std.bytes.find(text, 0, text.len, b"://")
+        if sep == text.len { return text.len }
+        sep + 3
+    }
+    let end = start
+    while end < text.len && !(text[end] is '/' | ':' | '?' | '#') { end += 1 }
+    let dot = std.bytes.rfind_byte(text[start..end], '.') ?? { return 0 }
+    let suffix = start + dot + 1
+    let pos = suffix
+    while pos < end && std.text.is_ascii_alpha(text[pos]) { pos += 1 }
+    if pos == suffix { return 0 }
+    if pos < end { return pos }
+    std.bytes.find_non_ascii(text, end, text.len)
+}
+
+priv fn md_inline_event(mut doc: MdDocument, mut state: MdInline, ev: md.Inline, source: [u8]) {
+    let alt = state.image_depth != 0
+    if ev is .Text { text } {
+        state.pending.push(std.text.from_utf8_lossy(text))
+        return
+    }
+    if !state.pending.is_empty() {
+        md_text(mut doc, mut state, source, alt)
+    }
+    match ev {
+        .Text { .. } => (),
+        .Code { text } => {
+            md_skip_code(mut state, source)
+            let code = md_escape(std.text.from_utf8_lossy(text))
+            doc.out.push(if alt { code } else { "<code>$code</code>" })
+        }
+        .Html { text } => {
+            let _ = md_locate(mut state, source, text)
+            let raw = std.text.from_utf8_lossy(text)
+            doc.out.push(if state.banner || alt { md_escape(raw) } else { raw })
+        }
+        .Open { tag } => {
+            md_skip_delimiter(mut state, source, tag)
+            if !alt { doc.out.push("<${md_tag(tag)}>") }
+        },
+        .Close { tag } => {
+            md_skip_delimiter(mut state, source, tag)
+            if !alt { doc.out.push("</${md_tag(tag)}>") }
+        },
+        .Break { kind } => {
+            let lf = std.bytes.find_byte(source, state.cursor, source.len, '\n')
+            state.cursor = if lf == source.len { lf } else { lf + 1 }
+            if kind is .Hard && !alt { doc.out.push("<br>") }
+            doc.out.push("\n")
+        }
+        .Link { dest, title, .. } => {
+            let _ = md_locate(mut state, source, b"[")
+            if !alt {
+                let href = md_url(std.text.from_utf8_lossy(dest), state.banner)
+                doc.out.push("<a href=\"$href\"${md_title(title)}>")
+            }
+        },
+        .EndLink => {
+            md_skip_link_target(mut state, source)
+            if !alt { doc.out.push("</a>") }
+        },
+        .Autolink { kind, text, .. } => {
+            let angle = md_angle_link(mut state, source, text)
+            let text = if angle is .Some(span) && !state.banner { span.slice(source) } else { text }
+            let len = if alt { 0 } else if angle.is_some() || state.banner { text.len } else { md_auto_length(text, kind) }
+            if len > 0 {
+                let label = std.text.from_utf8_lossy(text[0..len])
+                let prefix = match kind {
+                    .Email => "mailto:",
+                    .Www => "http://",
+                    _ => "",
+                }
+                let href = md_url("$prefix$label", state.banner)
+                doc.out.push("<a href=\"$href\">${md_escape(label)}</a>")
+            }
+            if len < text.len {
+                doc.out.push(md_escape(std.text.from_utf8_lossy(text[len..text.len])))
+            }
+        }
+        .Image { dest, title, .. } => {
+            let _ = md_locate(mut state, source, b"![")
+            if !alt {
+                let url = std.text.from_utf8_lossy(dest)
+                let align = ""
+                if !state.banner {
+                    for side in ["left", "center", "right"] {
+                        let suffix = "#align-$side"
+                        if url.ends_with(suffix) {
+                            align = " align=\"$side\""
+                            url = url[0..url.len() - suffix.len()].clone()
+                            break
+                        }
+                    }
+                }
+                let src = md_url(url, state.banner)
+                doc.out.push("<img src=\"$src\"$align alt=\"")
+                state.image_title = md_title(title)
+            }
+            state.image_depth += 1
+        }
+        .EndImage => {
+            md_skip_link_target(mut state, source)
+            state.image_depth -= 1
+            if state.image_depth == 0 { doc.out.push("\"${state.image_title}>") }
+        }
+    }
+}
+
+priv fn md_inline(mut doc: MdDocument, mut parser: md.Inlines, text: [u8], cell: bool = false, banner: bool = false) {
+    let state = MdInline { banner }
+    if cell {
+        parser.parse_cell(text) { ev => md_inline_event(mut doc, mut state, ev, text) }
+    } else {
+        parser.parse(text) { ev => md_inline_event(mut doc, mut state, ev, text) }
+    }
+    md_text(mut doc, mut state, text, false)
+}
+
+pub fn banner_html(source: str) -> str {
+    let text = source.replace("\n", "").trim()
+    if text.is_empty() { return "" }
+    let doc = MdDocument {}
+    // The package exposes its inline parser only inside a block callback.
+    md.parse_events("x", .CommonMark) { _, mut parser =>
+        md_inline(mut doc, mut parser, text, false, true)
+    }
+    "<p>${doc.out}</p>\n"
+}

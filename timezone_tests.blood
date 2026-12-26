@@ -1,0 +1,42 @@
+namespace fileserver
+
+test "Windows listing abbreviations distinguish zone identities and per-file seasonal biases" {
+    let eastern = zone_bias(WindowsYear { bias: 300, daylight_bias: -60 })
+    assert windows_abbreviation("Eastern Standard Time", eastern, -18000) == "EST"
+    assert windows_abbreviation("Eastern Standard Time", eastern, -14400) == "EDT"
+    assert windows_abbreviation("SA Pacific Standard Time", eastern, -18000) == "-05"
+    assert windows_abbreviation("Eastern Standard Time", eastern, -21600) == ""
+    assert windows_abbreviation("Unknown", eastern, -18000) == ""
+    let lord_howe = zone_bias(WindowsYear { bias: -630, daylight_bias: -30 })
+    assert windows_abbreviation("Lord Howe Standard Time", lord_howe, 37800) == "+1030"
+    assert windows_abbreviation("Lord Howe Standard Time", lord_howe, 39600) == "+11"
+    assert windows_abbreviation("Marquesas Standard Time", ZoneBias { standard: -34200 }, -34200) == "-0930"
+    assert windows_abbreviation("Nepal Standard Time", ZoneBias { standard: 20700 }, 20700) == "+0545"
+    assert windows_abbreviation("Azores Standard Time", ZoneBias { standard: -3600 }, 0) == "+00"
+    assert windows_abbreviation("GMT Standard Time", zone_bias(WindowsYear { daylight_bias: -60 }), 0) == "GMT"
+}
+
+test "Windows listing dates use the effective local year across changes in base bias" {
+    let sao_paulo = ListingZone {
+        key: "E. South America Standard Time",
+        first: 2018,
+        years: [zone_bias(WindowsYear { bias: 180, daylight_bias: -60 })],
+    }
+    assert zone_abbreviation(sao_paulo, 2018, -7200) == "-02"
+    assert zone_abbreviation(sao_paulo, 2018, -10800) == "-03"
+    let zone = ListingZone {
+        key: "Eastern Standard Time",
+        first: 2023,
+        years: [
+            ZoneBias { standard: -21600, daylight: -18000 },
+            ZoneBias { standard: -18000, daylight: -14400 },
+        ],
+    }
+    assert zone_abbreviation(zone, 2022, -18000) == "EDT"
+    assert zone_abbreviation(zone, 2025, -18000) == "EST"
+    provide { SeasonalClock } {
+        let january = std.time.Timestamp { ns: 1_704_067_200_000_000_000 }
+        assert listing_date(.None, january, true, zone) == "Dec 31, 2023 7:00pm EDT"
+        assert listing_date(.Some(time.TimeZone.utc()), january, true, zone) == "Jan 1, 2024 12:00am UTC"
+    }
+}

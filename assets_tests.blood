@@ -1,0 +1,60 @@
+namespace fileserver;
+
+priv fn asset_test_collect(root: str, prefix: str, mut names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, prefix)
+    for entry in std.sys.Fs.list(dir)? {
+        let name = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if entry.kind is .Dir {
+            asset_test_collect(root, name, mut names)?
+        } else if entry.kind is .File {
+            names.push(move name)
+        }
+    }
+}
+
+test "embedded assets match every source file byte for byte" {
+    provide { std.sys.Host } {
+        let root = "internal/server/assets"
+        let expected: Vec<str> = []
+        asset_test_collect(root, "", mut expected)?
+        expected.sort()
+        let actual = asset_names()
+        assert !expected.is_empty()
+        assert actual == expected
+        for name in expected {
+            let bytes = std.sys.Fs.read(std.path.join(root, name))?
+            let .Some(embedded) = asset_bytes(name) else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(embedded.view_of(), bytes.view_of())
+        }
+    }
+}
+
+test "embedded assets only accept exact relative file names" {
+    for name in ["", "fonts", "fonts/", "/code.js", "./code.js", "../code.js",
+                 "fonts/../code.js", "fonts//fa-regular-400.ttf",
+                 "fonts\\fa-regular-400.ttf", "CODE.JS", "missing"] {
+        assert asset_bytes(name).is_none()
+    }
+}
+
+test "embedded assets match the Go v2.10.3 release manifest" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("tests/assets_v2.10.3.sha256")?
+        let expected: Vec<str> = []
+        for line in manifest.trim().lines() {
+            let name = line[66..line.len()].clone()
+            let .Some(embedded) = asset_bytes(name) else {
+                assert false
+                return
+            }
+            let digest = std.enc.hex_32(std.crypto.sha256(embedded.view_of()))
+            assert digest == line[0..64]
+            expected.push(move name)
+        }
+        expected.sort()
+        assert asset_names() == expected
+    }
+}

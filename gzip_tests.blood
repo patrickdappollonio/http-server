@@ -1,0 +1,31 @@
+namespace fileserver
+
+test "fixed DEFLATE references round-trip across length and distance code boundaries" {
+    let encoded: Vec<u8> = []
+    let expected: Vec<u8> = []
+    let encoder = GzipEncoder {}
+    gzip_put(mut encoder, 3, 3, mut encoded)
+    for i in 0..32768u64 {
+        let byte = (i ^ (i >> 8)) & 255
+        expected.push(byte.to_u8())
+        gzip_symbol(mut encoder, byte, mut encoded)
+    }
+    for length in 3..=258u64 {
+        let distance = 1 + (length * 127) % 32768
+        gzip_reference(mut encoder, length, distance, mut encoded)
+        for _ in 0..length {
+            let byte = expected[expected.len() - distance]
+            expected.push(byte)
+        }
+    }
+    for distance in 1..=32768u64 {
+        gzip_reference(mut encoder, 3, distance, mut encoded)
+        for _ in 0..3 {
+            let byte = expected[expected.len() - distance]
+            expected.push(byte)
+        }
+    }
+    gzip_symbol(mut encoder, 256, mut encoded)
+    gzip_align(mut encoder, mut encoded)
+    assert std.compress.deflate.inflate_raw(encoded, expected.len())? == expected
+}

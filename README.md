@@ -1,37 +1,41 @@
 # `http-server`, a simple HTTP file server
 
 [![Github Downloads](https://img.shields.io/github/downloads/patrickdappollonio/http-server/total?color=orange&label=github%20downloads)](https://github.com/patrickdappollonio/http-server/releases)
-[![Container Downloads](https://img.shields.io/badge/container%20downloads-250k-orange)](https://github.com/users/patrickdappollonio/packages/container/package/docker-http-server) [![Go Report Card](https://goreportcard.com/badge/github.com/patrickdappollonio/http-server)](https://goreportcard.com/report/github.com/patrickdappollonio/http-server)
+[![Container Downloads](https://img.shields.io/badge/container%20downloads-250k-orange)](https://github.com/users/patrickdappollonio/packages/container/package/docker-http-server)
 
-<img src="internal/server/assets/file-server.svg" width="160" align="right" /> `http-server` is a static file server with zero dependencies: **just one binary to run**. It also supports:
+<img src="internal/server/assets/file-server.svg" width="160" align="right" /> `http-server` serves static files from a directory. The standalone binary includes the browser assets for its directory listing.
 
-* **CORS support:** by setting the `Access-Control-Allow-Origin` header to `*`. `HEAD` requests, although unnecessary when doing CORS on `GET` requests, are also supported.
-* **Authentication support:** via either plain username and password or through a JWT token, with optional support for validating if the token isn't expired.
-* **Directory listing:** if no `index.html` or `index.htm` files are present in the directory, a directory listing page will show instead.
-* **Markdown support:** if a `README.md` or `readme.md` file is present in the directory during directory listing, it will be rendered as HTML. Additional support for GitHub-flavored markdown is also available.
-* **Fully air-gapped:** the directory listing feature is fully air-gapped, meaning that it does not require any external resources to be loaded. This is useful for environments where internet access is not available.
-* **Redirections support:** if a `_redirections` file exists in the target directory, it will be used to redirect requests to other locations. Learn about the syntax [in the docs](docs/redirections.md).
+* **CORS.** Set `Access-Control-Allow-Origin` to `*` for file and directory responses with `--cors`.
+* **Authentication.** Protect served content with a username and password or an HS256 JWT. The server checks `exp` and `nbf` when present. With `--ensure-unexpired-jwt`, it also requires `exp` and `iat` and rejects future issue times. [Authentication details](docs/authentication.md)
+* **Directory listings.** Browse directories without an HTML index and request HTML, JSON, a terminal table, or a plain list. [Directory listing details](docs/directory-listing.md)
+* **Markdown.** Render README and Markdown index files in listings and on direct requests. Use `--render-all-markdown` to render other `.md` and `.markdown` files. [Markdown rendering details](docs/directory-listing.md#markdown-support)
+* **Bundled assets.** Directory listing styles, fonts, scripts, and Mermaid diagrams can load without internet access.
+* **Redirections.** Add a `_redirections` file at the root of the served directory to define redirect rules. [Redirection syntax](docs/redirections.md)
 
 The app is available both as a standalone binary and as a Docker container image.
 
 For an example site built with `http-server`, check the demo page: [`https://patrickdappollonio.github.io/http-server-testing-page/`](https://patrickdappollonio.github.io/http-server-testing-page/). The [repository for the demo page](https://github.com/patrickdappollonio/http-server-testing-page) contains the folder being served.
 
+### Standalone binaries
+
+The release workflow builds six 64-bit binaries, one each for x86-64 and ARM64 on Linux, macOS, and Windows. The macOS binaries built with Blood 0.0.23 require macOS 14.4 or later. There is no 32-bit ARM build.
+
 ### Docker image
 
-[Find the latest version available here](https://github.com/users/patrickdappollonio/packages/container/package/docker-http-server). `latest` will always map to the latest version, which could lead you to download a newer major version that might contain a breaking change. I recommend using `v2` for the tag, since it will always map to a stable version with all potential patches applied. This is the safest way to use to avoid any breaking changes.
+Use the `v2` tag to follow the version 2 release line or pin a specific release tag. The `latest` tag follows the latest release. [Container image tags](https://github.com/users/patrickdappollonio/packages/container/package/docker-http-server)
 
 ```bash
-# stable version 2
+# Follow version 2
 docker pull ghcr.io/patrickdappollonio/docker-http-server:v2
 
 # pin to specific version
 docker pull ghcr.io/patrickdappollonio/docker-http-server:v2.0.0
 
-# bleeding edge version (will always update to latest)
+# Follow the latest release
 docker pull ghcr.io/patrickdappollonio/docker-http-server:latest
 ```
 
-Usage with `docker compose`:
+The following Compose service serves the current directory on port 5000.
 
 ```yaml
 services:
@@ -52,11 +56,13 @@ services:
 
 #### Configuring the container
 
-There are three ways to configure the container:
+The container takes the same configuration as the standalone binary.
 
-* **Using a YAML configuration file:** create a configuration file named `.http-server.yaml`. This file cannot be accessed using the file explorer mode nor it will show up in the directory listing. The variable names match the command line flags. For example, to set `--disable-markdown`, you can use `disable-markdown: true` in the configuration file.
-* **Using environment variables:** The environment variables match the command line flags. For example, to set `--disable-markdown`, you can use `DISABLE_MARKDOWN=true` as an environment variable. Additionally, and to avoid collisions, all environment variables can be prefixed with `FILE_SERVER_`. For example, to set `--path` parameter, which would collide with your Operating System's `$PATH`, you can use instead `FILE_SERVER_PATH`.
-* **Overwriting the `command` and `args`:** Overriding the arguments passed to the container is also possible. For Docker, see [overriding `CMD`](https://docs.docker.com/engine/reference/run/#cmd-default-command-or-options) but keep the `ENTRYPOINT` intact. For `docker compose`, see [overriding the `command`](https://docs.docker.com/compose/compose-file/#command). For Kubernetes, see [overriding `command` and `args`](https://kubernetes.io/docs/tasks/inject-data-application/define-command-argument-container/).
+* **Configuration file.** Create `.http-server.yaml` in the working directory (`/html` in the container). The YAML keys match the command-line flags. For example, set `disable-markdown: true` to disable Markdown rendering.
+* **Environment variables.** Use uppercase names with underscores, such as `DISABLE_MARKDOWN=true`. Add `FILE_SERVER_` to avoid collisions. Use `FILE_SERVER_PATH` for `--path` because the shell already uses `PATH`.
+* **Command-line flags.** Pass flags as arguments to the image entrypoint. Set `command` in Compose or `args` in Kubernetes.
+
+The configuration file is optional. Empty files and files containing only comments are valid. The server reads and parses the entire YAML stream before listening and takes settings from the first document, which must be a mapping. Setting names in that mapping must be unique, ignoring case. Command-line flags override environment variables, which override file settings. An effective YAML setting must be a non-null scalar that the option accepts. `force-download-extensions` also accepts a YAML sequence of strings.
 
 ### Static binary
 
@@ -70,9 +76,9 @@ You can also install the app using Homebrew. A Homebrew tap is available with th
 brew install patrickdappollonio/tap/http-server
 ```
 
-#### Usage options
+### Usage options
 
-The following options are available.
+Run `http-server --help` for the available options.
 
 ```text
 A simple HTTP server and a directory listing tool.
@@ -91,7 +97,7 @@ Flags:
       --disable-etag                        disable etag header generation
       --disable-markdown                    disable the markdown rendering feature
       --disable-redirects                   disable redirection file handling
-      --ensure-unexpired-jwt                enable time validation for JWT claims "exp" and "nbf"
+      --ensure-unexpired-jwt                require JWT claims "exp" and "iat" and reject future issue times
       --etag-max-size string                maximum size for etag header generation, where bigger size = more memory usage (default "5M")
       --force-download-extensions strings   file extensions that should be downloaded instead of displayed in browser
       --gzip                                enable gzip compression for supported content-types
@@ -110,6 +116,31 @@ Flags:
   -v, --version                             version for http-server
 ```
 
+### Build and test from source
+
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
+including its bundled standard library, along with Make, Python 3.9+, and Git.
+`make build` uses the GitHub CLI (`gh`) to clone the pinned package source when
+`BLOOD_PKG_OFFICIAL_REPO` is unset. To use an existing mirror of the 0.0.23 tag,
+set `BLOOD_PKG_OFFICIAL_REPO` to its path.
+
+```sh
+make build
+make test
+make ci
+```
+
+`make build` fetches packages, generates embedded assets, and writes the
+`http-server` binary. `make test` runs Blood unit tests. `make ci` also checks
+and lints the code, builds the binary, and runs the HTTP and CLI suite.
+Run `./http-server --path /path/to/files` to serve a directory.
+See the [parity test guide](tests/README.md) and the
+[HTTP benchmark guide](tests/BENCHMARK.md).
+
+> [!WARNING]
+> Blood 0.0.23 is pre-alpha. Its cryptography, including the primitives used
+> for JWT authentication, is unaudited. Use this build for evaluation only.
+
 ### Detailed configuration
 
-All the available configuration options are documented in the docs. You can find them [here](docs/).
+See the [configuration and feature guides](docs/).

@@ -1,0 +1,25 @@
+namespace fileserver
+
+test "unknown names preserve printable legacy text with one charset" {
+    assert media_type("notes", b"caf\xe9!") == "text/plain; charset=utf-8"
+    assert media_type("notes.unknown", b"caf\xe9!") == "text/plain; charset=utf-8"
+    assert media_type("notes", b"\x00caf\xe9!") == "application/octet-stream"
+    let french = b"Ceci est le texte de la premi\xe8re page"
+    assert media_type("notes", french) == "text/plain; charset=ISO-8859-1"
+    assert media_type("notes.unknown", french) == "text/plain; charset=ISO-8859-1"
+    assert media_type("notes", b"\x00Ceci est le texte de la premi\xe8re page") == "application/octet-stream"
+}
+
+test "sniffed binary aliases differ from filename mappings" {
+    assert media_type("archive", b"\x1f\x8b\x08\x00").starts_with("application/x-gzip")
+    assert media_type("audio", b"RIFF\x00\x00\x00\x00WAVE") == "audio/wave; charset=utf-8"
+    assert media_type("movie", b"RIFF\x00\x00\x00\x00AVI ") == "video/avi; charset=utf-8"
+    assert media_type("stream", b"OggS\x00") == "application/ogg; charset=utf-8"
+    assert media_type("audio", b"FORM\x00\x00\x00\x04AIFF") == "audio/aiff; charset=utf-8"
+    assert media_type("audio", b"FORM\x00\x00\x00\x04AIFC") == "application/octet-stream"
+    assert media_type("archive", b"Rar!\x1a\x07\x00") == "application/x-rar-compressed; charset=utf-8"
+    assert media_type("archive", b"Rar!\x1a\x07\x01\x00") == "application/x-rar-compressed; charset=utf-8"
+    assert media_type("archive", b"Rar!\x1a\x07\x01") == "application/octet-stream"
+    assert media_type("fonts", b"ttcf\x00\x01\x00\x00") == "font/collection; charset=utf-8"
+    assert media_type("archive.gz", b"\x1f\x8b\x08\x00").starts_with("application/gzip")
+}

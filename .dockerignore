@@ -1,4 +1,6 @@
-.github/
-LICENSE
-README.md
-renovate.json
+*
+!http-server
+!THIRD_PARTY_NOTICES.md
+!LICENSE
+!licenses/
+!licenses/**

@@ -1,19 +1,24 @@
 # Authentication support
 
-`http-server` supports two modes of authorizing access to its contents. On [directory listing](directory-listing.md) mode, only the directory contents are protected, while anything specific to `http-server`'s behaviour such as static assets like CSS, JavaScript or images are not protected. Everything served from the provided `--path` is protected.
+`http-server` supports Basic authentication and JWT authentication for content served from `--path`. Built-in CSS, JavaScript, and images are public. Choose one authentication mode.
 
-### Plain username and password
+> [!WARNING]
+> The Blood 0.0.23 cryptographic primitives used for JWT authentication are unaudited. Use this build for evaluation only.
 
-You can enable basic authentication by using the `--username` and `--password` flags. If both flags are provided, the server will require the provided username and password to access its contents.
+### Basic authentication
 
-This is the simplest form of authentication. The username and password are sent in plain text over the network if you are not serving `http-server` via HTTPS. As such, it's not recommended for production use. If you still decide to use it, use a strong password.
+Set both `--username` and `--password` to require HTTP Basic authentication. You can mix sources, for example by setting `username` in `.http-server.yaml` and `FILE_SERVER_PASSWORD` in the environment. Command-line flags take precedence over environment variables, which take precedence over the file. Leave both credentials unset or empty to disable Basic authentication. If only one credential has a value after applying these overrides, the server exits before listening.
+
+Basic authentication sends credentials in a form that anyone who can read the HTTP traffic can recover. Use HTTPS to protect them in transit.
 
 ### JWT authentication
 
-This is a more secure form of authentication. It uses [JSON Web Tokens](https://jwt.io/) to authenticate requests. The JWT token must be provided in the `Authorization` header or via the `token` querystring parameter. If passed via the header, it must be prefixed with `Bearer` followed by a space.
+Set `--jwt-key` to the shared signing key for HS256 JSON Web Tokens. Send the token in the `Authorization: Bearer <token>` header or in the `token` query parameter. The server uses the header value first when both are supplied. Leave the key unset or empty to disable JWT authentication.
 
-The way JWT tokens authenticate is, provided you pass the signing key to `http-server`, the server will validate the token's signature and, if the token is signed with the provided key, it will be considered valid. It will be invalid and rejected instead. As long as the signing key is not compromised, the token should be safe.
+Responses from JWT-protected content carry `Cache-Control: private, no-store`, including directory redirects, partial downloads and errors. [Redirect rules](redirections.md#querystring-parameter-match) run before authentication and never forward the incoming `token` parameter when JWT is enabled.
 
-Additionally, you can enable time validation for JWT claims `exp` and `nbf` by using the `--ensure-unexpired-jwt` flag. This will ensure that the token is not expired and that it's not used before its `nbf` claim. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
+The server verifies the signature and checks the `exp` and `nbf` claims when supplied. With `--ensure-unexpired-jwt`, a token must also include numeric `exp` (expiration) and `iat` (issued at) claims. The expiration must be in the future and the issue time must be at or before the current time. The optional `nbf` (not before) claim delays when the token becomes valid. These values are seconds since the Unix epoch.
 
-Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
+To enable these checks in a configuration file, set `ensure-unexpired-jwt: true`. In the environment, set `ENSURE_UNEXPIRED_JWT=true`. If the effective value is an invalid boolean, the server exits before listening and reports the setting name without printing its value.
+
+If an accepted token includes a `sub` (subject) claim, the server logs it and includes the `iss` (issuer) claim when present.

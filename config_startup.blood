@@ -1,0 +1,105 @@
+namespace fileserver
+
+pub fn status_text(code: u64) -> str {
+    match code {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Requested Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}
+
+pub fn startup(c: Config, rule_count: u64) -> str {
+    let out = "SETUP:\n > Configured to use port: ${c.port}\n > Serving path: ${c.path}\n"
+    if c.prefix != "/" && !c.prefix.is_empty() { out.push(" > Path prefix: ${c.prefix}\n") }
+    if c.disable_directory_listing { out.push(" > Directory listing disabled\n") }
+    if !c.custom_404.is_empty() { out.push(" > Using custom 404 page: ${c.custom_404}\n") }
+    if c.custom_404_code != 0 {
+        out.push(" > Using custom 404 status code: \"${c.custom_404_code} ${status_text(c.custom_404_code)}\"\n")
+    }
+    if c.gzip { out.push(" > Gzip compression enabled for supported content types\n") }
+    if c.disable_etag { out.push(" > ETag headers disabled\n") }
+    else { out.push(" > ETag headers enabled for files smaller than ${c.etag_size_label}\n") }
+    if c.cors { out.push(" > CORS headers enabled: adding \"Access-Control-Allow-Origin=*\" header\n") }
+    if !c.custom_css_file.is_empty() { out.push(" > Using custom CSS file: ${c.custom_css_file}\n") }
+    if !c.username.is_empty() && !c.password.is_empty() {
+        out.push(" > Basic authentication enabled with username: ${c.username}\n")
+    }
+    if !c.jwt_key.is_empty() {
+        out.push(" > JWT authentication enabled with given key\n")
+        if c.ensure_unexpired_jwt { out.push(" > JWT claims \"exp\" and \"iat\" required\n") }
+    }
+    if !c.title.is_empty() { out.push(" > Custom page title: ${c.title}\n") }
+    if c.hide_links { out.push(" > Consider helping the project here: https://github.com/patrickdappollonio/http-server/\n") }
+    if c.disable_cache_buster { out.push(" > Cache busting for static assets disabled\n") }
+    if c.disable_markdown { out.push(" > Markdown rendering disabled\n") }
+    if c.markdown_before_dir { out.push(" > Markdown rendering before directory listing enabled\n") }
+    if c.render_all_markdown { out.push(" > All markdown file rendering enabled\n") }
+    if !c.disable_redirects && (c.has_redirections || rule_count > 0) {
+        let path = std.path.normalize(std.path.join(c.path, "_redirections"))
+        out.push(" > Redirections enabled from ${std.text.fmt_quoted(path)} (found $rule_count redirections)\n")
+    }
+    if !c.jwt_key.is_empty() && c.jwt_key.len() < 32 {
+        out.push("[WARNING] >>> JWT key is less than 32 characters. It can be brute forced easily.\n")
+    }
+    out
+}

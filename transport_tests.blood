@@ -1,0 +1,259 @@
+namespace fileserver
+
+test "bounded log queue drops excess entries without waiting for the writer" {
+    let queue = std.sync.Channel.new<LogEntry>(1)
+    defer std.sync.Channel.release(move queue)
+    let log = Log { sink: queue.sink(), dropped: std.sync.Shared.new_atomic<u64>(0) }
+    defer release_log(move log)
+    provide { QueuedOutput(log.sink, log.dropped), std.sys.Clock.Live } {
+        log_line("first")
+        log_line("second")
+    }
+    assert log.dropped.with { count => count.load(.Relaxed) } == 1
+    assert queue.recv()?.text.contains("first")
+}
+
+test "worker shutdown closes its input and completion handles" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let jobs = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let results = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move results) { move item => discard_job(move item) }
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let wake = poller.waker(std.sys.WAKE_TOKEN)?
+        let queue = std.sync.Channel.new<LogEntry>(1)
+        defer std.sync.Channel.release(move queue)
+        let worker = Worker {
+            config: Config {}, rules: [], jobs: jobs.with_receiver { input => input.share() }
+            results: results.sink(), wake
+            log: Log { sink: queue.sink(), dropped: std.sync.Shared.new_atomic<u64>(0) }
+        }
+        let thread = match std.sys.Thread.spawn(move worker, std.sys.Thread.Options {}, { move input => worker_loop(move input) }) {
+            .Ok(t) => t,
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, error } = move e; release_worker(move arg); fail error },
+        }
+        jobs.close()
+        await_thread(move thread, std.sys.Clock.now() + 5_000_000_000)
+        assert results.is_closed()
+    }
+}
+
+priv fn fake_client(id: u64) -> Client {
+    Client {
+        token: std.sys.Token { raw: id }, socket: std.os.from_raw(id.to_i32())
+        rx: std.bytes.Bytes.new(), response: transfer()
+        cancelled: std.sync.Shared.new_atomic<bool>(false)
+    }
+}
+
+priv layer FakeSocket: std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        tx.len() - from
+    }
+    ..
+}
+
+test "stale events miss removed clients while swapped clients keep their token" {
+    provide { std.sys.Host, FakeSocket } {
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for client in move peers { close_client(move client) }
+        }
+        for i in 10..100 { add_client(mut clients, fake_client(i)) }
+        for token in [25u64, 99, 20, 98] {
+            let client = take_client(mut clients, token)?
+            defer close_client(move client)
+            assert client.token.raw == token
+            assert clients.indices.lookup(token).is_none()
+        }
+        assert clients.indices.len() == 86
+    }
+}
+
+test "failed poll modifications log the operation before removing a client" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, FakeSocket, std.sys.Poll.Test, std.sys.Stdio.Capture } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        let pending = fake_client(10)
+        pending.pending = true
+        pending.body_sent = 9123
+        retain_client(mut poller, mut clients, move pending, true)
+        let Clients { peers, .. } = move clients
+        assert peers.len_linear() == 0
+        for client in move peers { close_client(move client) }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("after 9123 bytes")
+        assert out.contains("modify client registration") && out.contains(std.sys.IoKind.NotFound.message())
+    }
+}
+
+test "listener retry delays grow to one second without repeating diagnostics in a burst" {
+    let state = Backoff {}
+    assert back_off(mut state, 0)
+    assert state.retry > 0
+    let first = state.retry
+    assert !back_off(mut state, first)
+    assert state.retry > first * 2
+    for _ in 0..16 { let _ = back_off(mut state, 999_999_999) }
+    assert state.delay == 1_000_000_000
+    assert back_off(mut state, 1_000_000_000)
+    assert server_error(80, "register listener", .Denied) == "unable to register listener: Permission denied"
+    assert server_error(80, "bind", .Denied).contains("listen tcp :80: bind:")
+}
+
+test "body accounting excludes header and chunk framing across short sends" {
+    provide { std.sys.Host } {
+        for status in [200u64, 204, 304] {
+            let response = transfer()
+            defer finish_transfer(move response)
+            prepare_reply(mut response, Request {}, message(status, std.text.repeat("a", 5000)))
+            let total = response.tx.len()
+            while response.sent < total { sent_bytes(mut response, std.num.min(11, total - response.sent)) }
+            assert response.size == (if status == 200 { 5000 } else { 0 })
+        }
+    }
+}
+
+test "completed sends release response storage and keep the next partial header" {
+    provide { std.sys.Host, FakeSocket, std.os.Libc } {
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        let client = fake_client(10)
+        defer close_client(move client)
+        client.rx.push_str("GET /next ")
+        client.response.tx.push_str(std.text.repeat("a", 1024 * 1024))
+        assert advance_client(Config {}, [], jobs, mut clients, mut client, false)
+        let Clients { peers, .. } = move clients
+        for peer in move peers { close_client(move peer) }
+        assert client.response.tx.cap() == 0
+        assert client.rx.to_str()? == "GET /next "
+    }
+}
+
+priv layer BlockedRead: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        into.push_byte('A')
+        fail std.sys.io(.WouldBlock, "")
+    }
+    ..
+}
+
+test "a blocked file read discards both multipart prefix and partial data" {
+    provide { std.sys.Host, BlockedRead } {
+        let response = transfer()
+        response.files.push_linear(std.os.from_raw(99))
+        response.sections = [Section { start: 0, length: 8 }]
+        response.parts = Multipart { boundary: "part", kind: "text/plain", size: 8 }
+        assert (try prepare_section(mut response)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+        assert response.tx.is_empty() && response.offset == 0
+        let Transfer { files, .. } = move response
+        for file in move files { let _ = std.os.into_raw(move file) }
+    }
+}
+
+test "the health route and queued pipeline stay independent of a full pool" {
+    provide { std.sys.Host, FakeSocket, std.os.Libc } {
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new(), queued_bytes: MAX_QUEUED_BYTES }
+        let client = fake_client(10)
+        defer close_client(move client)
+        client.rx.push_str("GET /_/health HTTP/1.1\r\nHost: test\r\n\r\nHEAD /file HTTP/1.0\r\nHost: test\r\n\r\n")
+        prepare_request(Config {}, [], jobs, mut clients, mut client)
+        assert (client.response.tx.to_str() ?? "").ends_with("\r\n\r\nOK")
+        assert advance_client(Config {}, [], jobs, mut clients, mut client, false)
+        assert (client.response.tx.to_str() ?? "").starts_with("HTTP/1.0 503 ")
+        assert (client.response.tx.to_str() ?? "").ends_with("\r\n\r\n")
+        let Clients { peers, .. } = move clients
+        for peer in move peers { close_client(move peer) }
+    }
+}
+
+test "queued file requests run in order as workers finish before clients read their responses" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, FakeSocket, std.sys.Poll.Test, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let jobs = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let results = std.sync.Channel.new<Job>(MAX_JOBS)
+        defer std.sync.Channel.close_drain(move results) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for client in move peers { close_client(move client) }
+        }
+        for id in 10..(MAX_JOBS + 14) {
+            std.sys.Poll.register(mut poller, id.to_i32(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+            let client = fake_client(id)
+            client.rx.push_str("GET /file HTTP/1.1\r\nHost: test\r\n\r\n")
+            prepare_request(Config {}, [], jobs, mut clients, mut client)
+            assert client.pending && client.response.tx.is_empty()
+            add_client(mut clients, move client)
+        }
+        close_client(take_client(mut clients, MAX_JOBS + 11)?)
+        for id in 10..(MAX_JOBS + 14) {
+            if id == MAX_JOBS + 11 { continue }
+            let job = match jobs.try_recv() {
+                .Ok(job) => job,
+                .Err(_) => fail NotFound {},
+            }
+            assert job.token == id
+            job.response.tx.push_str("waiting for reader")
+            match results.try_send(move job) {
+                .Ok(()) => (),
+                .Err(.Full { item }) => { discard_job(move item); fail NotFound {} },
+                .Err(.Closed { item }) => { discard_job(move item); fail NotFound {} },
+            }
+            receive_results(jobs, results, mut poller, mut clients)
+        }
+        assert clients.queued_bytes == 0 && clients.busy == 0
+        assert clients.peers.len_linear() == MAX_JOBS + 3
+    }
+}
+
+test "inactive body readers and suspended failed sockets release their clients on the next timer" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, FakeSocket, std.sys.Poll.Test, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        let reader = fake_client(10)
+        reader.rx.push_str("GET /_/health HTTP/1.1\r\nHost: test\r\nContent-Length: 6\r\n\r\nabc")
+        prepare_request(Config {}, [], jobs, mut clients, mut reader)
+        assert reader.response.tx.is_empty() && !reader.pending
+        add_client(mut clients, move reader)
+        let waiting = fake_client(999999)
+        waiting.pending = true
+        waiting.registered = false
+        waiting.body_sent = 54321
+        let cancelled = waiting.cancelled.share()
+        defer std.sync.Shared.release_atomic(move cancelled)
+        add_client(mut clients, move waiting)
+        check_clients(mut poller, mut clients, std.sys.Clock.now() + 30_000_000_000)
+        let Clients { peers, .. } = move clients
+        assert peers.len_linear() == 0
+        for client in move peers { close_client(move client) }
+        assert cancelled.with { flag => flag.load(.Relaxed) }
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("after 54321 bytes")
+    }
+}
+
+test "chunked drain stops at the next request across every split point" {
+    let wire = "2;x=1\r\nab\r\n1\r\nc\r\n0\r\nName: value\r\n\r\n"
+    for i in 0..wire.len() {
+        let rx = std.bytes.Bytes.new()
+        let body = RequestBody {}
+        rx.push_str(wire[0..i])
+        assert drain_body(mut body, mut rx) is .More
+        rx.push_str(wire[i..wire.len()])
+        rx.push_str("GET /next ")
+        assert drain_body(mut body, mut rx) is .Complete
+        assert rx.to_str()? == "GET /next "
+    }
+}

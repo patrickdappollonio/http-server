@@ -1,0 +1,107 @@
+namespace fileserver
+
+@derive(Copy)
+priv struct GzipEncoder {
+    bits: u64 = 0
+    count: u64 = 0
+    crc: u32 = 0
+    length: u64 = 0
+}
+
+priv fn gzip_put(mut g: GzipEncoder, value: u64, width: u64, mut out: Vec<u8>) {
+    g.bits |= value << g.count
+    g.count += width
+    while g.count >= 8 {
+        out.push((g.bits & 255).to_u8())
+        g.bits >>= 8
+        g.count -= 8
+    }
+}
+
+priv fn gzip_align(mut g: GzipEncoder, mut out: Vec<u8>) {
+    if g.count != 0 { gzip_put(mut g, 0, 8 - g.count, mut out) }
+}
+
+// RFC 1951 §3.2.6 assigns fixed codes in MSB order inside the LSB-first stream.
+priv fn gzip_symbol(mut g: GzipEncoder, n: u64, mut out: Vec<u8>) {
+    let (code, width): (u64, u64) = if n < 144 { (48 + n, 8) }
+        else if n < 256 { (256 + n, 9) }
+        else if n < 280 { (n - 256, 7) }
+        else { (n - 88, 8) }
+    gzip_put(mut g, std.compress.deflate.reverse_bits(code.to_u32(), width).to_u64(), width, mut out)
+}
+
+priv fn gzip_reference(mut g: GzipEncoder, length: u64, distance: u64, mut out: Vec<u8>) {
+    if length == 258 {
+        gzip_symbol(mut g, 285, mut out)
+    } else {
+        let n = length - 3
+        let extra = if n < 8 { 0 } else { 61 - n.leading_zeros() }
+        gzip_symbol(mut g, 257 + (n >> extra) + 4 * extra, mut out)
+        gzip_put(mut g, n & ((1 << extra) - 1), extra, mut out)
+    }
+    let d = distance - 1
+    let extra = if d < 4 { 0 } else { 62 - d.leading_zeros() }
+    let code = (d >> extra) + 2 * extra
+    gzip_put(mut g, std.compress.deflate.reverse_bits(code.to_u32(), 5).to_u64(), 5, mut out)
+    gzip_put(mut g, d & ((1 << extra) - 1), extra, mut out)
+}
+
+priv fn gzip_block(mut g: GzipEncoder, input: [u8], last: bool, mut out: Vec<u8>) {
+    let start = out.len()
+    let saved = g
+    let flag: u64 = if last { 1 } else { 0 }
+    gzip_put(mut g, 2 + flag, 3, mut out)
+    let table = Vec.filled<u16>(16384, 0)
+    let i: u64 = 0
+    while i + 3 <= input.len() {
+        let key = (input[i].to_u64() << 16) | (input[i + 1].to_u64() << 8) | input[i + 2].to_u64()
+        let slot = ((key * 2654435761) >> 18) & 16383
+        let prev = table[slot].to_u64()
+        table[slot] = (i + 1).to_u16()
+        if prev != 0 {
+            let at = prev - 1
+            let end = std.num.min(258, input.len() - i)
+            let n: u64 = 0
+            while n < end && input[at + n] == input[i + n] { n += 1 }
+            if n >= 3 {
+                gzip_reference(mut g, n, i - at, mut out)
+                i += n
+                continue
+            }
+        }
+        gzip_symbol(mut g, input[i].to_u64(), mut out)
+        i += 1
+    }
+    while i < input.len() {
+        gzip_symbol(mut g, input[i].to_u64(), mut out)
+        i += 1
+    }
+    gzip_symbol(mut g, 256, mut out)
+    if out.len() - start > input.len() + 4 {
+        out.truncate(start)
+        g = saved
+        gzip_put(mut g, flag, 3, mut out)
+        gzip_align(mut g, mut out)
+        out.push_u16_le(input.len().to_u16())
+        out.push_u16_le((65535 - input.len()).to_u16())
+        out.push_bytes(input)
+    }
+}
+
+priv fn gzip_encode(mut g: GzipEncoder, input: [u8], last: bool, mut out: Vec<u8>) {
+    if g.length == 0 { out.push_bytes([31, 139, 8, 0, 0, 0, 0, 0, 0, 255]) }
+    g.crc = std.hash.crc32_from(g.crc, input)
+    g.length += input.len()
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + 32768, input.len())
+        gzip_block(mut g, input[at..end], last && end == input.len(), mut out)
+        at = end
+    }
+    if last {
+        gzip_align(mut g, mut out)
+        out.push_u32_le(g.crc)
+        out.push_u32_le((g.length & 0xffffffff).to_u32())
+    }
+}
