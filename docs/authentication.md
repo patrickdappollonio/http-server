@@ -14,9 +14,11 @@ This is a more secure form of authentication. It uses [JSON Web Tokens](https://
 
 The way JWT tokens authenticate is, provided you pass the signing key to `http-server`, the server will validate the token's signature and, if the token is signed with the provided key, it will be considered valid. It will be invalid and rejected instead. As long as the signing key is not compromised, the token should be safe.
 
-Additionally, you can enable time validation for JWT claims `exp` and `nbf` by using the `--ensure-unexpired-jwt` flag. This will ensure that the token is not expired and that it's not used before its `nbf` claim. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
+Additionally, you can require dated tokens by using the `--ensure-unexpired-jwt` flag. A token is then rejected unless it carries the claims `exp` and `iat`, neither of them zero, with `exp` not yet passed and `iat` not in the future. Without the flag, `exp` and `nbf` are checked only when a token carries them. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
 
 Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
+
+In the request, sign-in and redirection lines of the logs, the token of the `Authorization` header and the value of every `token` querystring parameter are written as `REDACTED` wherever the URL of the request holds them, including its path and other parameters.
 
 If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
 
