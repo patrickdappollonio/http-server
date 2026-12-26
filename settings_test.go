@@ -469,6 +469,32 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 			settingsExpectAbsent(t, out, "hunter", "\"assword", "assword=")
 		})
 	}
+
+	// Command lines that look close to the mistakes above and are not one
+	starts := []struct {
+		name string
+		args []string
+		path string
+		want string
+	}{
+		{"a true or false flag followed by another flag", []string{"--gzip", "--path", "./site-fake"}, "/inside.txt", "inside the fake site"},
+		{"a good folder given twice, the last one served,", []string{"--path", "./other-fake", "-d", "./site-fake"}, "/inside.txt", "inside the fake site"},
+		{"a value that starts with a dash after an equals sign", []string{"--title=-draft-"}, "/", "<title>-draft-</title>"},
+	}
+
+	for _, tt := range starts {
+		t.Run(tt.name+" starts the server", func(t *testing.T) {
+			s := settingsRun{Args: tt.args, Files: map[string]string{
+				"site-fake/inside.txt": "inside the fake site",
+				"other-fake/other.txt": "inside the other fake site",
+			}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, tt.path, "", "", ""); got.Status != http.StatusOK || !strings.Contains(got.Body, tt.want) {
+				t.Errorf("GET %s = status %d and a body without %q:\n%s", tt.path, got.Status, tt.want, got.Body)
+			}
+		})
+	}
 }
 
 // settingsPrecedenceJourneys covers which value is used when a setting is
