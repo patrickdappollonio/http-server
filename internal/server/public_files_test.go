@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -271,4 +272,225 @@ func TestPathPrefixMaySpellAHiddenName(t *testing.T) {
 	addr := startSite(t, &Server{Path: served, PathPrefix: "/_redirects/"})
 
 	wantBody(t, addr, "/_redirects/page.txt", "page")
+}
+
+// link creates a symbolic link, as slash-separated paths, at name inside dir.
+func link(t *testing.T, target, dir, name string) {
+	t.Helper()
+
+	location := filepath.Join(dir, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+		t.Fatalf("unable to create folder for %q: %v", name, err)
+	}
+	if err := os.Symlink(filepath.FromSlash(target), location); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(location) })
+}
+
+// relink points an existing link somewhere else, in one step where the system
+// can rename over a link to a folder, which Windows can't.
+func relink(t *testing.T, target, dir, name string) {
+	t.Helper()
+
+	link(t, target, dir, name+".new")
+	if runtime.GOOS == "windows" {
+		os.Remove(filepath.Join(dir, name))
+	}
+	if err := os.Rename(filepath.Join(dir, name+".new"), filepath.Join(dir, name)); err != nil {
+		t.Fatalf("unable to re-point %q: %v", name, err)
+	}
+}
+
+func TestLinksLeadingOutsideAreNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":                "page",
+		".http-server.old.yaml":   outsideContent,
+		".http-server.d/note.txt": outsideContent,
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{
+		"private/note.txt":      outsideContent,
+		"private/doc.md":        outsideContent,
+		"served-too/note.txt":   outsideContent,
+		"private/deep/note.txt": outsideContent,
+	})
+
+	link(t, "../../outside.txt", served, "links/relative.txt")
+	link(t, parent+"/outside.txt", served, "links/absolute.txt")
+	link(t, "absolute.txt", served, "links/chain.txt")
+	link(t, parent+"/private", served, "links/folder")
+	link(t, parent+"/served-too/note.txt", served, "links/sibling.txt")
+	link(t, parent+"/private/doc.md", served, "links/doc.md")
+	link(t, parent, served, "links/parent")
+	link(t, "../.http-server.old.yaml", served, "links/settings.txt")
+	link(t, "../.http-server.d", served, "links/hidden")
+	link(t, "../page.txt", served, "links/inside.txt")
+	link(t, parent+"/outside.txt", served, "index/index.html")
+	link(t, parent+"/outside.txt", served, "index-htm/index.htm")
+	link(t, parent+"/private/doc.md", served, "readme/README.md")
+	writeFiles(t, served, map[string]string{"readme/page.txt": "page"})
+
+	for _, renderAll := range []bool{false, true} {
+		addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server", FullMarkdownRender: renderAll})
+
+		for _, target := range []string{
+			"/links/relative.txt",
+			"/links/absolute.txt",
+			"/links/absolute.txt/x",
+			"/links/chain.txt",
+			"/links/folder",
+			"/links/folder/",
+			"/links/folder/note.txt",
+			"/links/folder/deep/",
+			"/links/folder/missing.txt",
+			"/links/folder/note.txt/x",
+			"/links/sibling.txt",
+			"/links/doc.md",
+			"/links/parent/",
+			"/links/parent/outside.txt",
+			"/links/settings.txt",
+			"/links/hidden/",
+			"/links/hidden/note.txt",
+			"/index/",
+			"/index-htm/",
+			"/readme/README.md",
+		} {
+			t.Run(fmt.Sprintf("%s renderAll=%v", target, renderAll), func(t *testing.T) {
+				wantNotFound(t, addr, target)
+			})
+		}
+
+		if got := get(t, addr, "/links/?output=plain-list"); got.body != "inside.txt\n" {
+			t.Errorf("GET /links/ listing = %q, want only inside.txt", got.body)
+		}
+
+		got := get(t, addr, "/readme/")
+		if got.status != http.StatusOK || !strings.Contains(got.body, "page.txt") {
+			t.Errorf("GET /readme/ = %d, want a listing with page.txt", got.status)
+		}
+		if strings.Contains(got.body, outsideContent) || strings.Contains(got.body, "README.md") {
+			t.Error("GET /readme/ exposed a Markdown file from outside the served folder")
+		}
+	}
+}
+
+func TestLinksStayingInsideKeepWorking(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":          "page",
+		"sub/inner.txt":     "inner",
+		"data/home":         "<html>home</html>",
+		"data/doc":          "# Welcome",
+		"data/deep/far.txt": "far",
+	})
+	parent := filepath.Dir(served)
+
+	link(t, served, parent, "current")
+	link(t, "../page.txt", served, "links/relative.txt")
+	link(t, served+"/page.txt", served, "links/absolute.txt")
+	link(t, parent+"/current/page.txt", served, "links/roundabout.txt")
+	link(t, "relative.txt", served, "links/chain.txt")
+	link(t, "../sub", served, "links/folder")
+	link(t, served+"/sub", served, "links/absolute-folder")
+	link(t, "../data/deep", served, "links/deep")
+	link(t, "deep/../home", served, "links/after-folder.html")
+	link(t, "..", served, "links/top")
+	link(t, "../data/home", served, "index/index.html")
+	link(t, "../data/doc", served, "readme/README.md")
+
+	addr := startSite(t, &Server{Path: served})
+
+	wantBody(t, addr, "/links/relative.txt", "page")
+	wantBody(t, addr, "/links/absolute.txt", "page")
+	wantBody(t, addr, "/links/roundabout.txt", "page")
+	wantBody(t, addr, "/links/chain.txt", "page")
+	wantBody(t, addr, "/links/folder/inner.txt", "inner")
+	wantBody(t, addr, "/links/absolute-folder/inner.txt", "inner")
+	wantBody(t, addr, "/links/top/page.txt", "page")
+	wantBody(t, addr, "/index/", "<html>home</html>")
+
+	// "deep/.." is the parent of the folder "deep" leads to, not of the link.
+	wantBody(t, addr, "/links/after-folder.html", "<html>home</html>")
+	if got := get(t, addr, "/links/after-folder.html").header.Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Errorf("Content-Type of a linked .html file = %q, want it chosen from the requested name", got)
+	}
+
+	if got := get(t, addr, "/readme/"); !strings.Contains(got.body, "Welcome") {
+		t.Errorf("GET /readme/ = %d, want the linked README rendered", got.status)
+	}
+	if got := get(t, addr, "/links/folder"); got.status != http.StatusMovedPermanently || got.header.Get("Location") != "/links/folder/" {
+		t.Errorf("GET /links/folder = %d to %q, want 301 to /links/folder/", got.status, got.header.Get("Location"))
+	}
+
+	want := "absolute-folder\nabsolute.txt\nafter-folder.html\nchain.txt\ndeep\nfolder\nrelative.txt\nroundabout.txt\ntop\n"
+	if got := get(t, addr, "/links/?output=plain-list"); got.body != want {
+		t.Errorf("GET /links/ listing = %q, want %q", got.body, want)
+	}
+}
+
+func TestRepointingTheServedFolderTakesEffect(t *testing.T) {
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{
+		"v1/page.txt":  "one",
+		"v2/page.txt":  "two",
+		"v2/fresh.txt": "fresh",
+	})
+	link(t, parent+"/current/page.txt", parent, "v1/same.txt")
+	link(t, parent+"/current/page.txt", parent, "v2/same.txt")
+	link(t, "v1", parent, "current")
+
+	addr := startSite(t, &Server{Path: filepath.Join(parent, "current")})
+	wantBody(t, addr, "/page.txt", "one")
+	wantBody(t, addr, "/same.txt", "one")
+	wantBody(t, addr, "/?output=plain-list", "page.txt\nsame.txt\n")
+
+	relink(t, "v2", parent, "current")
+	wantBody(t, addr, "/page.txt", "two")
+	wantBody(t, addr, "/same.txt", "two")
+	wantBody(t, addr, "/?output=plain-list", "fresh.txt\npage.txt\nsame.txt\n")
+}
+
+func TestKubernetesStyleMountSwapTakesEffect(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"..2026_01/page.txt": "one",
+		"..2026_02/page.txt": "two",
+	})
+	link(t, "..2026_01", served, "..data")
+	link(t, "..data/page.txt", served, "page.txt")
+
+	addr := startSite(t, &Server{Path: served})
+	wantBody(t, addr, "/page.txt", "one")
+
+	relink(t, "..2026_02", served, "..data")
+	if err := os.RemoveAll(filepath.Join(served, "..2026_01")); err != nil {
+		t.Fatal(err)
+	}
+	wantBody(t, addr, "/page.txt", "two")
+}
+
+func TestOrdinaryFilesKeepTheirAnswers(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "0123456789", "locked/page.txt": "page"})
+	addr := startSite(t, &Server{Path: served, ETagDisabled: true})
+
+	full := get(t, addr, "/page.txt")
+	if full.header.Get("Accept-Ranges") != "bytes" || full.header.Get("Last-Modified") == "" || full.header.Get("Content-Length") != "10" {
+		t.Errorf("GET /page.txt headers = %v, want ranges, modification time and length", full.header)
+	}
+
+	part := get(t, addr, "/page.txt", "Range: bytes=2-4")
+	if part.status != http.StatusPartialContent || part.body != "234" {
+		t.Errorf("GET /page.txt bytes 2-4 = %d %q, want 206 \"234\"", part.status, part.body)
+	}
+
+	// A name that is not valid UTF-8 is legal on Linux.
+	if err := os.WriteFile(filepath.Join(served, "caf\xe9.txt"), []byte("latin"), 0o644); err == nil {
+		wantBody(t, addr, "/caf%E9.txt", "latin")
+	}
+
+	locked := filepath.Join(served, "locked")
+	if err := os.Chmod(locked, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	wantBody(t, addr, "/locked/page.txt", "page")
 }
