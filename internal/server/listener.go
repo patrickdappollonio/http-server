@@ -13,6 +13,12 @@ import (
 // shutdownTimeout is how long a stop request waits for open connections.
 var shutdownTimeout = 5 * time.Minute
 
+// requestHeaderTimeout is how long a visitor has to send the headers of a request.
+var requestHeaderTimeout = 10 * time.Second
+
+// idleTimeout is how long a connection stays open between requests.
+var idleTimeout = 2 * time.Minute
+
 func (s *Server) ListenAndServe() error {
 	// Generate the appropriate templates for the entire server
 	dltemplates, err := s.generateTemplates()

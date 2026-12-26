@@ -81,12 +81,12 @@ func loggingStart(t *testing.T, stdout io.Writer) *loggingProgram {
 }
 
 // loggingStartBuilt is loggingStart for a program that is already compiled,
-// with its error output going to stderr.
-func loggingStartBuilt(t *testing.T, bin string, stdout, stderr io.Writer) *loggingProgram {
+// with its error output going to stderr and any extra flags it should get.
+func loggingStartBuilt(t *testing.T, bin string, stdout, stderr io.Writer, flags ...string) *loggingProgram {
 	t.Helper()
 
 	port := loggingFreePort(t)
-	cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--path", t.TempDir())
+	cmd := exec.Command(bin, append([]string{"--port", strconv.Itoa(port), "--path", t.TempDir()}, flags...)...)
 	cmd.Dir = t.TempDir()
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -459,13 +459,20 @@ func TestLoggingVersionReachesASlowReader(t *testing.T) {
 }
 
 // loggingBuildWithDeadline compiles the program with another shutdown deadline.
-// The build sees one extra source file that is never part of the repository.
 func loggingBuildWithDeadline(t *testing.T, deadline time.Duration) string {
+	t.Helper()
+
+	return loggingBuildWithInit(t, fmt.Sprintf("shutdownTimeout = %d", deadline))
+}
+
+// loggingBuildWithInit compiles the program with statements that run when the
+// server package starts, from a source file that is never in the repository.
+func loggingBuildWithInit(t *testing.T, statements string) string {
 	t.Helper()
 
 	dir := t.TempDir()
 	extra := filepath.Join(dir, "deadline.go")
-	source := fmt.Sprintf("package server\n\nfunc init() { shutdownTimeout = %d }\n", deadline)
+	source := fmt.Sprintf("package server\n\nfunc init() { %s }\n", statements)
 	if err := os.WriteFile(extra, []byte(source), 0o600); err != nil {
 		t.Fatalf("writing the extra source file: %v", err)
 	}
