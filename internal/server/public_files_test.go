@@ -921,3 +921,41 @@ func TestFolderNamedLikeAnIndexFileIsNotFound(t *testing.T) {
 		})
 	}
 }
+
+func TestUnreadableFileAnswersWithoutDetails(t *testing.T) {
+	// This process's memory opens like any file, but reading its start fails.
+	const folder = "/proc/self"
+	if f, err := os.Open(folder + "/mem"); err != nil {
+		t.Skipf("no file here opens and then fails to read: %v", err)
+	} else {
+		f.Close()
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	for name, tt := range map[string]struct {
+		server *Server
+		target string
+	}{
+		"a requested file":    {&Server{Path: folder}, "/mem"},
+		"the custom 404 page": {&Server{Path: served, CustomNotFoundPage: folder + "/mem"}, "/missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged serverLog
+			tt.server.LogOutput = &logged
+			addr := startSite(t, tt.server)
+
+			got := get(t, addr, tt.target)
+			if got.status != http.StatusInternalServerError {
+				t.Errorf("GET %s status = %d, want 500", tt.target, got.status)
+			}
+			for _, detail := range []string{"/proc", "input/output error"} {
+				if strings.Contains(got.body, detail) {
+					t.Errorf("GET %s = %q, want no mention of %q", tt.target, got.body, detail)
+				}
+				if !strings.Contains(logged.String(), detail) {
+					t.Errorf("GET %s logged %q, want it to mention %q", tt.target, logged.String(), detail)
+				}
+			}
+		})
+	}
+}
