@@ -92,6 +92,9 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 	first, second := token[:len(token)/2], token[len(token)/2:]
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 
+	// A header that decodes to {"alg":"HS256"}, with a signature no key made.
+	const unsigned = "eyJhbGciOiJIUzI1NiJ9.e30.c2ln"
+
 	// Go reads no parameter at all from a query with more than 10000 of them.
 	tooManyParams := strings.Repeat("&", 10_000)
 
@@ -273,6 +276,31 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
 			target:       "/s/%09/other.example?key=" + token + "&token=" + token,
 			wantLocation: "/%09/other.example?key=" + token,
+		},
+		{
+			name:         "path part sent as the token parameter is kept",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/report.pdf?token=report.pdf",
+			wantLocation: "https://example.test/report.pdf",
+		},
+		{
+			name:         "path part sent in the Authorization header is kept",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/report.pdf",
+			header:       "Authorization: Bearer report.pdf",
+			wantLocation: "https://example.test/report.pdf",
+		},
+		{
+			name:         "value sent as the token parameter and under another name is kept under the other name",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=abc&b=abc",
+			wantLocation: "https://example.test/x?a=1&b=abc",
+		},
+		{
+			name:         "token this server refuses, sent again under another name, is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + unsigned + "&b=" + unsigned,
+			wantLocation: "https://example.test/x?a=1",
 		},
 		{
 			name:         "off the site without a token",
@@ -544,9 +572,22 @@ func TestRedirectLogHidesToken(t *testing.T) {
 		{
 			name:   "token parameter without JWT",
 			rule:   "/go?token=:t&b=:b https://example.test/x?t=:t&b=:b temporary",
-			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
+			target: "/go?token=" + token + "&b=" + token,
 			noJWT:  true,
 			want:   `REDIR "/go?token=REDACTED&b=REDACTED" -> "https://example.test/x?t=REDACTED&b=REDACTED"` + temporary,
+		},
+		{
+			name:   "value that is no signed token, sent as the token parameter and under another name",
+			rule:   "/go?token=:t&b=:b https://example.test/x?token=:t&b=:b temporary",
+			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
+			noJWT:  true,
+			want:   `REDIR "/go?token=REDACTED&b=pass%2Bword+1" -> "https://example.test/x?token=REDACTED&b=pass+word 1"` + temporary,
+		},
+		{
+			name:   "path sent as the token parameter",
+			rule:   "/old/:splat?! /new/:splat temporary",
+			target: "/old/report.pdf?token=/old/report.pdf",
+			want:   `REDIR "/old/report.pdf?token=REDACTED" -> "/new/report.pdf?token=REDACTED"` + temporary,
 		},
 		{
 			name:   "token value that is part of the hidden mark",
@@ -592,6 +633,15 @@ func TestRequestLogHidesToken(t *testing.T) {
 	partlyEncoded := percentEncode(token[:20]) + token[20:]
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 	const passed = `: user: "alice"`
+
+	// The headers decode to {"alg":"HS256"}, to the same behind spaces, and to
+	// {"typ":"JWT"}. No key made the signature of unsigned.
+	const (
+		header       = "eyJhbGciOiJIUzI1NiJ9"
+		paddedHeader = "ICAg" + header
+		noAlgHeader  = "eyJ0eXAiOiJKV1QifQ"
+		unsigned     = header + ".e30.c2ln"
+	)
 
 	files := map[string]string{
 		"a.txt":                            "hello",
@@ -661,9 +711,74 @@ func TestRequestLogHidesToken(t *testing.T) {
 		},
 		{
 			name:        "token parameter copied under another name without JWT",
-			target:      "/a.txt?token=pass%2Bword+1&b=pass%2Bword+1",
+			target:      "/a.txt?token=" + token + "&b=" + token,
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?b=REDACTED&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token this server refuses, copied under another name",
+			target:      "/a.txt?token=" + unsigned + "&x=" + unsigned,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "path sent as the token parameter",
+			target:      "/a.txt?token=/a.txt",
+			wantRequest: `GET "/a.txt?token=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "path sent as the token parameter beside a token in the Authorization header",
+			target:      "/a.txt?token=/a.txt",
+			header:      "Authorization: Bearer " + token,
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "part of the path sent as a second token parameter",
+			target:      "/docs/" + token + "/a.txt?token=" + token + "&token=docs",
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "path sent in the Authorization header and under another name",
+			target:      "/a.txt?x=/a.txt",
+			header:      "Authorization: Bearer /a.txt",
+			wantRequest: `GET "/a.txt?x=%2Fa.txt" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "value that is no signed token, sent as the token parameter and under another name",
+			target:      "/a.txt?token=pass%2Bword+1&b=pass%2Bword+1",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?b=pass%2Bword+1&token=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "value with two parts",
+			target:      "/a.txt?token=" + header + ".e30&x=" + header + ".e30",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=eyJhbGciOiJIUzI1NiJ9.e30" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "value with four parts",
+			target:      "/a.txt?token=" + unsigned + ".c2ln&x=" + unsigned + ".c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=eyJhbGciOiJIUzI1NiJ9.e30.c2ln.c2ln" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "value whose first part is no JSON object",
+			target:      "/a.txt?token=abc.e30.c2ln&x=abc.e30.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=abc.e30.c2ln" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "value whose first part names no algorithm",
+			target:      "/a.txt?token=" + noAlgHeader + ".e30.c2ln&x=" + noAlgHeader + ".e30.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=eyJ0eXAiOiJKV1QifQ.e30.c2ln" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "value with a part that is not base64url",
+			target:      "/a.txt?token=" + header + ".e~30.c2ln&x=" + header + ".e~30.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=eyJhbGciOiJIUzI1NiJ9.e~30.c2ln" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token parameter among too many parameters, copied into the path",
@@ -672,25 +787,25 @@ func TestRequestLogHidesToken(t *testing.T) {
 		},
 		{
 			name:        "short token that ends inside the start of a longer one",
-			target:      "/a.txt?token=abcd&token=bc&x=abcx-bcd",
+			target:      "/a.txt?token=" + paddedHeader + ".pp.ssss&token=" + header + ".pp.s&x=" + paddedHeader + ".pp.sx-" + header + ".pp.ss",
 			noJWT:       true,
-			wantRequest: `GET "/a.txt?token=REDACTED&x=aREDACTEDx-REDACTEDd" -- HTTP/1.1 200 OK`,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=ICAgREDACTEDx-REDACTEDs" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token inside a longer token",
-			target:      "/a.txt?token=secret&token=ecr&x=secret.ecru",
+			target:      "/a.txt?token=" + paddedHeader + ".pp.ssss&token=" + header + ".pp.ss&x=" + paddedHeader + ".pp.ssss-" + header + ".pp.ssu",
 			noJWT:       true,
-			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED.REDACTEDu" -- HTTP/1.1 200 OK`,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED-REDACTEDu" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "two tokens that overlap",
-			target:      "/a.txt?token=abc&token=cde&x=1abcde2",
+			target:      "/a.txt?token=" + header + ".pp." + header + "&token=" + header + ".qq.ss&x=1" + header + ".pp." + header + ".qq.ss2",
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?token=REDACTED&x=1REDACTED2" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token that overlaps a copy of itself",
-			target:      "/a.txt?token=abab&x=1ababab2",
+			target:      "/a.txt?token=" + header + "." + header + "." + header + "&x=1" + header + "." + header + "." + header + "." + header + "2",
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?token=REDACTED&x=1REDACTED2" -- HTTP/1.1 200 OK`,
 		},
@@ -850,6 +965,9 @@ func TestCacheControlBehindLogin(t *testing.T) {
 		{name: "redirect to a destination with a token", login: bearer, target: "/fixed", anonymous: true, wantStatus: 301, want: notStored},
 		{name: "directory without its slash with the token in the URL", login: bearer, target: "/dir?token=" + token, anonymous: true, wantStatus: 301, want: notStored},
 		{name: "index file with the token in the URL", login: bearer, target: "/index.html?token=" + token, anonymous: true, wantStatus: 301, want: notStored},
+
+		{name: "redirect with the token in the Authorization header", login: bearer, target: "/plain", wantStatus: 301, want: notStored},
+		{name: "redirect with an Authorization header that holds no signed token", login: bearer, target: "/plain", header: "Authorization: Bearer not-a-token", anonymous: true, wantStatus: 301, want: notStored},
 
 		{name: "redirect without a token", login: bearer, target: "/plain", anonymous: true, wantStatus: 301, want: ""},
 		{name: "static asset", login: bearer, target: "/_/assets/style.css", anonymous: true, wantStatus: 200, want: assetPolicy},
