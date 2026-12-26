@@ -800,6 +800,39 @@ func settingsNameJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	guesses := []struct {
+		name string
+		want string
+	}{
+		{"pasword", "password"},
+		{"passwd", "password"},
+		{"usrname", "username"},
+		{"jwt_key", "jwt-key"},
+		{"jwtkey", "jwt-key"},
+		{"tile", "title"},
+		{"disable-markdwon", "disable-markdown"},
+		{"pass", ""},
+		{"host", ""},
+		{"user", ""},
+		{"key", ""},
+		{"core", ""},
+	}
+
+	for _, tt := range guesses {
+		t.Run("the unknown setting "+tt.name+" only gets a suggestion close to it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.name + ": fake\n"}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.name)
+
+			if tt.want == "" {
+				settingsExpectAbsent(t, out, "did you mean")
+				return
+			}
+
+			settingsExpectContains(t, out, "did you mean \""+tt.want+"\"")
+		})
+	}
+
 	shapes := []struct {
 		name    string
 		content string
