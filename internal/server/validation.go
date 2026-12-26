@@ -40,6 +40,17 @@ func (s *Server) Validate() error {
 		return fld.Tag.Get("flagName")
 	})
 
+	// A login needs both halves, and starting with only one would leave
+	// the site open or silently ignore what was configured. The messages
+	// don't include the values, as both are secrets.
+	if s.Username != "" && s.Password == "" {
+		return errors.New("a username was set without a password: set both the username and password settings, or neither")
+	}
+
+	if s.Password != "" && s.Username == "" {
+		return errors.New("a password was set without a username: set both the username and password settings, or neither")
+	}
+
 	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
 		return errors.New("unable to set custom 404 status code if no custom page was set")
