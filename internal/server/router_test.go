@@ -1,0 +1,241 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// routerSite is a running server and the log it writes.
+type routerSite struct {
+	*httptest.Server
+	log bytes.Buffer
+}
+
+// startRouterSite serves files, given by path and content, with the settings in s.
+func startRouterSite(t *testing.T, s *Server, files map[string]string) *routerSite {
+	t.Helper()
+
+	s.Path = t.TempDir()
+	for name, content := range files {
+		location := filepath.Join(s.Path, name)
+		if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+			t.Fatalf("failed to create directory for %q: %v", name, err)
+		}
+		if err := os.WriteFile(location, []byte(content), 0o600); err != nil {
+			t.Fatalf("failed to write file %q: %v", name, err)
+		}
+	}
+
+	site := &routerSite{}
+	s.LogOutput = &site.log
+	if s.PathPrefix == "" {
+		s.PathPrefix = "/"
+	}
+	s.etagMaxSizeBytes = 1 << 20
+
+	if err := s.LoadRedirectionsIfEnabled(); err != nil {
+		t.Fatalf("failed to load redirections: %v", err)
+	}
+
+	site.Server = httptest.NewServer(s.router())
+	t.Cleanup(site.Close)
+
+	return site
+}
+
+// get sends target to the server exactly as written, with optional header lines.
+func (site *routerSite) get(t *testing.T, target string, headers ...string) *http.Response {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", site.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to connect: %v", err)
+	}
+	defer conn.Close()
+
+	lines := append([]string{"GET " + target + " HTTP/1.1", "Host: files.example", "Connection: close"}, headers...)
+	fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
+
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("failed to read the answer to %q: %v", target, err)
+	}
+	res.Body.Close()
+
+	return res
+}
+
+// percentEncode writes every byte of text percent-encoded.
+func percentEncode(text string) string {
+	var b strings.Builder
+	for i := range len(text) {
+		fmt.Fprintf(&b, "%%%02x", text[i])
+	}
+	return b.String()
+}
+
+func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	encoded := percentEncode(token)
+
+	tests := []struct {
+		name         string
+		rule         string
+		target       string
+		header       string
+		noJWT        bool
+		wantLocation string
+	}{
+		{
+			name:         "keeping the query off the site drops the token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "encoded and repeated token parameters are dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?%74oken=" + encoded + "&a=1&token=" + token + "&t%6Fken=other",
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "token sent again under another name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&session=" + encoded + "&a=1",
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "token captured under another name is dropped",
+			rule:         "/go?session=:s&lang=:l https://example.test/x?s=:s&l=:l temporary",
+			target:       "/go?lang=en&session=" + token + "&token=" + token,
+			wantLocation: "https://example.test/x?s=&l=en",
+		},
+		{
+			name:         "token captured from the path is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + token + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token captured while still encoded is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + url.PathEscape(encoded) + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token from the Authorization header is dropped",
+			rule:         "/go?session=:s https://example.test/x?s=:s temporary",
+			target:       "/go?session=" + token,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?s=",
+		},
+		{
+			name:         "full URL naming this site drops the token",
+			rule:         "/go?! http://files.example/x temporary",
+			target:       "/go?a=1&token=" + token,
+			wantLocation: "http://files.example/x?a=1",
+		},
+		{
+			name:         "scheme-relative destination drops the token",
+			rule:         "/go?! //example.test/x temporary",
+			target:       "/go?a=1&token=" + token,
+			wantLocation: "//example.test/x?a=1",
+		},
+		{
+			name:         "captured value naming another site drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=https://example.test/x&key=" + token + "&token=" + token,
+			wantLocation: "https://example.test/x?key=",
+		},
+		{
+			name:         "captured backslashes naming another site drop the token",
+			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
+			target:       "/s/%5C%5Cother.example?key=" + token + "&token=" + token,
+			wantLocation: `/\other.example?key=`,
+		},
+		{
+			name:         "backslash behind a dot segment drops the token",
+			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
+			target:       "/s/%2E/%5C%5Cother.example?key=" + token + "&token=" + token,
+			wantLocation: `/\other.example?key=`,
+		},
+		{
+			name:         "captured tab naming another site drops the token",
+			rule:         "/s/:splat?key=:key /:splat?key=:key temporary",
+			target:       "/s/%09/other.example?key=" + token + "&token=" + token,
+			wantLocation: "/\t/other.example?key=",
+		},
+		{
+			name:         "off the site without a token",
+			rule:         "/go/:id?! https://example.test/:id temporary",
+			target:       "/go/7?a=1&b=2",
+			wantLocation: "https://example.test/7?a=1&b=2",
+		},
+		{
+			name:         "keeping the query on the site keeps the token",
+			rule:         "/old?! /new temporary",
+			target:       "/old?a=1&token=" + token,
+			wantLocation: "/new?a=1&token=" + token,
+		},
+		{
+			name:         "token captured for this site is kept",
+			rule:         "/old?token=:t /new?token=:t temporary",
+			target:       "/old?token=" + token,
+			wantLocation: "/new?token=" + token,
+		},
+		{
+			name:         "captured dot segments on the site keep the token",
+			rule:         "/s/:splat?! /:splat temporary",
+			target:       "/s/a/../b?token=" + token,
+			wantLocation: "/b?token=" + token,
+		},
+		{
+			name:         "without JWT the kept query is unchanged",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=abc",
+			noJWT:        true,
+			wantLocation: "https://example.test/x?a=1&token=abc",
+		},
+		{
+			name:         "without JWT a captured token parameter is unchanged",
+			rule:         "/go?token=:t https://example.test/x?t=:t temporary",
+			target:       "/go?token=abc",
+			noJWT:        true,
+			wantLocation: "https://example.test/x?t=abc",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{JWTSigningKey: logEscapeKey}
+			if tt.noJWT {
+				s.JWTSigningKey = ""
+			}
+			site := startRouterSite(t, s, map[string]string{"_redirections": tt.rule})
+
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, tt.header)
+			}
+			res := site.get(t, tt.target, headers...)
+
+			if res.StatusCode != http.StatusFound {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, http.StatusFound)
+			}
+			if got := res.Header.Get("Location"); got != tt.wantLocation {
+				t.Errorf("GET %s redirected to %q, want %q", tt.target, got, tt.wantLocation)
+			}
+		})
+	}
+}
