@@ -512,21 +512,59 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Every path in the command line is checked, also one that a later path replaces
+	folders := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"the name of a setting after the short path flag, before a folder", []string{"-d", "disable-directory-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"disable-directory-listing\""}},
+		{
+			"a setting and its value after the path flag, before a folder",
+			[]string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
+			[]string{"\"--path\"", "\"disable-directory-listing: true\""},
+		},
+		{
+			"a flag joined to the path flag, before a folder",
+			[]string{"--path=--disable-directory-listing", "--path", "./site-fake"},
+			[]string{"\"--path\"", "\"--disable-directory-listing\""},
+		},
+		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"isable-listing\""}},
+		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\"", "\"./missing-fake\""}},
+		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\"", "\"./hello.txt\""}},
+	}
+
+	for _, tt := range folders {
+		t.Run(tt.name+" stops startup naming the flag and the path", func(t *testing.T) {
+			out := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/inside.txt": "inside the fake site"}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, append([]string{"not a directory"}, tt.want...)...)
+		})
+	}
+
 	// Command lines that look close to the mistakes above and are not one
 	starts := []struct {
 		name string
 		args []string
+		env  []string
 		path string
 		want string
 	}{
-		{"a true or false flag followed by another flag", []string{"--gzip", "--path", "./site-fake"}, "/inside.txt", "inside the fake site"},
-		{"a good folder given twice, the last one served,", []string{"--path", "./other-fake", "-d", "./site-fake"}, "/inside.txt", "inside the fake site"},
-		{"a value that starts with a dash after an equals sign", []string{"--title=-draft-"}, "/", "<title>-draft-</title>"},
+		{"a true or false flag followed by another flag", []string{"--gzip", "--path", "./site-fake"}, nil, "/inside.txt", "inside the fake site"},
+		{"a good folder given twice, the last one served,", []string{"--path", "./other-fake", "-d", "./site-fake"}, nil, "/inside.txt", "inside the fake site"},
+		{
+			"a folder in the command line over a path in the environment that is not a folder",
+			[]string{"--path", "./site-fake"},
+			[]string{"FILE_SERVER_PATH=./missing-fake"},
+			"/inside.txt", "inside the fake site",
+		},
+		{"a value that starts with a dash after an equals sign", []string{"--title=-draft-"}, nil, "/", "<title>-draft-</title>"},
 	}
 
 	for _, tt := range starts {
 		t.Run(tt.name+" starts the server", func(t *testing.T) {
-			s := settingsRun{Args: tt.args, Files: map[string]string{
+			s := settingsRun{Args: tt.args, Env: tt.env, Files: map[string]string{
 				"site-fake/inside.txt": "inside the fake site",
 				"other-fake/other.txt": "inside the other fake site",
 			}}.start(t, bin)
