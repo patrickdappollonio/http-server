@@ -60,7 +60,7 @@ There are three ways to configure the container:
 
 A setting that cannot be used stops the server at startup with a message that says what is wrong, instead of being ignored. This covers values that don't fit the setting (such as a port that is not a number), names in the configuration file that are not settings, a setting written twice in the configuration file in different capitals, an empty item in a list, and a configuration file that cannot be read or parsed, has more than one YAML document, or is a link to a missing file.
 
-The command line only takes flags. A word that is not a flag stops the server, so the folder to serve is always given with `--path`, and a true or false flag is written alone (`--gzip`) or with an equals sign (`--gzip=false`). A flag followed by another flag where its value goes also stops the server. To give a value that starts with a dash, join it to its flag with an equals sign, as in `--title=-draft-`.
+The command line only takes flags. A word that is not a flag stops the server, so the folder to serve is given with `--path`, and a true or false flag is written alone (`--gzip`) or with an equals sign (`--gzip=false`). A flag followed by another flag where its value goes also stops the server. To give a value that starts with a dash, join it to its flag with an equals sign, as in `--title=-draft-`.
 
 In the configuration file and in environment variables, true or false settings take `true`, `false`, `yes`, `no`, `on`, `off`, `1` and `0`.
 
