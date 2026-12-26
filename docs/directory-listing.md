@@ -112,6 +112,7 @@ When using markdown, consider:
   * Images loaded from the directory in use are supported, as well as 3rd party images
 * **Limitations**
   * Raw HTML within markdown files is left out by default, and each tag is replaced with `<!-- raw HTML omitted -->`. See [Raw HTML](#raw-html) to allow it
+  * Text inside a Mermaid diagram is not checked by `http-server`. See [Mermaid diagrams](#mermaid-diagrams)
   * Links and images whose address could run a script, such as `javascript:`, are kept without their address. This also applies to `file:` and `data:` addresses, except for embedded PNG, GIF, JPEG and WebP images
   * Code fences' syntax highlighting is not supported
   * Title anchors are not supported when file highlighting is in use, and viceversa
@@ -136,6 +137,10 @@ If you don't specify an alignment, the image will be set to its own paragraph bl
 #### Mermaid diagrams
 
 `http-server` supports Mermaid diagrams. Create a code block with the `mermaid` language, and the diagram will be rendered as an SVG image. Rendering happens client-side, and the Mermaid library (found in [`internal/server/assets`](../internal/server/assets)) is loaded only if a Mermaid code block is found.
+
+The text of a diagram is not filtered by `http-server`: it is handed as written to Mermaid in the visitor's browser, with Mermaid's default settings, and Mermaid decides what to do with any HTML in it. The bundled release is Mermaid 11.17.2. It has the fixes for the security advisories GitHub lists for earlier 11.x releases, which include diagram text running a script. Diagrams that ran a script in Chromium with the release bundled before no longer do, and a diagram that asked for a looser security level for itself did not get one.
+
+A problem found in Mermaid later applies to these pages until the bundled file is updated. If that matters for the people who can write Markdown files in the served folder, `--disable-markdown` is the only way to turn diagrams off.
 
 ### Markdown banner
 

@@ -82,12 +82,7 @@ When a client requests a file, the server checks if the file's extension or full
    http-server --force-download-extensions min.js,min.css
    ```
 
-3. Force download CSS files but exclude specific ones:
-   ```bash
-   http-server --force-download-extensions css --skip-force-download-files styles.css,themes/dark.css
-   ```
-
-4. Complex configuration in YAML:
+3. Complex configuration in YAML:
    ```yaml
    force-download-extensions:
      - css
