@@ -595,3 +595,82 @@ func TestActiveSettingsAndRulesAreHiddenUnderPublicNames(t *testing.T) {
 	relink(t, "config/next.yaml", served, ".http-server.yaml")
 	wantNotFound(t, addr, "/config/next.yaml")
 }
+
+func TestCustomNotFoundPage(t *testing.T) {
+	const secret = "# keep private"
+
+	newFiles := func(t *testing.T) (string, *Server) {
+		served := newSite(t, map[string]string{
+			"page.txt":              "page",
+			"app.yaml":              secret,
+			"rules.txt":             secret,
+			"_redirects":            secret,
+			".http-server.old.yaml": secret,
+			"folder/page.txt":       "page",
+		})
+		writeFiles(t, filepath.Dir(served), map[string]string{"pages/404.html": "custom page"})
+		return served, &Server{
+			Path:             served,
+			ConfigFilePrefix: ".http-server",
+			SettingsFile:     filepath.Join(served, "app.yaml"),
+			Port:             5000,
+			ETagMaxSize:      "5M",
+			LogOutput:        io.Discard,
+		}
+	}
+
+	useRulesFile := func(t *testing.T, served string) {
+		link(t, "rules.txt", served, "_redirections")
+	}
+
+	wrong := map[string]func(t *testing.T, served string) string{
+		"a folder":           func(_ *testing.T, served string) string { return filepath.Join(served, "folder") },
+		"the settings file":  func(_ *testing.T, served string) string { return filepath.Join(served, "app.yaml") },
+		"a settings name":    func(_ *testing.T, served string) string { return filepath.Join(served, ".http-server.old.yaml") },
+		"another rules name": func(_ *testing.T, served string) string { return filepath.Join(served, "_redirects") },
+		"the rules file": func(t *testing.T, served string) string {
+			useRulesFile(t, served)
+			return filepath.Join(served, "rules.txt")
+		},
+		"the rules name": func(t *testing.T, served string) string {
+			useRulesFile(t, served)
+			return filepath.Join(served, "_redirections")
+		},
+		"a link to a settings name": func(t *testing.T, served string) string {
+			link(t, ".http-server.old.yaml", served, "404.html")
+			return filepath.Join(served, "404.html")
+		},
+		"a copy of the settings file": func(t *testing.T, served string) string {
+			hardLink(t, served, "app.yaml", "404.html")
+			return filepath.Join(served, "404.html")
+		},
+	}
+
+	for name, choose := range wrong {
+		t.Run(name+" stops startup", func(t *testing.T) {
+			served, s := newFiles(t)
+			s.CustomNotFoundPage = choose(t, served)
+
+			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
+				t.Errorf("Validate() with a custom 404 page that is %s = %v, want an error about the page", name, err)
+			}
+		})
+
+		t.Run(name+" swapped in later is not served", func(t *testing.T) {
+			served, s := newFiles(t)
+			current := filepath.Join(filepath.Dir(served), "404.html")
+			link(t, "pages/404.html", filepath.Dir(served), "404.html")
+			s.CustomNotFoundPage = current
+			addr := startSite(t, s)
+
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			relink(t, filepath.ToSlash(choose(t, served)), filepath.Dir(served), "404.html")
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+			}
+		})
+	}
+}

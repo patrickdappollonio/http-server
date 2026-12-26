@@ -72,3 +72,21 @@ func TestRulesPipeStopsStartup(t *testing.T) {
 		t.Error("LoadRedirectionsIfEnabled() is stuck reading a named pipe")
 	}
 }
+
+func TestCustomNotFoundPageIsNotAPipe(t *testing.T) {
+	served := newSite(t, map[string]string{"404.html": "custom page"})
+	parent := filepath.Dir(served)
+	link(t, "served/404.html", parent, "404.html")
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(parent, "404.html")})
+	pipe(t, parent, "pipe.html")
+
+	s := &Server{Path: served, CustomNotFoundPage: filepath.Join(parent, "pipe.html"), ETagMaxSize: "5M", Port: 5000}
+	if err := s.Validate(); err == nil {
+		t.Error("Validate() accepted a named pipe as the custom 404 page")
+	}
+
+	relink(t, "pipe.html", parent, "404.html")
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	}
+}
