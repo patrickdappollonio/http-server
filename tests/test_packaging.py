@@ -8,8 +8,9 @@ import tempfile
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tools import build
 
@@ -134,6 +135,53 @@ class ArchiveTests(unittest.TestCase):
         )):
             with self.assertRaisesRegex(ValueError, "development"):
                 smoke_archive.check_version(self.root / "http-server", "2.10.4")
+
+    def test_windows_listing_labels(self):
+        from tools import smoke_archive
+
+        for key, offset, label in (
+            ("Tokyo Standard Time", "+0900", "JST"),
+            ("Afghanistan Standard Time", "+0430", "+0430"),
+            ("Marquesas Standard Time", "-0930", "-0930"),
+            ("SA Pacific Standard Time", "-0500", "-05"),
+            ("Eastern Standard Time", "-0500", "EST"),
+            ("Eastern Standard Time", "-0400", "EDT"),
+            ("Cen. Australia Standard Time", "+1030", "ACDT"),
+            ("Azores Standard Time", "+0000", "+00"),
+            ("Tokyo", "+0900", "+0900"),
+            ("Custom Standard Time", "-0500", "-0500"),
+            ("", "+0000", "UTC"),
+        ):
+            with self.subTest(key=key, offset=offset):
+                date = datetime.strptime(offset, "%z")
+                self.assertEqual(smoke_archive.listing_label(key, date), label)
+
+    def test_windows_smoke_rejects_wrong_html_labels(self):
+        from tools import smoke_archive
+
+        registry = MagicMock()
+        with (
+            patch.dict("sys.modules", winreg=registry),
+            patch.object(smoke_archive.os, "name", "nt"),
+            patch.object(smoke_archive, "windows_local_time") as local_time,
+            patch("http.client.HTTPConnection") as connection,
+        ):
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            for key, offset, wrong, expected in (
+                ("Afghanistan Standard Time", "+0430", "BOGUS", "+0430"),
+                ("Tokyo Standard Time", "+0900", "BOGUS", "JST"),
+                ("Tokyo Standard Time", "+0900", "+09", "JST"),
+            ):
+                with self.subTest(key=key, wrong=wrong):
+                    registry.QueryValueEx.return_value = (key, 1)
+                    local_time.return_value = datetime.strptime("2024-01-01" + offset, "%Y-%m-%d%z")
+                    response.read.return_value = (
+                        f'<li data-name="probe.txt"><span class="date">Jan 1, 2024 12:00am {wrong}</span></li>'
+                    ).encode()
+                    with self.assertRaises(ValueError) as error:
+                        smoke_archive.check_listing_dates(8080, {"probe.txt": 1704067200})
+                    self.assertIn(f"12:00am {expected}", str(error.exception))
 
     def test_publish_verifies_draft_assets_before_editing(self):
         from tools import release

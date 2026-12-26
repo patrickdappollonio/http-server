@@ -120,26 +120,109 @@ def windows_local_time(utc):
     return local.replace(tzinfo=timezone(local - utc.replace(tzinfo=None)))
 
 
-def listing_label(key, date, actual):
-    names = {
-        "UTC": {"+0000": "UTC"},
-        "Eastern Standard Time": {"-0500": "EST", "-0400": "EDT"},
-        "Central Standard Time": {"-0600": "CST", "-0500": "CDT"},
-        "Mountain Standard Time": {"-0700": "MST", "-0600": "MDT"},
-        "Pacific Standard Time": {"-0800": "PST", "-0700": "PDT"},
-        "GMT Standard Time": {"+0000": "GMT", "+0100": "BST"},
-    }
+FIXED_LABELS = {
+    "ACST": {"AUS Central Standard Time"},
+    "AEST": {"E. Australia Standard Time"},
+    "AWST": {"W. Australia Standard Time"},
+    "CAT": {"Namibia Standard Time", "South Sudan Standard Time", "Sudan Standard Time"},
+    "CST": {
+        "Canada Central Standard Time",
+        "Central America Standard Time",
+        "Central Standard Time (Mexico)",
+        "China Standard Time",
+        "Taipei Standard Time",
+    },
+    "EAT": {"E. Africa Standard Time"},
+    "EET": {"Kaliningrad Standard Time", "Libya Standard Time"},
+    "EST": {"Eastern Standard Time (Mexico)"},
+    "GMT": {"Greenwich Standard Time", "Sao Tome Standard Time"},
+    "HST": {"Hawaiian Standard Time"},
+    "IST": {"India Standard Time"},
+    "JST": {"Tokyo Standard Time"},
+    "KST": {"Korea Standard Time", "North Korea Standard Time"},
+    "MSK": {"Russian Standard Time", "Volgograd Standard Time"},
+    "MST": {"Mountain Standard Time (Mexico)", "US Mountain Standard Time", "Yukon Standard Time"},
+    "PKT": {"Pakistan Standard Time"},
+    "SAST": {"South Africa Standard Time"},
+    "UTC": {"UTC"},
+    "WAT": {"W. Central Africa Standard Time"},
+}
+
+SEASONAL_LABELS = {
+    ("ACST", "ACDT", "+1030"): {"Cen. Australia Standard Time"},
+    ("AEST", "AEDT", "+1100"): {"AUS Eastern Standard Time", "Tasmania Standard Time"},
+    ("AKST", "AKDT", "-0800"): {"Alaskan Standard Time"},
+    ("AST", "ADT", "-0300"): {"Atlantic Standard Time"},
+    ("CET", "CEST", "+0200"): {
+        "Central Europe Standard Time",
+        "Central European Standard Time",
+        "Romance Standard Time",
+        "W. Europe Standard Time",
+    },
+    ("CST", "CDT", "-0500"): {"Central Standard Time"},
+    ("CST", "CDT", "-0400"): {"Cuba Standard Time"},
+    ("EET", "EEST", "+0300"): {
+        "E. Europe Standard Time",
+        "Egypt Standard Time",
+        "FLE Standard Time",
+        "GTB Standard Time",
+        "Middle East Standard Time",
+        "West Bank Standard Time",
+    },
+    ("EST", "EDT", "-0400"): {
+        "Eastern Standard Time",
+        "Haiti Standard Time",
+        "Turks And Caicos Standard Time",
+        "US Eastern Standard Time",
+    },
+    ("GMT", "BST", "+0100"): {"GMT Standard Time"},
+    ("HST", "HDT", "-0900"): {"Aleutian Standard Time"},
+    ("IST", "IDT", "+0300"): {"Israel Standard Time"},
+    ("MST", "MDT", "-0600"): {"Mountain Standard Time"},
+    ("NST", "NDT", "-0230"): {"Newfoundland Standard Time"},
+    ("NZST", "NZDT", "+1300"): {"New Zealand Standard Time"},
+    ("PST", "PDT", "-0700"): {"Pacific Standard Time", "Pacific Standard Time (Mexico)"},
+}
+
+NUMERIC_ZONES = {
+    "Afghanistan Standard Time", "Altai Standard Time", "Arab Standard Time", "Arabian Standard Time",
+    "Arabic Standard Time", "Argentina Standard Time", "Astrakhan Standard Time",
+    "Aus Central W. Standard Time", "Azerbaijan Standard Time", "Azores Standard Time",
+    "Bahia Standard Time", "Bangladesh Standard Time", "Belarus Standard Time",
+    "Bougainville Standard Time", "Cape Verde Standard Time", "Caucasus Standard Time",
+    "Central Asia Standard Time", "Central Brazilian Standard Time", "Central Pacific Standard Time",
+    "Chatham Islands Standard Time", "Dateline Standard Time", "E. South America Standard Time",
+    "Easter Island Standard Time", "Ekaterinburg Standard Time", "Fiji Standard Time",
+    "Georgian Standard Time", "Greenland Standard Time", "Iran Standard Time", "Jordan Standard Time",
+    "Line Islands Standard Time", "Lord Howe Standard Time", "Magadan Standard Time",
+    "Magallanes Standard Time", "Marquesas Standard Time", "Mauritius Standard Time",
+    "Montevideo Standard Time", "Morocco Standard Time", "Myanmar Standard Time",
+    "N. Central Asia Standard Time", "Nepal Standard Time", "Norfolk Standard Time",
+    "North Asia East Standard Time", "North Asia Standard Time", "Omsk Standard Time",
+    "Pacific SA Standard Time", "Paraguay Standard Time", "Qyzylorda Standard Time",
+    "Russia Time Zone 10", "Russia Time Zone 11", "Russia Time Zone 3", "SA Eastern Standard Time",
+    "SA Pacific Standard Time", "SA Western Standard Time", "SE Asia Standard Time",
+    "Saint Pierre Standard Time", "Sakhalin Standard Time", "Samoa Standard Time",
+    "Saratov Standard Time", "Singapore Standard Time", "Sri Lanka Standard Time",
+    "Syria Standard Time", "Tocantins Standard Time", "Tomsk Standard Time", "Tonga Standard Time",
+    "Transbaikal Standard Time", "Turkey Standard Time", "UTC+12", "UTC+13", "UTC-02", "UTC-08",
+    "UTC-09", "UTC-11", "Ulaanbaatar Standard Time", "Venezuela Standard Time",
+    "Vladivostok Standard Time", "W. Mongolia Standard Time", "West Asia Standard Time",
+    "West Pacific Standard Time", "Yakutsk Standard Time",
+}
+
+
+def listing_label(key, date):
     offset = date.strftime("%z")
-    if key in names:
-        return names[key][offset]
-    numeric = {"E. South America Standard Time", "Lord Howe Standard Time",
-               "Nepal Standard Time", "Marquesas Standard Time", "Azores Standard Time"}
-    label = actual.rsplit(" ", 1)[-1]
-    if key in numeric or label.startswith(("+", "-")):
+    for label, zones in FIXED_LABELS.items():
+        if key in zones:
+            return label
+    for (standard, daylight, summer_offset), zones in SEASONAL_LABELS.items():
+        if key in zones:
+            return daylight if offset == summer_offset else standard
+    if key in NUMERIC_ZONES:
         return offset[:-2] if offset.endswith("00") else offset
-    if not label.isalpha():
-        raise ValueError(f"invalid {key} listing label {label!r}")
-    return label
+    return "UTC" if offset == "+0000" else offset
 
 
 def check_listing_dates(port, stamps):
@@ -169,7 +252,7 @@ def check_listing_dates(port, stamps):
             if output == "html":
                 hour = date.hour % 12 or 12
                 expected = f"{date:%b} {date.day}, {date.year} {hour}:{date:%M}{date.strftime('%p').lower()} "
-                expected += listing_label(key, date, actual)
+                expected += listing_label(key, date)
             else:
                 expected = date.isoformat().replace("+00:00", "Z")
             if actual != expected:
