@@ -18,6 +18,7 @@ pub struct Config {
     pub jwt_key: str = "",
     pub ensure_unexpired_jwt: bool = false,
     pub banner: str = "",
+    pub rendered_banner: str = "",
     pub disable_etag: bool = false,
     pub etag_max_size: u64 = 5242880,
     pub etag_size_label: str = "5M",
@@ -222,5 +223,6 @@ pub fn configure() -> Result<Option<Config>, str> needs { std.sys.Env, std.sys.F
     if validate_options(mut opts) is .Err(message) {
         return .Err("unable to validate configuration: $message")
     }
+    opts.config.rendered_banner = banner_html(opts.config.banner)
     .Ok(.Some(opts.config))
 }

@@ -1,7 +1,7 @@
 namespace fileserver
 
 test "directory URLs and titles escape by context while machine views keep raw names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site/z")?
         std.sys.write_text("site/_redirects", "")?
         std.sys.write_text("site/b", "")?
@@ -30,7 +30,7 @@ test "directory URLs and titles escape by context while machine views keep raw n
 }
 
 test "empty lists expose only supported output names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("empty")?
         let c = Config {}
         let html = render_page(c, "/", "empty", "", false)
@@ -51,7 +51,7 @@ test "empty lists expose only supported output names" {
 }
 
 test "the last index name wins and a single Markdown file bypasses output selection" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("site/index.md", "First")?
         std.sys.write_text("site/README.md", "Second")?
@@ -84,16 +84,18 @@ test "size units round ties to even and dates use the applicable local offset" {
     assert listing_size(1280) == "1.2 KB"
     assert listing_size(10752) == "10 KB"
     assert listing_size(1048576) == "1.0 MB"
-    let zone = time.TimeZone.fixed(-18000, "EST")
-    let epoch = std.time.Timestamp { ns: 0 }
-    assert listing_date(zone, epoch, true) == "Dec 31, 1969 7:00pm EST"
-    assert listing_date(zone, epoch, false) == "1969-12-31T19:00:00-05:00"
-    assert listing_date(time.TimeZone.utc(), epoch, true) == "Jan 1, 1970 12:00am UTC"
-    assert listing_date(time.TimeZone.utc(), epoch, false) == "1970-01-01T00:00:00Z"
+    provide { std.sys.Clock.Fixed } {
+        let zone: Option<time.TimeZone> = .Some(time.TimeZone.fixed(-18000, "EST"))
+        let epoch = std.time.Timestamp { ns: 0 }
+        assert listing_date(zone, epoch, true) == "Dec 31, 1969 7:00pm EST"
+        assert listing_date(zone, epoch, false) == "1969-12-31T19:00:00-05:00"
+        assert listing_date(.Some(time.TimeZone.utc()), epoch, true) == "Jan 1, 1970 12:00am UTC"
+        assert listing_date(.Some(time.TimeZone.utc()), epoch, false) == "1970-01-01T00:00:00Z"
+    }
 }
 
 test "directory listings and readmes stay within the served tree" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("outside", "private")?
         std.sys.write_text("site/content", "visible")?
@@ -108,7 +110,7 @@ test "directory listings and readmes stay within the served tree" {
 }
 
 test "terminal columns respect tabs and newlines in filenames" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site")?
         std.sys.write_text("site/left\tright", "")?
         std.sys.write_text("site/new\nline", "")?
@@ -120,7 +122,7 @@ test "terminal columns respect tabs and newlines in filenames" {
 }
 
 test "up links escape URL delimiters and file icons prefer exact names and prefixes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site")?
         for name in ["go.mod", "LICENSE", "Dockerfile.json", "main.js", "archive.tar.gz", ".env", "Pipfile.lock"] {
             std.sys.write_text("site/$name", "")?
@@ -138,7 +140,7 @@ test "up links escape URL delimiters and file icons prefer exact names and prefi
 }
 
 test "oversized Markdown tables fail only the affected page" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("site")?
         let source = "|"
         for _ in 0..512 { source.push("h|") }
@@ -152,5 +154,69 @@ test "oversized Markdown tables fail only the affected page" {
         assert render_page(c, "/", "site", "", false).status == 500
         assert render_page(c, "/README.md", "site/README.md", "", true).status == 500
         assert render_page(c, "/index.md", "site/index.md", "", true).status == 200
+    }
+}
+
+priv layer SeasonalClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns < 1_710_000_000_000_000_000 { -18000 } else { -14400 }
+    }
+}
+
+test "host listing offsets follow file dates when no local zone file exists" {
+    provide { std.sys.MemFs, SeasonalClock } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text("site/winter", "")?
+        std.sys.write_text("site/summer", "")?
+        std.sys.Fs.set_times("site/winter", .Omit, .At { value: std.time.Timestamp { ns: 1_704_067_200_000_000_000 } })?
+        std.sys.Fs.set_times("site/summer", .Omit, .At { value: std.time.Timestamp { ns: 1_719_792_000_000_000_000 } })?
+        let c = Config { path: "site" }
+        let html = render_page(c, "/", "site", "", false).body
+        assert html.contains("Dec 31, 2023 7:00pm -0500")
+        assert html.contains("Jun 30, 2024 8:00pm -0400")
+        let utc_html = render_page(Config { timezone: "UTC" }, "/", "site", "", false).body
+        assert utc_html.contains("Jan 1, 2024 12:00am UTC")
+        assert utc_html.contains("Jul 1, 2024 12:00am UTC")
+        for output in ["json", "terminal"] {
+            let local = render_page(c, "/", "site", output, false).body
+            assert local.contains("2023-12-31T19:00:00-05:00")
+            assert local.contains("2024-06-30T20:00:00-04:00")
+            let utc = render_page(Config { timezone: "UTC" }, "/", "site", output, false).body
+            assert utc.contains("2024-01-01T00:00:00Z")
+            assert utc.contains("2024-07-01T00:00:00Z")
+        }
+    }
+}
+
+test "directory and Markdown pages reuse the validated banner" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("site")?
+        std.sys.write_text("site/index.md", "Hello")?
+        std.sys.Env.TestControl.push_arg("--path=site")
+        std.sys.Env.TestControl.push_arg("--banner=**Wel\ncome**")
+        let .Ok(.Some(c)) = configure() else {
+            assert false
+            return
+        }
+        c.banner = ""
+        let banner = "<p><strong>Welcome</strong></p>"
+        assert render_page(c, "/", "site", "", false).body.contains(banner)
+        assert render_page(c, "/index.md", "site/index.md", "", true).body.contains(banner)
+    }
+}
+
+test "system zone data supplies seasonal listing abbreviations" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        if !std.sys.Fs.exists("/usr/share/zoneinfo/America/Toronto")? { return }
+        let winter = std.time.Timestamp { ns: 1_704_067_200_000_000_000 }
+        let summer = std.time.Timestamp { ns: 1_719_792_000_000_000_000 }
+        for name in ["America/Toronto", ":/usr/share/zoneinfo/America/Toronto"] {
+            let zone = listing_zone(name)
+            assert listing_date(zone, winter, true) == "Dec 31, 2023 7:00pm EST"
+            assert listing_date(zone, summer, true) == "Jun 30, 2024 8:00pm EDT"
+        }
     }
 }

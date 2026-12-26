@@ -18,9 +18,17 @@ priv fn listing_size(bytes: u64) -> str {
     if decimal { "${rounded / 10}.${rounded % 10} ${units[i]}" } else { "$rounded ${units[i]}" }
 }
 
-priv fn listing_date(zone: time.TimeZone, t: std.time.Timestamp, pretty: bool) -> str {
-    let info = zone.offset_at_timestamp(t)
-    let offset = info.offset_secs.to_i64()
+priv fn listing_date(zone: Option<time.TimeZone>, t: std.time.Timestamp, pretty: bool) -> str needs { std.sys.Clock } {
+    let offset: i64 = 0
+    let abbrev = ""
+    if zone is .Some(tz) {
+        let info = tz.offset_at_timestamp(t)
+        offset = info.offset_secs.to_i64()
+        abbrev = info.abbrev
+    } else {
+        offset = std.sys.Clock.zone_offset(t) ?? 0
+        if pretty { abbrev = if offset == 0 { "UTC" } else { listing_offset(offset, "") } }
+    }
     let dt = std.time.at_offset(t, offset)
     if pretty {
         let month = std.time.format_civil(dt, "%b")
@@ -28,14 +36,19 @@ priv fn listing_date(zone: time.TimeZone, t: std.time.Timestamp, pretty: bool) -
         let clock = (hour + 11) % 12 + 1
         let minute = std.time.format_civil(dt, "%M")
         let period = if hour < 12 { "am" } else { "pm" }
-        return "$month ${dt.date.day.to_u64()}, ${dt.date.year} $clock:$minute$period ${info.abbrev}"
+        return "$month ${dt.date.day.to_u64()}, ${dt.date.year} $clock:$minute$period $abbrev"
     }
     let stamp = std.time.format_civil(dt, "%FT%T")
     if offset == 0 { return "${stamp}Z" }
-    stamp.push(if offset < 0 { "-" } else { "+" })
+    stamp.push(listing_offset(offset, ":"))
+    stamp
+}
+
+priv fn listing_offset(offset: i64, separator: str) -> str {
+    let stamp = if offset < 0 { "-" } else { "+" }
     let seconds = if offset < 0 { (-offset).to_u64() } else { offset.to_u64() }
     std.text.push_u64_pad_start(mut stamp, seconds / 3600, 2, std.text.Char('0'))
-    stamp.push(":")
+    stamp.push(separator)
     std.text.push_u64_pad_start(mut stamp, seconds / 60 % 60, 2, std.text.Char('0'))
     stamp
 }
@@ -56,7 +69,7 @@ priv struct ListingJson {
     files: Vec<ListingJsonEntry>,
 }
 
-priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) -> Page {
+priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> Page needs { std.sys.Clock } {
     let response = ListingJson { current_path: url.clone(), parent_path: parent.clone(), files: [] }
     for file in files {
         response.files.push(ListingJsonEntry {
@@ -115,7 +128,7 @@ priv fn listing_columns(raw: str) -> str {
     out
 }
 
-priv fn listing_terminal(url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) -> str {
+priv fn listing_terminal(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> str needs { std.sys.Clock } {
     let raw = "Current directory: $url\n"
     if !parent.is_empty() { raw.push("Parent directory: $parent\n") }
     raw.push("\nType\tName\tSize\tModified\n----\t----\t----\t--------\n")
@@ -126,7 +139,7 @@ priv fn listing_terminal(url: str, parent: str, files: Vec<ListingEntry>, zone: 
     listing_columns(raw)
 }
 
-priv fn listing_output(c: Config, url: str, parent: str, files: Vec<ListingEntry>, output: str) -> Page needs { std.sys.Fs } {
+priv fn listing_output(c: Config, url: str, parent: str, files: Vec<ListingEntry>, output: str) -> Page needs { std.sys.Fs, std.sys.Clock } {
     match output {
         "json" => listing_json(url, parent, files, listing_zone(c.timezone)),
         "terminal" => listing_text(200, listing_terminal(url, parent, files, listing_zone(c.timezone))),

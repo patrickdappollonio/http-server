@@ -76,13 +76,12 @@ priv fn listing_header(c: Config, assets: str) -> str needs { std.sys.Fs } {
             """)
     }
     out.push("\n    </nav>\n  </div>\n</header>")
-    let banner = banner_html(c.banner.replace("\n", ""))
-    if !banner.is_empty() {
+    if !c.rendered_banner.is_empty() {
         out.push("""
 
             <section id="banner">
               <div class="container">
-                $banner
+                ${c.rendered_banner}
               </div>
             </section>
             """)
@@ -91,7 +90,7 @@ priv fn listing_header(c: Config, assets: str) -> str needs { std.sys.Fs } {
     out
 }
 
-priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEntry>, zone: time.TimeZone) {
+priv fn listing_table(mut out: str, url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) needs { std.sys.Clock } {
     out.push("""
 
             <div class="card-large">

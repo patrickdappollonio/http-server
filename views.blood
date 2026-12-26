@@ -42,16 +42,23 @@ priv fn listing_path(url: str, entry: ListingEntry) -> str {
     if entry.directory { "$path/" } else { path }
 }
 
-priv fn listing_zone(tz: str) -> time.TimeZone needs { std.sys.Fs } {
-    if tz.is_empty() || tz == "UTC" { return time.TimeZone.utc() }
+priv fn listing_zone_file(file: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve(file) ?? return .None
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, time.MAX_TZIF_BYTES) ?? return .None
+    (try time.TimeZone.parse(data.view_of())).ok()
+}
+
+priv fn listing_zone(tz: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    if tz.is_empty() || tz == "UTC" { return .Some(time.TimeZone.utc()) }
     let name = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
-    if name == "local" || name.starts_with("/") {
-        let file = if name == "local" { "/etc/localtime" } else { name }
-        let path = std.sys.Fs.resolve(file) ?? { return time.TimeZone.utc() }
-        let data = std.sys.Fs.read_regular_bounded_nofollow(path, time.MAX_TZIF_BYTES) ?? { return time.TimeZone.utc() }
-        return time.TimeZone.parse(data.view_of()) ?? time.TimeZone.utc()
+    if name == "local" {
+        if std.os.target() is .Windows { return .None }
+        return listing_zone_file("/etc/localtime")
     }
-    time.load_system(name) ?? time.TimeZone.utc()
+    if name.starts_with("/") {
+        return .Some(listing_zone_file(name) ?? time.TimeZone.utc())
+    }
+    .Some(time.load_system(name) ?? time.TimeZone.utc())
 }
 
 priv fn listing_files(c: Config, disk: str) -> Result<Vec<ListingEntry>, Page> needs { std.sys.Fs } {
@@ -85,7 +92,7 @@ priv fn listing_files(c: Config, disk: str) -> Result<Vec<ListingEntry>, Page> n
     .Ok(files)
 }
 
-pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page needs { std.sys.Fs } {
+pub fn render_page(c: Config, url: str, disk: str, output: str, single: bool) -> Page needs { std.sys.Fs, std.sys.Clock } {
     let files: Vec<ListingEntry> = []
     let markdown_file = ""
     let parent = listing_parent(c.prefix, url)

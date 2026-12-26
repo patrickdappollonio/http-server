@@ -1,0 +1,16 @@
+namespace fileserver
+
+test "unknown names preserve printable legacy text with one charset" {
+    let french = b"Ceci est le texte de la premi\xe8re page"
+    assert media_type("notes", french) == "text/plain; charset=ISO-8859-1"
+    assert media_type("notes.unknown", french) == "text/plain; charset=ISO-8859-1"
+    assert media_type("notes", b"\x00Ceci est le texte de la premi\xe8re page") == "application/octet-stream"
+}
+
+test "sniffed binary aliases differ from filename mappings" {
+    assert media_type("archive", b"\x1f\x8b\x08\x00").starts_with("application/x-gzip")
+    assert media_type("audio", b"RIFF\x00\x00\x00\x00WAVE") == "audio/wave; charset=utf-8"
+    assert media_type("movie", b"RIFF\x00\x00\x00\x00AVI ") == "video/avi; charset=utf-8"
+    assert media_type("stream", b"OggS\x00") == "application/ogg; charset=utf-8"
+    assert media_type("archive.gz", b"\x1f\x8b\x08\x00").starts_with("application/gzip")
+}
