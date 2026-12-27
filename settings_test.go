@@ -1893,6 +1893,30 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, s.refused(t), file)
 	})
 
+	folders := []struct {
+		name  string
+		files map[string]string
+		setup func(t *testing.T, dir string)
+	}{
+		{"a folder", map[string]string{".http-server/notes.txt": "fake notes"}, nil},
+		{"a link to a folder", map[string]string{"elsewhere/notes.txt": "fake notes"}, settingsLink("elsewhere", ".http-server")},
+	}
+
+	for _, tt := range folders {
+		t.Run(tt.name+" named like a settings file without extension is ignored", func(t *testing.T) {
+			s := settingsRun{Files: tt.files, Setup: tt.setup}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 for a served file, got %d", got.Status)
+			}
+
+			if got := s.get(t, "/.http-server/notes.txt", "", "", ""); got.Status != http.StatusNotFound {
+				t.Errorf("expected status 404 for a file in the folder, got %d", got.Status)
+			}
+		})
+	}
+
 	t.Run("a file nobody can read stops startup", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 			t.Skip("file permissions are not enforced here")
