@@ -30,7 +30,7 @@ release-tools:
 test-tools: export HTTP_SERVER_ARCHIVE := $(tools)/archive
 test-tools: release-tools
 	$(mirror) && \
-		for pkg in tools/build tools/build/archive tools/release tools/smoke tests/parity tests/benchmark; do \
+		for pkg in tools/build tools/build/archive tools/release tools/smoke tests/parity tests/benchmark tests/journeys; do \
 			(cd "$$pkg" && if test -f package.lock; then blood pkg fetch; fi && blood test) || exit 1; \
 		done
 

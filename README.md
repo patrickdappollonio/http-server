@@ -122,7 +122,7 @@ Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
 including its bundled standard library, along with Make and Git.
 `make build` uses the GitHub CLI (`gh`) to clone the pinned package source when
 `BLOOD_PKG_OFFICIAL_REPO` is unset. To use an existing mirror of the 0.0.23 tag,
-set `BLOOD_PKG_OFFICIAL_REPO` to its path.
+set `BLOOD_PKG_OFFICIAL_REPO` to its absolute local path.
 
 ```sh
 make build

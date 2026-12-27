@@ -4,10 +4,14 @@ Run the benchmark on one machine with Blood 0.0.23 and two compiled
 `http-server` executables. Use an optimized candidate and an official release
 for a release comparison. For a check on measurement noise, pass the same
 executable in both positions. Start in the repository root and pass absolute
-paths or paths relative to `tests/benchmark`.
+paths or paths relative to `tests/benchmark`. The setup uses Git and the
+GitHub CLI (`gh`) to fetch the pinned Blood mirror unless you have set
+`BLOOD_PKG_OFFICIAL_REPO` to the absolute local path of a trusted mirror.
 
 ```sh
-cd tests/benchmark
+mirror="$(blood run tools/build/main.blood -- repo)" &&
+cd tests/benchmark &&
+BLOOD_PKG_OFFICIAL_REPO="$mirror" blood pkg fetch
 blood run --release -- /path/to/candidate /path/to/release/http-server
 blood run --release -- /path/to/release/http-server /path/to/release/http-server
 ```
