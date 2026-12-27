@@ -12,8 +12,15 @@ import (
 	"strings"
 )
 
-// maxLinks is how many links a path can go through before it counts as a loop.
-const maxLinks = 255
+// A path that goes through more links than maxLinks, the limit Linux has, or
+// more segments than maxSegments, those of its links included, is a loop.
+const (
+	maxLinks    = 40
+	maxSegments = 1000
+)
+
+// errLoop is returned for paths that go over the limits.
+var errLoop = errors.New("path goes through too many links or folders")
 
 // errNotPublic is returned for files that exist but are not for visitors.
 var errNotPublic = errors.New("file is not public")
@@ -54,7 +61,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	location, err := evalLinks(filepath.Join(root, name))
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
+		if errors.Is(err, errLoop) || !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
 			// The failure may describe something outside the served folder.
 			return "", "", errNotPublic
 		}
@@ -242,10 +249,18 @@ func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 	})
 }
 
-// hasLink returns true if any segment of name, inside root, is a link.
+// hasLink returns true if a segment of name, inside root, is a link that can
+// be reached.
 func hasLink(root, name string) bool {
-	for ; name != "."; name = filepath.Dir(name) {
-		if info, err := os.Lstat(filepath.Join(root, name)); err == nil && isLink(info) { //nolint:gosec // only looks for links; files are opened through os.Root
+	location := root
+	for segment := range strings.SplitSeq(name, string(filepath.Separator)) {
+		location = filepath.Join(location, segment)
+
+		info, err := os.Lstat(location) //nolint:gosec // only looks for links; files are opened through os.Root
+		if err != nil {
+			return false
+		}
+		if isLink(info) {
 			return true
 		}
 	}
@@ -266,13 +281,19 @@ func evalLinks(location string) (string, error) {
 	resolved := volume + separator
 	pending := strings.Split(location[len(volume):], separator)
 
-	for links := 0; len(pending) > 0; {
+	for links, segments := 0, 0; len(pending) > 0; {
 		segment := pending[0]
 		pending = pending[1:]
 
 		if segment == "" || segment == "." {
 			continue
 		}
+
+		segments++
+		if segments > maxSegments {
+			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+		}
+
 		if segment == ".." {
 			resolved = filepath.Dir(resolved)
 			continue
@@ -302,7 +323,7 @@ func evalLinks(location string) (string, error) {
 
 		links++
 		if links > maxLinks {
-			return "", fmt.Errorf("too many links in %q", location)
+			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
 		}
 
 		target = filepath.FromSlash(target)
