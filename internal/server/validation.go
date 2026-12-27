@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/patrickdappollonio/http-server/internal/common"
@@ -143,14 +145,20 @@ func (s *Server) Validate() error {
 
 	// Check that visitors can get the custom CSS file
 	if s.CustomCSS != "" {
+		// Requests are also refused for a hidden name before links are followed
+		hidden := slices.ContainsFunc(strings.Split(stylesheet, string(filepath.Separator)), s.isFiltered)
+
 		f, err := s.openPublic(stylesheet)
-		if err != nil {
+		if err == nil {
+			f.Close()
+		}
+
+		if hidden || err != nil {
 			return fmt.Errorf(
 				"css file %s can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
 				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
 			)
 		}
-		f.Close()
 	}
 
 	return nil
