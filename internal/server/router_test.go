@@ -1065,6 +1065,30 @@ func TestRequestLogHidesToken(t *testing.T) {
 			noJWT:       true,
 			wantRequest: `GET "/a?token=+REDACTED.txt" -- HTTP/1.1 404 Not Found`,
 		},
+		{
+			name:        "three parts after the word token in the path that are no token show whole",
+			target:      "/a%3Ftoken=plan.final.txt/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=plan.final.txt/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "text after the word token and a space in the path shows whole",
+			target:      "/a%3Ftoken=%20plan.final.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token= plan.final.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path whose first part names no algorithm shows whole",
+			target:      "/a%3Ftoken=" + noAlgHeader + ".e30.c2ln.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=eyJ0eXAiOiJKV1QifQ.e30.c2ln.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path with two parts shows whole",
+			target:      "/a%3Ftoken=" + header + ".e30/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=eyJhbGciOiJIUzI1NiJ9.e30/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
 	}
 
 	for _, tt := range tests {
