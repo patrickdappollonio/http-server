@@ -609,32 +609,39 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 
 	// Every path in the command line is checked, also one that a later path replaces
 	folders := []struct {
-		name string
-		args []string
-		want []string
+		name   string
+		args   []string
+		want   []string
+		absent string
 	}{
-		{"the name of a setting after the short path flag, before a folder", []string{"-d", "disable-directory-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"disable-directory-listing\""}},
+		{
+			"the name of a setting after the short path flag, before a folder",
+			[]string{"-d", "disable-directory-listing", "--path", "./site-fake"},
+			[]string{"\"-d\"", "\"--disable-directory-listing\""}, "path \"",
+		},
 		{
 			"a setting and its value after the path flag, before a folder",
 			[]string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
-			[]string{"\"--path\"", "\"disable-directory-listing: true\""},
+			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "listing: true",
 		},
 		{
 			"a flag joined to the path flag, before a folder",
 			[]string{"--path=--disable-directory-listing", "--path", "./site-fake"},
-			[]string{"\"--path\"", "\"--disable-directory-listing\""},
+			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "path \"",
 		},
-		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"isable-listing\""}},
-		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
-		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\"", "\"./missing-fake\""}},
-		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\"", "\"./hello.txt\""}},
+		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\""}, "isable-listing"},
+		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\""}, "missing-fake"},
+		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\""}, "missing-fake"},
+		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\""}, "hello.txt"},
 	}
 
 	for _, tt := range folders {
-		t.Run(tt.name+" stops startup naming the flag and the path", func(t *testing.T) {
+		t.Run(tt.name+" stops startup naming the flag and not the path", func(t *testing.T) {
 			out := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/inside.txt": "inside the fake site"}}.start(t, bin).refused(t)
 
-			settingsExpectContains(t, out, append([]string{"not a directory"}, tt.want...)...)
+			settingsExpectContains(t, out, "not a directory", "not shown")
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, tt.absent)
 		})
 	}
 
@@ -818,25 +825,6 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, out, "username", "password", "jwt-key")
 	})
 
-	// Only the secrets are left out of the messages
-	t.Run("another setting still shows its value", func(t *testing.T) {
-		out := settingsRun{Args: []string{"--pathprefix", "no-slashes-here"}}.start(t, bin).refused(t)
-
-		settingsExpectContains(t, out, "pathprefix", "no-slashes-here")
-	})
-
-	t.Run("a path that is not a folder still shows", func(t *testing.T) {
-		out := settingsRun{Args: []string{"--path", "missing-fake"}}.start(t, bin).refused(t)
-
-		settingsExpectContains(t, out, "path", "missing-fake")
-	})
-
-	t.Run("a path that is not a folder and is close to the name of a setting still shows", func(t *testing.T) {
-		out := settingsRun{Args: []string{"--path", "titles"}}.start(t, bin).refused(t)
-
-		settingsExpectContains(t, out, "path", "titles")
-	})
-
 	// A setting typed where a path goes can bring its secret along. Such a value
 	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
 	withheld := []struct {
@@ -882,22 +870,44 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	shown := []struct {
-		name  string
-		args  []string
-		value string
+	// Any other value can hold a secret too, as when two lines of a settings file run together
+	long := strings.Repeat("fake words ", 10) + "hunter2-fake"
+	unusable := []struct {
+		setting  string
+		value    string
+		variable string
+		accepted string
 	}{
-		{"a path with a space, close to the name of a setting", []string{"--path", "titles 2024"}, "titles 2024"},
-		{"a path with the name of a setting, a colon and a space", []string{"--path", "title: fake"}, "title: fake"},
-		{"a custom 404 page with a space", []string{"--custom-404", "missing page.html"}, "missing page.html"},
-		{"a stylesheet with a space", []string{"--custom-css-file", "my style.css"}, "my style.css"},
-		{"a path prefix with a space", []string{"--pathprefix", "/a b/"}, "/a b/"},
+		{"gzip", "true key hunter2-fake", "GZIP", "true or false"},
+		{"custom-404-code", "404 key hunter2-fake", "CUSTOM_404_CODE", "whole number"},
+		{"etag-max-size", "5M key hunter2-fake", "ETAG_MAX_SIZE", "B, K, M or G"},
+		{"force-download-extensions", "jpg\" key hunter2-fake", "FORCE_DOWNLOAD_EXTENSIONS", "commas"},
+		{"path", "site key hunter2-fake", "FILE_SERVER_PATH", "not a directory"},
+		{"pathprefix", "/site/ key hunter2-fake", "PATHPREFIX", "forward slash"},
+		{"title", long, "TITLE", "at most 100 characters"},
+		{"banner", strings.Repeat(long, 10), "BANNER", "at most 1000 characters"},
+		{"custom-css-file", "site.css key hunter2-fake", "CUSTOM_CSS_FILE", "a file that exists"},
 	}
 
-	for _, tt := range shown {
-		t.Run(tt.name+" that cannot be used still shows", func(t *testing.T) {
-			settingsExpectContains(t, settingsRun{Args: tt.args}.start(t, bin).refused(t), tt.value)
-		})
+	for _, tt := range unusable {
+		places := []struct {
+			name string
+			run  settingsRun
+			want string
+		}{
+			{"the command line", settingsRun{Args: []string{"--" + tt.setting + "=" + tt.value}}, tt.setting},
+			{"the environment", settingsRun{Env: []string{tt.variable + "=" + tt.value}}, "variable " + tt.variable},
+			{"the settings file", settingsRun{Files: map[string]string{file: tt.setting + ": '" + tt.value + "'\n"}}, file},
+		}
+
+		for _, place := range places {
+			t.Run("an unusable value for "+tt.setting+" in "+place.name+" stops startup without printing it", func(t *testing.T) {
+				out := place.run.start(t, bin).refused(t)
+
+				settingsExpectContains(t, out, tt.setting+"\"", place.want, tt.accepted)
+				settingsExpectAbsent(t, strings.ToLower(out), "hunter")
+			})
+		}
 	}
 
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
@@ -1707,33 +1717,41 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		{
 			name: "a port that is a service address in the environment",
 			run:  settingsRun{Env: []string{"FILE_SERVER_PORT=tcp://10.0.0.1:80"}, NoPortFlag: true},
-			want: []string{"FILE_SERVER_PORT", "tcp://10.0.0.1:80"},
+			want: []string{"\"port\"", "FILE_SERVER_PORT", "whole number"},
 		},
 		{
 			name: "a status code that is not a number in the environment",
 			run:  settingsRun{Env: []string{"CUSTOM_404_CODE=abc"}},
-			want: []string{"CUSTOM_404_CODE", "abc"},
+			want: []string{"\"custom-404-code\"", "CUSTOM_404_CODE", "whole number"},
 		},
 		{
 			name: "a true or false setting that is neither in the environment",
 			run:  settingsRun{Env: []string{"GZIP=sometimes"}},
-			want: []string{"GZIP", "sometimes"},
+			want: []string{"\"gzip\"", "GZIP", "true or false"},
 		},
 		{
 			name: "a port that is not a number in the settings file",
 			run:  settingsRun{Files: map[string]string{file: "port: eighty\n"}, NoPortFlag: true},
-			want: []string{file, "port", "eighty"},
+			want: []string{file, "\"port\"", "whole number"},
 		},
 		{
 			name: "a true or false setting that is neither in the settings file",
 			run:  settingsRun{Files: map[string]string{file: "cors: perhaps\n"}},
-			want: []string{file, "cors", "perhaps"},
+			want: []string{file, "\"cors\"", "true or false"},
+		},
+		{
+			name: "a port that is too large in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "port: 70000\n"}, NoPortFlag: true},
+			want: []string{file, "\"port\"", "at most 65535"},
 		},
 	}
 
 	for _, tt := range refusals {
 		t.Run(tt.name+" stops startup naming the setting", func(t *testing.T) {
-			settingsExpectContains(t, tt.run.start(t, bin).refused(t), tt.want...)
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000")
 		})
 	}
 
