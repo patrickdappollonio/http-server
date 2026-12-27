@@ -67,8 +67,8 @@ func TestLoggingLongTokensUsesLittleMemory(t *testing.T) {
 		want       string
 		wantAtMost uint64 // MiB
 	}{
-		{name: "token in the token parameter", target: "/a?token=" + long, want: `GET "/a?token=REDACTED" -- 200`, wantAtMost: 50},
-		{name: "token in the token parameter and in the path", target: "/" + half + "/a?token=" + half, want: `GET "/REDACTED/a?token=REDACTED" -- 200`, wantAtMost: 35},
+		{name: "token in the token parameter", target: "/a?token=" + long, want: `GET "/a?token=REDACTED" -- 200`, wantAtMost: 4},
+		{name: "token in the token parameter and in the path", target: "/" + half + "/a?token=" + half, want: `GET "/REDACTED/a?token=REDACTED" -- 200`, wantAtMost: 4},
 	}
 
 	for _, tt := range tests {
