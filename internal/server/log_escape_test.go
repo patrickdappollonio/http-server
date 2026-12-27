@@ -174,6 +174,11 @@ func TestWarningsHideTokens(t *testing.T) {
 			wantWarning: []string{"/a?token=REDACTED.txt"},
 		},
 		{
+			name:        "missing file without a token",
+			target:      "/docs/plan.final.txt?token=plan.final.txt",
+			wantWarning: []string{"/docs/plan.final.txt"},
+		},
+		{
 			name:        "name longer than the system takes",
 			target:      "/docs/" + token + strings.Repeat("a", 300) + "?token=" + token,
 			wantWarning: []string{"/docs/REDACTEDaaa"},
