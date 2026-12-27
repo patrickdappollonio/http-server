@@ -424,9 +424,9 @@ func knownSettings(flags *pflag.FlagSet) []string {
 // and the long ones that text editors put in its place.
 const dashes = "-\u2013\u2014"
 
-// reDashItem matches a dash that starts a list item after a comma, a space
-// or a quote.
-var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
+// reDashItem matches a dash after a comma, a space or a quote, with text right
+// after it as in a flag, and not with a space as in "Q1 - report.pdf".
+var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]+[^` + dashes + `\s,"]`)
 
 // valueMistakes reports each value in args that its flag accepts and that is
 // a mistake all the same, without the value when it may hold a secret.
