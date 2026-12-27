@@ -267,7 +267,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			name:         "captured parts with an encoded tab between them are kept",
 			rule:         "/go/:a/:b https://example.test/:a:b temporary",
 			target:       "/go/" + first + "%2509/" + second + "?token=" + token,
-			wantLocation: "https://example.test/" + first + "%09" + second,
+			wantLocation: "https://example.test/" + first + "%2509" + second,
 		},
 		{
 			name:         "captured parts that make no token are kept",
@@ -306,10 +306,10 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?key=",
 		},
 		{
-			name:         "captured value used as the whole destination drops the token even for a path on this site",
+			name:         "captured value used as the whole destination keeps the token for a path on this site",
 			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
 			target:       "/go?next=/account&key=" + token + "&token=" + token,
-			wantLocation: "/account?key=",
+			wantLocation: "/account?key=" + token,
 		},
 		{
 			name:         "captured backslashes stay on the site and keep the token",
@@ -392,6 +392,160 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			noJWT:        true,
 			wantLocation: "https://example.test/x?t=abc",
 		},
+		{
+			name:         "token with a tab inside the captured path is dropped when the query is kept",
+			rule:         "/go/:splat?! https://example.test/:splat temporary",
+			target:       "/go/" + first + "%09" + second + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token with a tab inside a captured parameter is dropped when the query is kept",
+			rule:         "/go?next=:next?! https://example.test/x?t=:next temporary",
+			target:       "/go?next=" + first + "%09" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?t=",
+		},
+		{
+			name:         "token with a tab sent again under another name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&session=" + first + "%09" + second + "&a=1",
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "token with a tab under a parameter whose name is badly encoded is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&%zz=" + first + "%09" + second + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token of the Authorization header with a new line under a parameter whose name is badly encoded is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&s%=" + first + "%0D%0A" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "parameter with a badly encoded name and a tab in its value is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&%zz=" + first + "%09x" + second,
+			wantLocation: "https://example.test/x?%25zz=" + first + "%09x" + second,
+		},
+		{
+			name:         "token with a tab right after a percent sign and a digit is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&x=%254" + first + "%09" + second,
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
+			name:         "badly encoded value with a tab is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&x=%zz" + first + "%09y" + second,
+			wantLocation: "https://example.test/x?x=%25zz" + first + "%2509y" + second,
+		},
+		{
+			name:         "badly encoded name with a tab is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&%zz" + first + "%09y" + second + "=1",
+			wantLocation: "https://example.test/x?%25zz" + first + "%2509y" + second + "=1",
+		},
+		{
+			name:         "value with a tab encoded twice is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&x=" + first + "%2509y" + second,
+			wantLocation: "https://example.test/x?x=" + first + "%2509y" + second,
+		},
+		{
+			name:         "token with a tab after badly encoded text in a value is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&x=%zz" + first + "%09" + second + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token with a new line before badly encoded text in a value is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&x=" + first + "%0A" + second + "%zz&b=2",
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token with a carriage return after badly encoded text in a name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&%zz" + first + "%0D" + second + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token with a tab in a badly encoded name that has a value is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&%zz" + first + "%09" + second + "=1&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token with a tab encoded twice in a value is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&x=" + first + "%2509" + second + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token with a new line and a carriage return encoded twice in a name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&" + first + "%250D%250A" + second + "=1&b=2",
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "encoded token with a tab encoded twice after badly encoded text is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&x=%zz" + percentEncode(first) + "%2509" + percentEncode(second) + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "captured path of this site behind a dot segment and a backslash stays on it and keeps the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/.%2F%5Cother.example&key=" + token + "&token=" + token,
+			wantLocation: "/%5Cother.example?key=" + token,
+		},
+		{
+			name:         "captured path of this site behind a tab keeps the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=%09/account&key=" + token + "&token=" + token,
+			wantLocation: "/account?key=" + token,
+		},
+		{
+			name:         "captured path of this site keeps the token when the query is kept",
+			rule:         "/go?next=:next?! :next temporary",
+			target:       "/go?next=/account&a=1&token=" + token,
+			wantLocation: "/account?a=1&token=" + token,
+		},
+		{
+			name:         "captured value with a backslash after its slash drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/%5Cother.example&key=" + token + "&token=" + token,
+			wantLocation: `/\other.example?key=`,
+		},
+		{
+			name:         "captured value with a tab between two slashes drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/%09/other.example&key=" + token + "&token=" + token,
+			wantLocation: "/\t/other.example?key=",
+		},
+		{
+			name:         "captured value with two slashes drops the token",
+			rule:         "/go?next=:next?! :next temporary",
+			target:       "/go?next=//other.example/x&a=1&token=" + token,
+			wantLocation: "//other.example/x?a=1",
+		},
+		{
+			name:         "two captured values that make two slashes together drop the token",
+			rule:         "/go?a=:a&b=:b&key=:key :a/:b?key=:key temporary",
+			target:       "/go?a=&b=/other.example&key=" + token + "&token=" + token,
+			wantLocation: "//other.example?key=",
+		},
+		{
+			name:         "captured value without a leading slash drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=account&key=" + token + "&token=" + token,
+			wantLocation: "/account?key=",
+		},
 	}
 
 	for _, tt := range tests {
@@ -457,7 +611,7 @@ func TestRedirectsMeantForThisSiteStayOnIt(t *testing.T) {
 		{name: "rule capturing two slashes", rule: splat, target: "/s//evil.example", wantStatus: 302, wantLocation: "/evil.example"},
 		{name: "rule written with a backslash after its slash", rule: `/go /\evil.example/x temporary`, target: "/go", wantStatus: 302, wantLocation: "/%5Cevil.example/x"},
 		{name: "rule capturing an ordinary path", rule: splat, target: "/s/docs/my%20file.txt", wantStatus: 302, wantLocation: "/docs/my file.txt"},
-		{name: "rule capturing a backslash into the query", rule: "/q?v=:v /find?v=:v temporary", target: "/q?v=a%5Cb", wantStatus: 302, wantLocation: `/find?v=a\b`},
+		{name: "rule capturing a backslash into the query", rule: "/q?v=:v /find?v=:v temporary", target: "/q?v=a%5Cb", wantStatus: 302, wantLocation: "/find?v=a%5Cb"},
 
 		{name: "rule naming another site", rule: offSite, target: "/out/x", wantStatus: 302, wantLocation: "//other.example/x"},
 		{name: "rule naming another site with a captured backslash", rule: offSite, target: "/out/a%5C%5Cb", wantStatus: 302, wantLocation: `//other.example/a\b`},
@@ -640,7 +794,7 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			rule:   "/go?token=:t&b=:b https://example.test/x?token=:t&b=:b temporary",
 			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
 			noJWT:  true,
-			want:   `REDIR "/go?token=REDACTED&b=pass%2Bword+1" -> "https://example.test/x?token=REDACTED&b=pass+word 1"` + temporary,
+			want:   `REDIR "/go?token=REDACTED&b=pass%2Bword+1" -> "https://example.test/x?token=REDACTED&b=pass%2Bword+1"` + temporary,
 		},
 		{
 			name:   "path sent as the token parameter",
@@ -660,6 +814,24 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			rule:   "/old/:splat?! https://example.test/:splat temporary",
 			target: "/old/a/b%20c?x=1&tokens=2",
 			want:   `REDIR "/old/a/b%20c?x=1&tokens=2" -> "https://example.test/a/b%20c?x=1&tokens=2"` + temporary,
+		},
+		{
+			name:   "token in the path after an encoded question mark, with the rest of the path shown",
+			rule:   "/s/:splat /files/:splat temporary",
+			target: "/s/a%3Ftoken=eyJhbGciOiJIUzI1NiJ9.e30.c2ln/plan.txt",
+			want:   `REDIR "/s/a%3Ftoken=REDACTED/plan.txt" -> "/files/a%3Ftoken=REDACTED/plan.txt"` + temporary,
+		},
+		{
+			name:   "token in the path after an encoded question mark, sent on in a parameter",
+			rule:   "/s/:splat /new?from=:splat temporary",
+			target: "/s/a%3Ftoken=x.token=eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
+			want:   `REDIR "/s/a%3Ftoken=x.token=REDACTED" -> "/new?from=a%3Ftoken%3Dx.token%3DREDACTED"` + temporary,
+		},
+		{
+			name:   "token in the path after an encoded question mark, sent on without the text before it",
+			rule:   "/s/:a/:b /files/:b temporary",
+			target: "/s/a%3Ftoken=/eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
+			want:   `REDIR "/s/a%3Ftoken=/REDACTED" -> "/files/REDACTED"` + temporary,
 		},
 	}
 
@@ -759,13 +931,15 @@ func TestRequestLogHidesToken(t *testing.T) {
 			name:        "token of an Authorization header with bearer in small letters copied into the path and under another name",
 			target:      "/docs/" + token + "/a.txt?session=" + token,
 			header:      "Authorization: bearer " + token,
-			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token of an Authorization header with BEARER in capitals and several spaces copied under another name",
 			target:      "/a.txt?session=" + encoded,
 			header:      "Authorization: BEARER    " + token,
-			wantRequest: `GET "/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token of an Authorization header with several spaces after Bearer copied into the path",
@@ -876,6 +1050,24 @@ func TestRequestLogHidesToken(t *testing.T) {
 			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED-REDACTEDu" -- HTTP/1.1 200 OK`,
 		},
 		{
+			name:        "path that starts with a token but not with a longer one that starts the same",
+			target:      "/" + header + ".pp.ssb/x?token=" + header + ".pp.ss&token=" + header + ".pp.ssa",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDb/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "path that starts with a longer token that starts with a shorter one",
+			target:      "/" + header + ".pp.ssab/x?token=" + header + ".pp.ss&token=" + header + ".pp.ssa",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDb/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token that begins inside another one and ends after it",
+			target:      "/" + paddedHeader + ".pp.ssssu/x?token=" + paddedHeader + ".pp.ss&token=" + header + ".pp.ssss",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDu/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
 			name:        "two tokens that overlap",
 			target:      "/a.txt?token=" + header + ".pp." + header + "&token=" + header + ".qq.ss&x=1" + header + ".pp." + header + ".qq.ss2",
 			noJWT:       true,
@@ -906,6 +1098,222 @@ func TestRequestLogHidesToken(t *testing.T) {
 			noJWT:       true,
 			wantRequest: `GET "/docs/../a.txt?b=a+b&x=1" -- HTTP/1.1 404 Not Found`,
 		},
+		{
+			name:        "path with an encoded question mark and the word token shows whole",
+			target:      "/a.txt%3Ftoken=/private/plan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=/private/plan.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "path with an encoded question mark and the word token shows whole beside a token parameter",
+			target:      "/a.txt%3Ftoken=/private/plan.txt?x=1&token=" + token,
+			wantPassed:  `JWT auth passed for url "/a.txt?token=/private/plan.txt"` + passed,
+			wantRequest: `GET "/a.txt?token=/private/plan.txt?token=REDACTED&x=1" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after an encoded question mark, with the rest of the path shown",
+			target:      "/a.txt%3Ftoken=" + unsigned + "/private/plan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED/private/plan.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path without a question mark",
+			target:      "/token=" + unsigned + "/a.txt",
+			noJWT:       true,
+			wantRequest: `GET "/token=REDACTED/a.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a question mark encoded twice",
+			target:      "/a.txt%253Ftoken%253D" + percentEncode(unsigned) + "%252Fplan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt%3Ftoken%3DREDACTED%2Fplan.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "tokens in the path after an encoded question mark and an encoded ampersand",
+			target:      "/a.txt%3Ftoken=" + unsigned + "%26x=1%26token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=1&token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a dot after it",
+			target:      "/a%3Ftoken=" + unsigned + ".",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED." -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a file extension after it",
+			target:      "/a%3Ftoken=" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with an encoded dot after it",
+			target:      "/a%3Ftoken=" + unsigned + "%2E",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED." -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "encoded token in the path with a dot encoded twice after it",
+			target:      "/a%253Ftoken%253D" + percentEncode(unsigned) + "%252Etxt/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a%3Ftoken%3DREDACTED%2Etxt/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a hyphen after it",
+			target:      "/a%3Ftoken=" + unsigned + "-/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with an underscore after it",
+			target:      "/a%3Ftoken=" + unsigned + "_",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a space before it",
+			target:      "/a%3Ftoken=%20" + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token= REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a space written as a plus sign before it, and a dot after it",
+			target:      "/a%3Ftoken=+" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=+REDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "three parts after the word token in the path that are no token show whole",
+			target:      "/a%3Ftoken=plan.final.txt/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=plan.final.txt/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "text after the word token and a space in the path shows whole",
+			target:      "/a%3Ftoken=%20plan.final.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token= plan.final.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path whose first part names no algorithm shows whole",
+			target:      "/a%3Ftoken=" + noAlgHeader + ".e30.c2ln.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=eyJ0eXAiOiJKV1QifQ.e30.c2ln.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path with two parts shows whole",
+			target:      "/a%3Ftoken=" + header + ".e30/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=eyJhbGciOiJIUzI1NiJ9.e30/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path before the word token shows whole",
+			target:      "/" + header + ".e30.eA/a%3Ftoken=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/eyJhbGciOiJIUzI1NiJ9.e30.eA/a?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in a path without the word token shows whole",
+			target:      "/a%3Fkey=" + header + ".e30.eA/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?key=eyJhbGciOiJIUzI1NiJ9.e30.eA/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path right after letters whose first part names no algorithm shows whole",
+			target:      "/a%3Ftoken=xy" + noAlgHeader + ".e30.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=xyeyJ0eXAiOiJKV1QifQ.e30.c2ln" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after the word token twice",
+			target:      "/a%3Ftoken=token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a token, a dot and the word token",
+			target:      "/a%3Ftoken=" + other + ".token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED.token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a value with a dot and the word token",
+			target:      "/a%3Ftoken=x.token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=x.token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after another one and the word token",
+			target:      "/a%3Ftoken=" + other + "token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after another one",
+			target:      "/a%3Ftoken=" + other + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path in quotes",
+			target:      "/a%3Ftoken=%22" + unsigned + "%22/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token="REDACTED"/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after the word Bearer",
+			target:      "/a%3Ftoken=Bearer%20" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=Bearer REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a dot",
+			target:      "/a%3Ftoken=." + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=.REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a second equals sign",
+			target:      "/a%3Ftoken==" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token==REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a zero width space",
+			target:      "/a%3Ftoken=%E2%80%8B" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=\u200bREDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after letters",
+			target:      "/a%3Ftoken=xy" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=xyREDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "tokens in later parts of the path",
+			target:      "/a%3Ftoken=x/" + unsigned + "/b%26c=" + other + "/d.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=x/REDACTED/b&c=REDACTED/d.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "encoded token in the path after the word token encoded twice",
+			target:      "/a%253F%2574oken%253D%2522" + url.PathEscape(percentEncode(unsigned)) + "%2522",
+			noJWT:       true,
+			wantRequest: `GET "/a%3F%74oken%3D%22REDACTED%22" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after an encoded word token and a cut off escape",
+			target:      "/a%253Ftoken%253D%254" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a%3Ftoken%3D%4REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path copied under a parameter",
+			target:      "/a%3Ftoken=" + unsigned + "?x=" + percentEncode(unsigned),
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED?x=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -930,6 +1338,12 @@ func TestRequestLogHidesToken(t *testing.T) {
 					gotPassed = line
 				case strings.HasPrefix(line, "GET "):
 					gotRequest, _, _ = strings.Cut(line, " (served in ")
+				default:
+					for _, secret := range []string{token, encoded, other, unsigned, percentEncode(unsigned)} {
+						if strings.Contains(line, secret) {
+							t.Errorf("GET %s left a token in the log line %q", tt.target, line)
+						}
+					}
 				}
 			}
 			if gotPassed != tt.wantPassed {
@@ -968,6 +1382,28 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 	}
 	rules := "/old?! /new temporary\n/go?! https://example.test/x temporary"
 
+	// One such value sent over and over.
+	repeated := strings.Repeat("&token="+signedStart+"c2ln", 9900)
+
+	// Values that each hold the shorter ones at their start or at their end:
+	// spaces before the JSON object make a longer first part, "ICAg" each.
+	var nestedSigned, nestedText strings.Builder
+	for i := 1; i <= 260; i++ {
+		start := strings.Repeat("ICAg", i) + signedStart
+		for _, end := range []string{strings.Repeat("abcd", i), strings.Repeat("abcd", 260-i) + "ab"} {
+			nestedSigned.WriteString("&token=" + start + end)
+		}
+	}
+	for range 180 {
+		nestedText.WriteString(strings.Repeat("ICAg", 260) + signedStart + strings.Repeat("abcd", 260) + ".")
+	}
+
+	// Paths with many signed tokens after the word token.
+	var manyInPath strings.Builder
+	for i := range 28_000 {
+		fmt.Fprintf(&manyInPath, "token=%s%x/", signedStart, 0x10000+i)
+	}
+
 	tests := []struct {
 		name       string
 		target     string
@@ -979,6 +1415,15 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		{name: "file with a long parameter and values shaped like signed tokens", target: "/a.txt?x=" + strings.Repeat(signedStart+"10", 15_000) + manySigned.String(), wantStatus: 401},
 		{name: "redirect on this site with values shaped like signed tokens", target: "/old?x=1" + manySigned.String(), wantStatus: 302},
 		{name: "redirect to another site with values shaped like signed tokens", target: "/go?x=1" + manySigned.String(), wantStatus: 302},
+		{name: "file with a long parameter and one signed value repeated", target: "/a.txt?x=" + strings.Repeat(signedStart+"c2ln.", 15_000) + repeated, wantStatus: 401},
+		{name: "redirect to another site with one signed value repeated", target: "/go?x=1" + repeated, wantStatus: 302},
+		{name: "file with a long parameter and signed values that hold each other", target: "/a.txt?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 401},
+		{name: "redirect to another site with signed values that hold each other", target: "/go?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 302},
+		{name: "path with many signed tokens after the word token", target: "/" + manyInPath.String(), wantStatus: 401},
+		{name: "path with a long text that starts a JSON object everywhere", target: "/token=" + strings.Repeat("e3t7", 250_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with a long text that ends JSON objects everywhere", target: "/token=" + strings.Repeat("fX19", 250_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with a long text of quotes and backslashes", target: "/token=" + strings.Repeat("XFxc", 125_000) + strings.Repeat("Ilwi", 125_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with the word token over and over", target: "/" + strings.Repeat("token=", 170_000), wantStatus: 401},
 	}
 
 	for _, tt := range tests {
@@ -1159,8 +1604,8 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid Authorization header beside a rejected token parameter", target: "/a.txt?token=" + rejected, header: "Authorization: Bearer " + valid, wantStatus: 200},
 		{name: "Authorization header with several spaces after Bearer", target: "/a.txt", header: "Authorization: Bearer   " + valid, wantStatus: 200},
-		{name: "Authorization header with bearer in small letters", target: "/a.txt", header: "Authorization: bearer " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
-		{name: "Authorization header with BEARER in capitals", target: "/a.txt", header: "Authorization: BEARER " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header with bearer in small letters", target: "/a.txt", header: "Authorization: bearer " + valid, wantStatus: 200},
+		{name: "Authorization header with BEARER in capitals", target: "/a.txt", header: "Authorization: BEARER " + valid, wantStatus: 200},
 		{name: "Authorization header without the word Bearer", target: "/a.txt", header: "Authorization: " + valid, wantStatus: 200},
 
 		{name: "dated token with date checks", target: "/a.txt?token=" + dated, timed: true, wantStatus: 200},
@@ -1180,6 +1625,9 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "token without issue time copied into the path", target: "/" + noIssueTime + "/a.txt?token=" + noIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'iat' claim for url: /REDACTED/a.txt"},
 		{name: "zero expiry copied into the path", target: "/" + zeroExpiry + "/a.txt?token=" + zeroExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /REDACTED/a.txt"},
 		{name: "zero issue time in the Authorization header, copied into the path encoded", target: "/" + percentEncode(zeroIssueTime) + "/a.txt", header: "Authorization: Bearer " + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /REDACTED/a.txt"},
+		{name: "rejected token beside a path with an encoded question mark and the word token", target: "/a%3Ftoken=/plan.txt?token=" + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a?token=/plan.txt": `},
+		{name: "Authorization header with no space after Bearer", target: "/a.txt", header: "Authorization: Bearer" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header with a tab after bearer", target: "/a.txt", header: "Authorization: bearer\t" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 	}
 
 	for _, tt := range tests {

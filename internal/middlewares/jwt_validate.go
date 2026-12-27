@@ -63,7 +63,7 @@ func hasTokenShape(value string) bool {
 		return false
 	}
 
-	var header map[string]any
+	var header map[isAlg]json.RawMessage
 	for i, part := range parts {
 		decoded, err := base64.RawURLEncoding.DecodeString(part)
 		if err != nil {
@@ -74,23 +74,37 @@ func hasTokenShape(value string) bool {
 		}
 	}
 
-	alg, _ := header["alg"].(string)
-	return alg != ""
+	var alg string
+	return json.Unmarshal(header[true], &alg) == nil && alg != ""
 }
 
-// bearerToken returns the JWT token in the Authorization header of r.
+// isAlg keeps of a member name only whether it is "alg", so that a header with
+// many members does not fill a map with them.
+type isAlg bool
+
+// UnmarshalText sets k from the name of a member.
+func (k *isAlg) UnmarshalText(name []byte) error {
+	*k = string(name) == "alg"
+	return nil
+}
+
+// bearerToken returns the JWT token in the Authorization header of r: what
+// follows the word Bearer, in any letter case, and a space, or all of it.
 func bearerToken(r *http.Request) string {
-	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return withoutPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
 
-// authorizationToken returns the Authorization header of r without the word
-// Bearer, in any letter case, that it starts with.
+// authorizationToken returns what bearerToken does, also when no space follows
+// the word, so that a token refused for that is still known.
 func authorizationToken(r *http.Request) string {
-	const scheme = "Bearer"
+	return withoutPrefix(r.Header.Get("Authorization"), "Bearer")
+}
 
-	value := r.Header.Get("Authorization")
-	if len(value) >= len(scheme) && strings.EqualFold(value[:len(scheme)], scheme) {
-		return value[len(scheme):]
+// withoutPrefix returns value without prefix, in any letter case, that it may
+// start with.
+func withoutPrefix(value, prefix string) string {
+	if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
+		return value[len(prefix):]
 	}
 
 	return value
@@ -122,7 +136,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				return
 			}
 
-			urlPath := RequestTokens(r).HideIn(r.URL.Path)
+			urlPath := RequestTokens(r).HideInPath(r.URL.Path)
 
 			// Check for errors during parsing (includes signature validation errors and method mismatch errors)
 			tkn, err := jwt.ParseWithClaims(token, &claims, signMethod([]byte(jwtSigningKey)))

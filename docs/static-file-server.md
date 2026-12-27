@@ -18,6 +18,6 @@ A visitor has 10 seconds to send a request, including its body if it has one, an
 
 ## Logs
 
-`http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log or change how a line reads.
+`http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log.
 
-With or without authentication, the value of every `token` querystring parameter is written as `REDACTED`, and so is every other place in the URL that repeats a signed token the request carries: see [JWT authentication](authentication.md#jwt-authentication). Nothing else in a URL is hidden.
+With or without authentication, the value of every `token` querystring parameter is written as `REDACTED`, and so is every signed token anywhere after `token=` in the path, with any letters, digits, `-` and `_` right after it. Every other place in the URL that repeats one of those tokens, or a signed token the request carries, is hidden too: see [JWT authentication](authentication.md#jwt-authentication). Nothing else in a URL is hidden. Warnings about a request hide the same values.

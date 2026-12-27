@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -568,4 +570,124 @@ func TestLoggingDeadlineEndsTheProgram(t *testing.T) {
 		<-p.done
 		wantFailure(t, p)
 	})
+}
+
+// loggingPeakMemory returns the most memory the program has used so far, in MiB.
+func (p *loggingProgram) loggingPeakMemory(t *testing.T) int {
+	t.Helper()
+
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p.cmd.Process.Pid))
+	if err != nil {
+		t.Fatalf("reading the memory use of the program: %v", err)
+	}
+
+	peak := regexp.MustCompile(`(?m)^VmHWM:\s+(\d+) kB$`).FindSubmatch(status)
+	if peak == nil {
+		t.Fatalf("the system reports no memory use for the program:\n%s", status)
+	}
+
+	kib, err := strconv.Atoi(string(peak[1]))
+	if err != nil {
+		t.Fatalf("reading the memory use of the program: %v", err)
+	}
+
+	return kib >> 10
+}
+
+func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads the memory use of the program from /proc")
+	}
+
+	const (
+		visitors   = 30
+		wantAtMost = 300 // MiB
+
+		signedStart = "eyJhbGciOiJIUzI1NiJ9." // {"alg":"HS256"}
+	)
+
+	// The URLs are about as long as the server takes them.
+	long := signedStart + strings.Repeat("abcd", 120_000) + "." + strings.Repeat("abcd", 120_000)
+	half := signedStart + strings.Repeat("abcd", 60_000) + "." + strings.Repeat("abcd", 60_000)
+
+	// Tokens whose first part is one large JSON object.
+	object := func(members string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"`+members+`}`)) + ".."
+	}
+	var keys strings.Builder
+	for i := range 84_000 {
+		fmt.Fprintf(&keys, `,"%x":1`, i)
+	}
+
+	tests := []struct {
+		name       string
+		target     string
+		flags      []string
+		wantStatus int
+		wantInLog  string
+	}{
+		{
+			name:       "token parameter without a login",
+			target:     "/gone?token=" + long,
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
+		},
+		{
+			name:       "token parameter with an encoded end",
+			target:     "/gone?token=" + long + "%61%62%63%64",
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
+		},
+		{
+			name:       "token parameter copied under another name",
+			target:     "/gone?token=" + half + "&x=1%20" + half,
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED&x=1+REDACTED" -- HTTP/1.1 404`,
+		},
+		{
+			name:       "token parameter with a JWT login",
+			target:     "/gone?token=" + long,
+			flags:      []string{"--jwt-key", "a-signing-key-used-only-by-these-tests"},
+			wantStatus: 401,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 401`,
+		},
+		{
+			name:       "token with a huge array in its first part",
+			target:     "/gone?token=" + object(`,"a":[`+strings.Repeat("1,", 385_000)+`1]`),
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
+		},
+		{
+			name:       "token with thousands of keys in its first part",
+			target:     "/gone?token=" + object(keys.String()),
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
+		},
+	}
+
+	bin := loggingBuild(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := &loggingBuffer{}
+			p := loggingStartBuilt(t, bin, out, &loggingBuffer{}, tt.flags...)
+
+			var wg sync.WaitGroup
+			for range visitors {
+				wg.Go(func() {
+					if status, err := loggingGet(p.addr, tt.target, 30*time.Second); err != nil || status != tt.wantStatus {
+						t.Errorf("the request answered %d, error %v, want %d", status, err, tt.wantStatus)
+					}
+				})
+			}
+			wg.Wait()
+
+			loggingWaitFor(func() bool { return loggingLinesWith(out.String(), tt.wantInLog) >= visitors })
+			if got := loggingLinesWith(out.String(), tt.wantInLog); got != visitors {
+				t.Errorf("the log has %d lines with %q, want %d", got, tt.wantInLog, visitors)
+			}
+			if got := p.loggingPeakMemory(t); got > wantAtMost {
+				t.Errorf("%d requests at once with URLs of %d bytes used %d MiB, want at most %d MiB", visitors, len(tt.target), got, wantAtMost)
+			}
+		})
+	}
 }

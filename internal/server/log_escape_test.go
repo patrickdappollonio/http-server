@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +127,127 @@ func TestLogLinesEscapeRequestText(t *testing.T) {
 
 			if !strings.Contains(out.String(), tt.wantInLog) {
 				t.Errorf("log does not contain %q:\n%s", tt.wantInLog, out.String())
+			}
+		})
+	}
+}
+
+func TestWarningsHideTokens(t *testing.T) {
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
+	encoded := percentEncode(token)
+	_, signature, _ := strings.Cut(token, ".")
+
+	files := map[string]string{
+		"a.txt":                         "hello",
+		"docs/" + token + "/lost.txt":   "hello",
+		"notes/" + token + "/README.md": "hello",
+		"open/" + token + "/b.txt":      "hello",
+	}
+	locked := []string{"docs/" + token + "/lost.txt", "notes/" + token + "/README.md"}
+
+	tests := []struct {
+		name        string
+		target      string
+		header      string
+		permissions bool // whether the warning comes from what files allow
+		wantWarning []string
+	}{
+		{
+			name:        "missing file",
+			target:      "/docs/" + token + "/a.txt?token=" + token,
+			wantWarning: []string{"/docs/REDACTED/a.txt"},
+		},
+		{
+			name:        "missing file with the token encoded twice",
+			target:      "/docs/" + url.PathEscape(encoded) + "/a.txt?token=" + token,
+			wantWarning: []string{"/docs/REDACTED/a.txt"},
+		},
+		{
+			name:        "missing file with the token of the Authorization header",
+			target:      "/docs/" + token + "/a.txt",
+			header:      "Bearer " + token,
+			wantWarning: []string{"/docs/REDACTED/a.txt"},
+		},
+		{
+			name:        "missing file with a token after an encoded question mark",
+			target:      "/a%3Ftoken=" + token + ".txt",
+			wantWarning: []string{"/a?token=REDACTED.txt"},
+		},
+		{
+			name:        "missing file without a token",
+			target:      "/docs/plan.final.txt?token=plan.final.txt",
+			wantWarning: []string{"/docs/plan.final.txt"},
+		},
+		{
+			name:        "name longer than the system takes",
+			target:      "/docs/" + token + strings.Repeat("a", 300) + "?token=" + token,
+			wantWarning: []string{"/docs/REDACTEDaaa"},
+		},
+		{
+			name:        "file that can't be opened",
+			target:      "/docs/" + token + "/lost.txt?token=" + token,
+			permissions: true,
+			wantWarning: []string{"/docs/REDACTED/lost.txt", "permission denied"},
+		},
+		{
+			name:        "listing with a page that can't be opened",
+			target:      "/notes/" + token + "/?token=" + token,
+			permissions: true,
+			wantWarning: []string{"notes/REDACTED/README.md", "permission denied"},
+		},
+		{
+			name:        "output format that holds the token",
+			target:      "/open/" + token + "/?output=x" + token + "&token=" + token,
+			wantWarning: []string{"unsupported output format: xREDACTED"},
+		},
+		{
+			name:        "output format that holds the token encoded",
+			target:      "/open/" + token + "/?output=x" + url.QueryEscape(encoded) + "&token=" + token,
+			wantWarning: []string{"unsupported output format: xREDACTED"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.permissions && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("file permissions are not enforced here")
+			}
+
+			s := &Server{}
+			site := startRouterSite(t, s, files)
+			for _, name := range locked {
+				if err := os.Chmod(filepath.Join(s.Path, name), 0o000); err != nil {
+					t.Fatalf("failed to lock %q: %v", name, err)
+				}
+			}
+
+			var headers []string
+			if tt.header != "" {
+				headers = append(headers, "Authorization: "+tt.header)
+			}
+			site.get(t, tt.target, headers...)
+			site.Close()
+
+			warnings := 0
+			for line := range strings.Lines(site.log.String()) {
+				for _, secret := range []string{signature, percentEncode(signature)} {
+					if strings.Contains(line, secret) {
+						t.Errorf("GET %s left the token in the log line %q", tt.target, line)
+					}
+				}
+
+				if !strings.HasPrefix(line, "[WARNING] >>> ") {
+					continue
+				}
+				warnings++
+				for _, want := range tt.wantWarning {
+					if !strings.Contains(line, want) {
+						t.Errorf("GET %s logged the warning %q, want it to have %q", tt.target, line, want)
+					}
+				}
+			}
+			if warnings != 1 {
+				t.Errorf("GET %s logged %d warnings, want 1:\n%s", tt.target, warnings, site.log.String())
 			}
 		})
 	}

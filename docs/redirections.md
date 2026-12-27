@@ -9,6 +9,7 @@
     - [Querystring parameter match](#querystring-parameter-match)
     - [Maintaining querystring parameters](#maintaining-querystring-parameters)
     - [Escaping colons in URLs](#escaping-colons-in-urls)
+    - [What a captured value can change](#what-a-captured-value-can-change)
   - [Redirections and JWT authentication](#redirections-and-jwt-authentication)
   - [Inspecting redirections](#inspecting-redirections)
 
@@ -26,6 +27,8 @@
   * Querystring conversion matching, which allows you to match a querystring and redirect to a path without querystrings.
 
 The rule system is inspired by the solutions currently available at [Cloudflare](https://developers.cloudflare.com/pages/configuration/redirects/) and [Netlify](https://docs.netlify.com/routing/redirects/) but they don't work necessarily the same way.
+
+Redirections are answered before the login, so everybody who can reach the server can see where they lead, also when [authentication](authentication.md) is enabled. Don't write anything secret in a new location.
 
 ## Redirections and path prefix
 
@@ -150,13 +153,22 @@ Since colons (`:`) play such an important part of the redirection engine, using 
 
 This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
+### What a captured value can change
+
+A captured value goes where its name is in the new location:
+
+* **In the querystring** it is sent encoded, so it can't add parameters. With the rule `/s/:q /find?q=:q&safe=1`, a request for `/s/a%26safe=0` goes to `/find?q=a%26safe%3D0&safe=1`.
+* **In the path**, `?`, `#` and `%` are sent encoded, and `/` is kept. A captured `..` still means one folder up, so it can lead to another path of the same site: with the rule `/go?to=:to /files/:to`, a request for `/go?to=../private` goes to `/private`.
+* **In the name of a site**, such as `https://:shop.example.com/`, it can hold only letters, digits and hyphens, and the name can't be left empty. A request with any other value does not match the rule.
+* **At the start of the new location**, as in `/go?url=:url :url`, it is used as it is. Such a rule lets whoever writes the link choose any site.
+
 ## Redirections and JWT authentication
 
 When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself:
 
-* A redirection to a location that starts with a single `/` stays on the site. It keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
+* A redirection to a location that starts with a single `/` stays on the site. If the new location starts with a captured value, that value decides. A redirection that stays on the site keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
 * Any other redirection leaves the site, and every token of the request is removed from it: the one in the `Authorization` header and the value of each `token` querystring parameter. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or another querystring parameter that contains a copy of one of those tokens is removed as a whole, if the token has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is kept. If the new location would still contain a token, because captured values make one up together, all captured values and maintained querystring parameters are removed. What the rule itself writes in the new location is never changed.
-* `http-server` will not start if a rule captures the `token` parameter and its new location leaves the site, like this one:
+* `http-server` will not start if a rule captures the `token` parameter and its new location is not written with a single `/` at the start, like this one:
 
 ```bash
 /go?token=:t https://www.example.com/?session=:t temporary
@@ -192,4 +204,4 @@ And the `http-server` logs will report the redirection:
 2024/09/27 22:35:59 REDIR "/foo/bar/baz" -> "https://www.patrickdap.com/foo/bar/baz" (status: 302)
 ```
 
-The value of every `token` querystring parameter is shown as `REDACTED`. Any other place where one of those values, or the token of the `Authorization` header, appears is shown as `REDACTED` too, if the value has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is shown as it is.
+The value of every `token` querystring parameter is shown as `REDACTED`. Any other place where one of those values, or the token of the `Authorization` header, appears is shown as `REDACTED` too, if the value has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is shown as it is. A value of that shape after `token=` in a path is hidden as well.

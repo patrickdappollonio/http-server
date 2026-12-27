@@ -1,7 +1,9 @@
 package middlewares
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,19 +74,16 @@ func isInvisible(r rune) bool {
 		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
-// Tokens are the JWT tokens a request carries. A search for them reads the
-// text once, however many tokens there are.
+// Tokens are the JWT tokens a request carries. A search for them needs little
+// memory besides the text and the tokens, which can be as long as a URL.
 type Tokens struct {
 	values []string
-	nodes  []tokenNode // trie of values, built by the first search
-}
+	path   string // see AlsoFrom
 
-// tokenNode is a node of the trie that a search walks one byte at a time.
-type tokenNode struct {
-	char           byte
-	child, sibling int32 // first child and next sibling, 0 for none
-	fallback       int32 // node of the longest proper suffix of this node's text in the trie
-	longest        int32 // length of the longest token that ends here, 0 for none
+	// The first search sorts values and fills in the rest.
+	indexed     bool
+	shorter     []int32 // for each value, the place of the longest other one it starts with, or -1
+	headLengths []int   // lengths of the first parts of values, shortest first
 }
 
 // In reports whether text holds one of the tokens, encoded or not.
@@ -92,110 +91,198 @@ func (t *Tokens) In(text string) bool {
 	return len(t.spans(text)) > 0
 }
 
-// HideIn returns rawURL with the values of its token parameters, and every
-// other place that holds one of the tokens, encoded or not, replaced by REDACTED.
-func (t *Tokens) HideIn(rawURL string) string {
-	spans := append(tokenParamSpans(rawURL), t.spans(rawURL)...)
-	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+// AlsoFrom makes t hide the signed tokens after "token=" in path, the one of the
+// request, wherever they appear. It does not change what In finds.
+func (t *Tokens) AlsoFrom(path string) *Tokens {
+	t.path = path
+	return t
+}
 
+// HideIn returns rawURL with the values of its token parameters, and what
+// HideInPath hides, replaced by REDACTED.
+func (t *Tokens) HideIn(rawURL string) string {
+	path, _, hasQuery := strings.Cut(rawURL, "?")
+	if !hasQuery {
+		return t.HideInPath(rawURL)
+	}
+
+	query := rawURL[len(path):]
+	return t.HideInPath(path) + hide(query, append(tokenParamSpans(query), t.with(namedTokens(t.path)).spans(query)...))
+}
+
+// HideInPath returns path with every copy of one of the tokens, and of every
+// signed token after "token=" in it or in the path given to AlsoFrom, encoded
+// or not, replaced by REDACTED.
+func (t *Tokens) HideInPath(path string) string {
+	named := namedTokens(path)
+	if !strings.Contains(path, t.path) {
+		named = append(named, namedTokens(t.path)...)
+	}
+
+	return hide(path, t.with(named).spans(path))
+}
+
+// with returns the tokens together with others.
+func (t *Tokens) with(others []string) *Tokens {
+	if len(others) == 0 {
+		return t
+	}
+
+	return &Tokens{values: append(others, t.values...)}
+}
+
+// hide returns text with each of spans replaced by REDACTED.
+func hide(text string, spans []span) string {
 	var b strings.Builder
 	shown := 0
-	for _, hidden := range spans {
-		if hidden.start >= shown {
-			b.WriteString(rawURL[shown:hidden.start])
-			b.WriteString(redacted)
-		}
-		shown = max(shown, hidden.end)
+	for _, hidden := range joined(spans) {
+		b.WriteString(text[shown:hidden.start])
+		b.WriteString(redacted)
+		shown = hidden.end
 	}
-	b.WriteString(rawURL[shown:])
+	if shown == 0 {
+		return text
+	}
+	b.WriteString(text[shown:])
 
 	return b.String()
 }
 
-// spans returns the parts of text that are a token, encoded or not.
+// joined returns spans in order, each group that overlaps as a single one.
+func joined(spans []span) []span {
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+
+	kept := spans[:0]
+	for _, next := range spans {
+		if last := len(kept) - 1; last >= 0 && next.start < kept[last].end {
+			kept[last].end = max(kept[last].end, next.end)
+			continue
+		}
+		kept = append(kept, next)
+	}
+
+	return kept
+}
+
+// spans returns the parts of text that are a token, as it is or fully decoded.
 func (t *Tokens) spans(text string) []span {
+	spans := t.find(text)
+	if !strings.ContainsAny(text, "%+") {
+		return spans
+	}
+
+	decoded, _ := decodeFully(make([]byte, 0, len(text)), text, nil)
+	inDecoded := joined(t.find(string(decoded)))
+	if len(inDecoded) == 0 {
+		return spans
+	}
+
+	edges := make([]int, 0, 2*len(inDecoded))
+	for _, found := range inDecoded {
+		edges = append(edges, found.start, found.end)
+	}
+
+	_, places := decodeFully(decoded, text, edges)
+	for i := 0; i < len(places); i += 2 {
+		spans = append(spans, span{places[i], places[i+1]})
+	}
+
+	return spans
+}
+
+// find returns the parts of text that are a token. A token has two dots, so
+// one can only be around two dots that follow each other.
+func (t *Tokens) find(text string) []span {
 	if len(t.values) == 0 {
 		return nil
 	}
-	if t.nodes == nil {
-		t.build()
+	if !t.indexed {
+		t.index()
 	}
 
-	spans := t.find(text)
-	if decoded, positions := decodeFully(text); decoded != text {
-		for _, found := range t.find(decoded) {
-			spans = append(spans, span{positions[found.start], positions[found.end]})
-		}
-	}
-
-	return spans
-}
-
-// find returns, for each place in text where a token ends, the longest token
-// that ends there.
-func (t *Tokens) find(text string) []span {
 	var spans []span
-	at := int32(0)
-	for i := range len(text) {
-		at = t.step(at, text[i])
-		if length := int(t.nodes[at].longest); length > 0 {
-			spans = append(spans, span{i + 1 - length, i + 1})
+	start, first := 0, nextDot(text, 0)
+	for first < len(text) {
+		second := nextDot(text, first+1)
+		if second == len(text) {
+			break
 		}
+
+		if found := t.around(text[:nextDot(text, second+1)], start, first); found.end > 0 {
+			spans = append(spans, found)
+		}
+		start, first = first+1, second
 	}
 
 	return spans
 }
 
-// step returns the node that char leads to from node at: the one of the
-// longest suffix of the text read so far that the trie holds.
-func (t *Tokens) step(at int32, char byte) int32 {
-	for {
-		if next := t.childOf(at, char); next != 0 || at == 0 {
-			return next
+// around returns the part of text covered by the tokens that begin at start or
+// later and have their first dot at dot, or an empty span if there are none.
+func (t *Tokens) around(text string, start, dot int) span {
+	var covered span
+	for _, length := range t.headLengths {
+		begin := dot - length
+		if begin < start {
+			break
 		}
-		at = t.nodes[at].fallback
+		if size := t.longestStart(text[begin:]); size > 0 {
+			covered = span{begin, max(covered.end, begin+size)}
+		}
 	}
+
+	return covered
 }
 
-func (t *Tokens) childOf(at int32, char byte) int32 {
-	for next := t.nodes[at].child; next != 0; next = t.nodes[next].sibling {
-		if t.nodes[next].char == char {
-			return next
-		}
+// nextDot returns the place of the first dot in text at from or later, or the
+// length of text.
+func nextDot(text string, from int) int {
+	if at := strings.IndexByte(text[from:], '.'); at >= 0 {
+		return from + at
+	}
+
+	return len(text)
+}
+
+// longestStart returns the length of the longest token text starts with, or 0.
+func (t *Tokens) longestStart(text string) int {
+	next, exact := slices.BinarySearch(t.values, text)
+	if exact {
+		return len(text)
+	}
+
+	if at := t.startOf(text, next-1); at >= 0 {
+		return len(t.values[at])
 	}
 
 	return 0
 }
 
-func (t *Tokens) build() {
-	t.nodes = make([]tokenNode, 1)
-	for _, token := range t.values {
-		at := int32(0)
-		for i := range len(token) {
-			next := t.childOf(at, token[i])
-			if next == 0 {
-				next = int32(len(t.nodes)) //nolint:gosec // tokens fit in the 1 MiB request header limit
-				t.nodes = append(t.nodes, tokenNode{char: token[i], sibling: t.nodes[at].child})
-				t.nodes[at].child = next
-			}
-			at = next
-		}
-		t.nodes[at].longest = int32(len(token)) //nolint:gosec // tokens fit in the 1 MiB request header limit
+// startOf returns the place of the longest value text starts with, or -1. The
+// value at last is the last one that sorts before text.
+func (t *Tokens) startOf(text string, last int) int {
+	for last >= 0 && !strings.HasPrefix(text, t.values[last]) {
+		last = int(t.shorter[last])
 	}
 
-	// Breadth first: a fallback is nearer the root than its node, so it is
-	// complete when the node needs it.
-	for queue := []int32{0}; len(queue) > 0; queue = queue[1:] {
-		at := queue[0]
-		for next := t.nodes[at].child; next != 0; next = t.nodes[next].sibling {
-			node := &t.nodes[next]
-			if at != 0 {
-				node.fallback = t.step(t.nodes[at].fallback, node.char)
-			}
-			node.longest = max(node.longest, t.nodes[node.fallback].longest)
-			queue = append(queue, next)
+	return last
+}
+
+func (t *Tokens) index() {
+	slices.Sort(t.values)
+	t.values = slices.Compact(t.values)
+
+	t.shorter = make([]int32, len(t.values))
+	for i, token := range t.values {
+		t.shorter[i] = int32(t.startOf(token, i-1)) //nolint:gosec // tokens fit in the 1 MiB request header limit
+
+		if length := nextDot(token, 0); !slices.Contains(t.headLengths, length) {
+			t.headLengths = append(t.headLengths, length)
 		}
 	}
+
+	slices.Sort(t.headLengths)
+	t.indexed = true
 }
 
 // tokenParamSpans returns the values of the token parameters in the query of
@@ -218,23 +305,150 @@ func tokenParamSpans(rawURL string) []span {
 	return spans
 }
 
+// outsideTokens reports whether r is no character of a signed token.
+func outsideTokens(r rune) bool {
+	switch {
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', r == '-', r == '_', r == '.':
+		return false
+	}
+
+	return true
+}
+
+// namedTokens returns the signed tokens after the first "token=" in path, as it
+// is and fully decoded.
+func namedTokens(path string) []string {
+	const name = TokenParam + "="
+
+	if !strings.Contains(path, "%") {
+		_, after, _ := strings.Cut(path, name)
+		return signedTokens(after)
+	}
+
+	decoded, _ := decodeFully(make([]byte, 0, len(path)), path, nil)
+	at := bytes.Index(decoded, []byte(name))
+	if at < 0 {
+		return nil
+	}
+	inDecoded := signedTokens(string(decoded[at:]))
+
+	_, places := decodeFully(decoded, path, []int{at})
+	return append(inDecoded, signedTokens(path[places[0]:])...)
+}
+
+// signedTokens returns the signed tokens in text, whatever is around them, each
+// with all the text that can be part of its signature.
+func signedTokens(text string) []string {
+	var tokens []string
+	last, start := "", -1 // tokens of one site often share their first part
+	for run := range strings.FieldsFuncSeq(text, outsideTokens) {
+		for {
+			header, rest, _ := strings.Cut(run, ".")
+			payload, signature, found := strings.Cut(rest, ".")
+			if !found {
+				break
+			}
+
+			if header != last {
+				last, start = header, headerStart(header)
+			}
+
+			// No base64 text leaves one character over after groups of four.
+			if start >= 0 && len(payload)%4 != 1 {
+				end := len(run) - len(signature) + nextDot(signature, 0)
+				tokens = append(tokens, run[start:end])
+			}
+			run = rest
+		}
+	}
+
+	return tokens
+}
+
+// headerStart returns the place in text where the first part of a signed token
+// starts that ends where text ends, or -1.
+func headerStart(text string) int {
+	// Every four characters are three bytes, so the bytes depend on where the
+	// first four start.
+	for start := range min(4, len(text)) {
+		header, err := base64.RawURLEncoding.DecodeString(text[start:])
+		if err != nil {
+			continue
+		}
+
+		object := objectStart(header)
+		if object < 0 {
+			continue
+		}
+
+		// Blank bytes before the object can be part of the token.
+		blank := len(bytes.TrimRight(header[:object], " \t\r\n"))
+		groups := (blank + 2) / 3
+		start += 4 * groups
+		if 3*groups <= object && hasTokenShape(text[start:]+"..") {
+			return start
+		}
+	}
+
+	return -1
+}
+
+// objectStart returns the place of the only brace that can start a JSON object
+// that ends where text ends, or -1.
+func objectStart(text []byte) int {
+	depth, quoted := 0, false
+	for i := len(text) - 1; i >= 0; i-- {
+		switch text[i] {
+		case '"':
+			backslashes := i - len(bytes.TrimRight(text[:i], `\`))
+			if backslashes%2 == 0 {
+				quoted = !quoted
+			}
+		case '}':
+			if !quoted {
+				depth++
+			}
+		case '{':
+			if quoted {
+				continue
+			}
+			if depth--; depth <= 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
 // span is the part of a text from start up to end.
 type span struct{ start, end int }
 
+// FullyDecoded returns text with its query encoding undone however many times it
+// was applied. What does not decode stays as it is written.
+func FullyDecoded(text string) string {
+	decoded, _ := decodeFully(make([]byte, 0, len(text)), text, nil)
+	return string(decoded)
+}
+
 // decodeFully undoes the query encoding of text however many times it was
-// applied. It also returns where in text each decoded byte starts, followed by
-// the length of text.
-func decodeFully(text string) (string, []int) {
-	decoded := make([]byte, 0, len(text))
-	positions := make([]int, 0, len(text)+1)
+// applied, and writes the result over buffer. It also returns where in text
+// the decoded bytes at edges, which are in order, start.
+func decodeFully(buffer []byte, text string, edges []int) (decoded []byte, places []int) {
+	decoded, places = buffer[:0], make([]int, len(edges))
+	placed := 0
 
 	for i := range len(text) {
+		for placed < len(edges) && edges[placed] == len(decoded) {
+			places[placed] = i
+			placed++
+		}
+
 		c := text[i]
 		if c == '+' {
 			c = ' '
 		}
 		decoded = append(decoded, c)
-		positions = append(positions, i)
 
 		// A decoded byte can complete another escape sequence.
 		for n := len(decoded) - 3; n >= 0 && decoded[n] == '%'; n = len(decoded) - 3 {
@@ -244,11 +458,17 @@ func decodeFully(text string) (string, []int) {
 			}
 
 			decoded = append(decoded[:n], byte(b))
-			positions = positions[:n+1]
+			for placed > 0 && edges[placed-1] > n {
+				placed--
+			}
 		}
 	}
 
-	return string(decoded), append(positions, len(text))
+	for ; placed < len(edges); placed++ {
+		places[placed] = len(text)
+	}
+
+	return decoded, places
 }
 
 // LogRequest middleware
@@ -266,18 +486,18 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			next.ServeHTTP(lrw, r)
 
 			// Log the request after all middlewares have completed
-			urlpath := r.URL.Path
-			if r.URL.Query().Encode() != "" {
-				querystrings := r.URL.Query()
+			tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
+			urlpath := tokens.HideInPath(r.URL.Path)
+			if querystrings := r.URL.Query(); len(querystrings) > 0 {
 				for _, key := range redactedQuerystringFields {
 					if _, ok := querystrings[key]; ok {
 						querystrings.Set(key, redacted)
 					}
 				}
-				urlpath = r.URL.Path + "?" + querystrings.Encode()
+				urlpath += tokens.HideIn("?" + querystrings.Encode())
 			}
 
-			urlpath = EscapeLogText(RequestTokens(r).HideIn(urlpath))
+			urlpath = EscapeLogText(urlpath)
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode

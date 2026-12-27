@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+// program makes the test binary hold the whole program. Go takes a test result
+// from its cache when that binary did not change, and does not see what a child
+// "go build" reads.
+var program func()
+
+func init() { program = main }
+
 // startBinary builds the program, runs it inside dir, and returns its address.
 func startBinary(t *testing.T, dir string, args ...string) string {
 	t.Helper()
