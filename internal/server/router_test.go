@@ -1079,6 +1079,22 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 	}
 	rules := "/old?! /new temporary\n/go?! https://example.test/x temporary"
 
+	// One such value sent over and over.
+	repeated := strings.Repeat("&token="+signedStart+"c2ln", 9900)
+
+	// Values that each hold the shorter ones at their start or at their end:
+	// spaces before the JSON object make a longer first part, "ICAg" each.
+	var nestedSigned, nestedText strings.Builder
+	for i := 1; i <= 260; i++ {
+		start := strings.Repeat("ICAg", i) + signedStart
+		for _, end := range []string{strings.Repeat("abcd", i), strings.Repeat("abcd", 260-i) + "ab"} {
+			nestedSigned.WriteString("&token=" + start + end)
+		}
+	}
+	for range 180 {
+		nestedText.WriteString(strings.Repeat("ICAg", 260) + signedStart + strings.Repeat("abcd", 260) + ".")
+	}
+
 	tests := []struct {
 		name       string
 		target     string
@@ -1090,6 +1106,10 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		{name: "file with a long parameter and values shaped like signed tokens", target: "/a.txt?x=" + strings.Repeat(signedStart+"10", 15_000) + manySigned.String(), wantStatus: 401},
 		{name: "redirect on this site with values shaped like signed tokens", target: "/old?x=1" + manySigned.String(), wantStatus: 302},
 		{name: "redirect to another site with values shaped like signed tokens", target: "/go?x=1" + manySigned.String(), wantStatus: 302},
+		{name: "file with a long parameter and one signed value repeated", target: "/a.txt?x=" + strings.Repeat(signedStart+"c2ln.", 15_000) + repeated, wantStatus: 401},
+		{name: "redirect to another site with one signed value repeated", target: "/go?x=1" + repeated, wantStatus: 302},
+		{name: "file with a long parameter and signed values that hold each other", target: "/a.txt?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 401},
+		{name: "redirect to another site with signed values that hold each other", target: "/go?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 302},
 	}
 
 	for _, tt := range tests {
