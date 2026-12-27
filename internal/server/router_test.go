@@ -412,6 +412,19 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?a=1",
 		},
 		{
+			name:         "token with a tab under a parameter whose name is badly encoded is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&%zz=" + first + "%09" + second + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token of the Authorization header with a new line under a parameter whose name is badly encoded is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&s%=" + first + "%0D%0A" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
 			name:         "captured path of this site behind a dot segment and a backslash stays on it and keeps the token",
 			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
 			target:       "/go?next=/.%2F%5Cother.example&key=" + token + "&token=" + token,
