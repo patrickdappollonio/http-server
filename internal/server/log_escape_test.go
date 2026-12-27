@@ -142,6 +142,8 @@ func TestWarningsHideTokens(t *testing.T) {
 		"docs/" + token + "/lost.txt":   "hello",
 		"notes/" + token + "/README.md": "hello",
 		"open/" + token + "/b.txt":      "hello",
+
+		"home/" + token + "/index.html/b.txt": "hello",
 	}
 	locked := []string{"docs/" + token + "/lost.txt", "notes/" + token + "/README.md"}
 
@@ -194,6 +196,11 @@ func TestWarningsHideTokens(t *testing.T) {
 			target:      "/notes/" + token + "/?token=" + token,
 			permissions: true,
 			wantWarning: []string{"notes/REDACTED/README.md", "permission denied"},
+		},
+		{
+			name:        "refused file",
+			target:      "/home/" + token + "/?token=" + token,
+			wantWarning: []string{"refused to serve", "/home/REDACTED/index.html"},
 		},
 		{
 			name:        "output format that holds the token",

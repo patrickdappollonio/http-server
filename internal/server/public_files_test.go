@@ -1102,3 +1102,97 @@ func TestLinksAndStepsOfAPathHaveALimit(t *testing.T) {
 		wantNotFound(t, addr, "/"+tooDeep+"page.txt")
 	})
 }
+
+// warningsSince returns the warnings that l holds after its first skip bytes.
+func (l *serverLog) warningsSince(skip int) []string {
+	var warnings []string
+	for line := range strings.Lines(l.String()[skip:]) {
+		if strings.HasPrefix(line, "[WARNING] >>> ") {
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+	}
+	return warnings
+}
+
+// lockFolder keeps the server out of a folder until the test ends.
+func lockFolder(t *testing.T, location string) {
+	t.Helper()
+
+	if err := os.Chmod(location, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(location, 0o755) })
+	if _, err := os.ReadDir(location); err == nil {
+		t.Skip("this user can read a folder whatever its mode")
+	}
+}
+
+func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"app.yaml":                 "# keep private",
+		".http-server.d/note.txt":  "# keep private",
+		"index/index.html/doc.txt": "page",
+		"locked/page.txt":          "page",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"vault/note.txt": outsideContent})
+	link(t, parent+"/outside.txt", served, "links/outside.txt")
+	link(t, parent+"/vault/note.txt", served, "links/vault.txt")
+	link(t, "../.http-server.d", served, "links/hidden")
+	link(t, "../locked/page.txt", served, "links/locked.txt")
+	link(t, "loop.txt", served, "links/loop.txt")
+	link(t, "nowhere.txt", served, "links/broken.txt")
+
+	var logged serverLog
+	addr := startSite(t, &Server{
+		Path:             served,
+		ConfigFilePrefix: ".http-server",
+		SettingsFile:     filepath.Join(served, "app.yaml"),
+		LogOutput:        &logged,
+	})
+
+	tests := []struct {
+		name   string
+		target string
+		file   string
+		locked string
+		wants  []string
+	}{
+		{name: "a link leading outside", target: "/links/outside.txt", file: "outside.txt", wants: []string{"refused to serve", "outside the served folder"}},
+		{name: "a link leading into a locked folder outside", target: "/links/vault.txt", file: "vault.txt", locked: filepath.Join(parent, "vault"), wants: []string{"refused to serve", "outside the served folder", "permission denied"}},
+		{name: "the settings file", target: "/app.yaml", file: "app.yaml", wants: []string{"refused to serve", "private file"}},
+		{name: "a link to a hidden folder", target: "/links/hidden/note.txt", file: "note.txt", wants: []string{"refused to serve", "private file"}},
+		{name: "a link into a locked folder", target: "/links/locked.txt", file: "locked.txt", locked: filepath.Join(served, "locked"), wants: []string{"refused to serve", "permission denied"}},
+		{name: "a link leading to itself", target: "/links/loop.txt", file: "loop.txt", wants: []string{"refused to serve", "too many links"}},
+		{name: "a folder named like an index file", target: "/index/", file: "index.html", wants: []string{"refused to serve", "is a folder"}},
+		{name: "a missing file", target: "/missing.txt", file: "missing.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a broken link", target: "/links/broken.txt", file: "broken.txt", wants: []string{"attempted to access non-existent path: "}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.locked != "" {
+				lockFolder(t, tt.locked)
+			}
+			earlier := len(logged.String())
+
+			got := get(t, addr, tt.target)
+
+			if got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET %s = %d %q, want the plain 404", tt.target, got.status, got.body)
+			}
+			warnings := logged.warningsSince(earlier)
+			if len(warnings) != 1 {
+				t.Fatalf("GET %s logged the warnings %q, want one", tt.target, warnings)
+			}
+			for _, want := range append(tt.wants, tt.file) {
+				if !strings.Contains(warnings[0], want) {
+					t.Errorf("GET %s logged %q, want it to have %q", tt.target, warnings[0], want)
+				}
+			}
+			if tt.wants[0] == "refused to serve" && strings.Contains(warnings[0], "non-existent") {
+				t.Errorf("GET %s logged %q, which says the file does not exist", tt.target, warnings[0])
+			}
+		})
+	}
+}
