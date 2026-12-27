@@ -1,0 +1,74 @@
+namespace journeys
+
+priv fn ipv6_available() -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.socket(.V6, .Stream) ?? return false
+    defer std.sys.Net.close_quiet(move fd)
+    (try std.sys.Net.bind(fd, std.sys.SocketAddr.localhost_v6(0))).is_ok()
+}
+
+priv fn health(fd: std.os.Fd, suffix: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "GET /_/health$suffix HTTP/1.1\r\nHost: fixture.test\r\n\r\n")?
+    let reply = receive(fd)?
+    expect(std.bytes.eq(reply.body, "OK"), "health check failed with HTTP ${reply.status}")?
+}
+
+priv fn other_clients(port: u16, body: [u8]) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    if ipv6_available() {
+        let fd = connect(std.sys.SocketAddr.localhost_v6(port), false)?
+        defer std.sys.Net.close_quiet(move fd)
+        health(fd, "")?
+    }
+    let idle = dial(port)?
+    defer std.sys.Net.close_quiet(move idle)
+    std.sys.Net.send(idle, "GET /small.txt HTTP/1.1\r\nHost: fixture.test\r\n")?
+    {
+        let paused = pause(port, body)?
+        defer std.sys.Net.close_quiet(move paused)
+        next_request(port, "while the first clients were idle or slow")?
+    }
+    next_request(port, "after the downloading client disconnected")?
+}
+
+priv fn resume_download(port: u16, body: [u8]) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = pause(port, body)?
+    std.sys.Net.close_quiet(move fd)
+    let reply = request(port, "GET", "/large.bin", "Range: bytes=$PREFIX-\r\n")?
+    expect(reply.status == 206, "resume returned HTTP ${reply.status}")?
+    expect(header(reply.headers, "content-range") == .Some("bytes $PREFIX-${SIZE - 1}/$SIZE"), "unexpected Content-Range on resume")?
+    expect(header(reply.headers, "content-length") == .Some("${SIZE - PREFIX}"), "unexpected Content-Length on resume")?
+    expect(std.bytes.eq(reply.body, body[PREFIX..SIZE]), "resumed download did not match original file")?
+}
+
+priv fn drain(mut child: std.sys.IoChild, port: u16, body: [u8])
+    needs { std.sys.Net, Linux, std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = pause(port, body)?
+    defer std.sys.Net.close_quiet(move fd)
+    let deadline = std.sys.Clock.now() + PROCESS
+    terminate(child)?
+    listener(port, false, deadline)?
+    expect(child.try_wait()?.is_none(), "server exited while download was paused")?
+    terminate(child)?
+    let offset = PREFIX
+    let chunk = std.bytes.Bytes.new()
+    while offset < SIZE {
+        timeout(fd, SO_RCVTIMEO, remaining(deadline, "SIGTERM drain")?)?
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, std.num.min(65536, SIZE - offset))?
+        expect(n > 0, "SIGTERM truncated the download at $offset")?
+        expect(std.bytes.eq(chunk, body[offset..offset + n]), "incorrect bytes at offset $offset during SIGTERM drain")?
+        offset += n
+    }
+    let status = await_exit(mut child, deadline)?
+    expect(status == .Code(0), "server exited with $status after SIGTERM")?
+}
+
+priv fn lifecycle(binary: str, root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let body = std.rand.stream_bytes(0, SIZE)
+    std.sys.Fs.write("$root/site/large.bin", body)?
+    let _ = server(binary, root, ["-d", "site"], .Normal) { mut child, port =>
+        other_clients(port, body)?
+        resume_download(port, body)?
+        drain(mut child, port, body)?
+    }?
+}

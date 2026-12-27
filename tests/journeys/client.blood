@@ -1,0 +1,103 @@
+namespace journeys
+
+priv fn timeout(fd: std.os.Fd, option: i32, ns: u64) needs { Linux } fails { std.sys.IoError } {
+    let us = (ns + 999) / 1000
+    let value = Timeval { seconds: (us / 1_000_000).to_i64(), micros: (us % 1_000_000).to_i64() }
+    let _ = Linux.timeout(fd.borrow().raw_fd(), std.os.SOL_SOCKET, option, value, 16) ?? fail std.sys.io(.Invalid, "socket timeout")
+}
+
+priv fn connect(addr: std.sys.SocketAddr, small_window: bool) -> std.os.Fd
+    needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(addr.family(), .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    timeout(fd, SO_RCVTIMEO, NETWORK)?
+    timeout(fd, SO_SNDTIMEO, NETWORK)?
+    if small_window {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 65536) ?? fail std.sys.io(.Invalid, "SO_RCVBUF")
+    }
+    std.os.connect_fd(fd, addr) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "connect"),
+    }
+    move fd
+}
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    connect(std.sys.SocketAddr.localhost(port), false)?
+}
+
+priv fn read_until_close(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut data, 65536)? != 0 {}
+    data
+}
+
+priv fn read_exact(fd: std.os.Fd, mut data: std.bytes.Bytes, size: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while data.len() < size {
+        let remaining = size - data.len()
+        expect(std.sys.Net.recv_upto(fd, mut data, std.num.min(65536, remaining))? > 0, "response truncated with $remaining bytes left")?
+    }
+}
+
+priv fn read_head(fd: std.os.Fd, mut wire: std.bytes.Bytes) -> http.ReplyHead needs { std.sys.Net } fails { std.sys.IoError } {
+    while std.bytes.find(wire, 0, wire.len(), "\r\n\r\n") == wire.len() {
+        expect(wire.len() < 65536 && std.sys.Net.recv_upto(fd, mut wire, PREFIX)? > 0, "missing HTTP response headers")?
+    }
+    http.parse_reply_head(wire, false) ?? fail std.sys.io(.Invalid, "invalid response headers")
+}
+
+priv fn receive(fd: std.os.Fd) -> http.Reply needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    let head = read_head(fd, mut wire)?
+    match head.framing {
+        .Sized(len) => read_exact(fd, mut wire, head.body_start + len)?,
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let body = std.bytes.Bytes.new()
+            let offset = head.body_start
+            loop {
+                let _ = decoder.feed(wire.view_of()[offset..wire.len()], mut body) ?? fail std.sys.io(.Invalid, "bad chunked response")
+                if decoder.is_done() { return http.Reply { status: head.status, headers: head.headers, body: body.into_vec() } }
+                offset = wire.len()
+                expect(std.sys.Net.recv_upto(fd, mut wire, 65536)? > 0, "missing final chunk")?
+            }
+        },
+        .UntilClose => while std.sys.Net.recv_upto(fd, mut wire, 65536)? != 0 {},
+        .Empty => (),
+    }
+    http.parse_reply_bounded(wire, false, SIZE) ?? fail std.sys.io(.Invalid, "invalid response")
+}
+
+priv fn header(headers: str, name: str) -> Option<str> {
+    let values: Vec<str> = []
+    for line in headers.lines() {
+        let at = line.find(":") ?? continue
+        if std.text.lower(line[0..at]) == name { values.push(line[at + 1..line.len()].trim()) }
+    }
+    if values.is_empty() { .None } else { .Some(std.text.join(values, ", ")) }
+}
+
+priv fn request(port: u16, method: str, target: str, fields: str) -> http.Reply
+    needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$method $target HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n$fields\r\n")?
+    let wire = read_until_close(fd)?
+    http.parse_reply_bounded(wire, method == "HEAD", SIZE) ?? fail std.sys.io(.Invalid, "$method $target returned invalid response")
+}
+
+priv fn next_request(port: u16, phase: str) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let reply = request(port, "GET", "/small.txt", "")?
+    expect(reply.status == 200 && std.bytes.eq(reply.body, SMALL), "second request $phase returned HTTP ${reply.status} with ${reply.body.len()} bytes")?
+}
+
+priv fn pause(port: u16, body: [u8]) -> std.os.Fd needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = connect(std.sys.SocketAddr.localhost(port), true)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /large.bin HTTP/1.1\r\nHost: fixture.test\r\n\r\n")?
+    let data = std.bytes.Bytes.new()
+    let head = read_head(fd, mut data)?
+    expect(head.status == 200 && header(head.headers, "content-length") == .Some("$SIZE"), "unexpected large download status or length")?
+    read_exact(fd, mut data, head.body_start + PREFIX)?
+    expect(std.bytes.eq(data.view_of()[head.body_start..data.len()], body[0..PREFIX]), "wrong download prefix")?
+    move fd
+}
