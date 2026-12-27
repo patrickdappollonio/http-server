@@ -1225,3 +1225,56 @@ func TestListingLogsOnlyTheEntriesItFailsToLookUp(t *testing.T) {
 		t.Errorf("GET /links/ logged the warnings %q, want one that unreachable.txt was left out because of its permissions", warnings)
 	}
 }
+
+// The page can come from a mount that Kubernetes switches to a new version,
+// deleting the old one right after.
+func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	mount := filepath.Join(filepath.Dir(served), "mount")
+	writeFiles(t, mount, map[string]string{"..v0/404.html": "custom page"})
+	link(t, "..v0", mount, "..data")
+	link(t, "..data/404.html", mount, "404.html")
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(mount, "404.html")})
+
+	for i := 1; i <= 100 && !t.Failed(); i++ {
+		writeFiles(t, mount, map[string]string{fmt.Sprintf("..v%d/404.html", i): "custom page"})
+		underway := make(chan struct{}, 8)
+		swapped := make(chan struct{})
+
+		// Every visitor keeps asking until the swap is over, so each request
+		// meets one change at most.
+		var visitors sync.WaitGroup
+		for range cap(underway) {
+			visitors.Go(func() {
+				for asked := 0; ; asked++ {
+					if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+						t.Errorf("GET /missing during swap %d = %d %q, want 404 with the custom page", i, got.status, got.body)
+					}
+
+					if asked == 0 {
+						underway <- struct{}{}
+					}
+					select {
+					case <-swapped:
+						return
+					default:
+					}
+				}
+			})
+		}
+
+		for range cap(underway) {
+			<-underway
+		}
+		relink(t, fmt.Sprintf("..v%d", i), mount, "..data")
+		if err := os.RemoveAll(filepath.Join(mount, fmt.Sprintf("..v%d", i-1))); err != nil {
+			t.Error(err)
+		}
+		close(swapped)
+		visitors.Wait()
+	}
+}
