@@ -155,10 +155,10 @@ This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
 ### What a captured value can change
 
-A captured value fills only the place its name has in the new location:
+A captured value goes where its name is in the new location:
 
 * **In the querystring** it is sent encoded, so it can't add parameters. With the rule `/s/:q /find?q=:q&safe=1`, a request for `/s/a%26safe=0` goes to `/find?q=a%26safe%3D0&safe=1`.
-* **In the path**, `?`, `#` and `%` are sent encoded, and `/` is kept.
+* **In the path**, `?`, `#` and `%` are sent encoded, and `/` is kept. A captured `..` still means one folder up, so it can lead to another path of the same site: with the rule `/go?to=:to /files/:to`, a request for `/go?to=../private` goes to `/private`.
 * **In the name of a site**, such as `https://:shop.example.com/`, it can hold only letters, digits and hyphens, and the name can't be left empty. A request with any other value does not match the rule.
 * **At the start of the new location**, as in `/go?url=:url :url`, it is used as it is. Such a rule lets whoever writes the link choose any site.
 
