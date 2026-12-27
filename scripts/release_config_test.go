@@ -5,8 +5,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"text/template"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -25,6 +27,8 @@ type step struct {
 	Env  map[string]string `yaml:"env"`
 }
 
+const image = "ghcr.io/patrickdappollonio/docker-http-server"
+
 // readYAML decodes the file at path, relative to the repository root, into v.
 func readYAML(t *testing.T, path string, v any) {
 	t.Helper()
@@ -38,26 +42,30 @@ func readYAML(t *testing.T, path string, v any) {
 	}
 }
 
-func TestSharedTagsStep(t *testing.T) {
+// sharedTagsStep returns the release workflow step that moves the shared tags.
+func sharedTagsStep(t *testing.T) step {
+	t.Helper()
+
 	var release workflow
 	readYAML(t, ".github/workflows/releasing.yaml", &release)
 
-	var move step
 	for _, s := range release.Jobs["shared-tags"].Steps {
 		if s.Name == "Move shared tags" {
-			move = s
+			return s
 		}
 	}
-	if move.Run == "" {
-		t.Fatal(`releasing.yaml has no "Move shared tags" step in the shared-tags job`)
-	}
+	t.Fatal(`releasing.yaml has no "Move shared tags" step in the shared-tags job`)
+	return step{}
+}
+
+func TestSharedTagsStep(t *testing.T) {
+	move := sharedTagsStep(t)
 
 	scripts, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	const image = "ghcr.io/patrickdappollonio/docker-http-server"
 	tests := []struct {
 		name      string
 		gitFails  bool
@@ -111,6 +119,58 @@ func TestSharedTagsStep(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.wantCalls) {
 				t.Errorf("docker calls = %q, want %q", got, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestPublishedImageName(t *testing.T) {
+	var goreleaser struct {
+		Manifests []struct {
+			NameTemplate string `yaml:"name_template"`
+		} `yaml:"docker_manifests"`
+	}
+	readYAML(t, ".goreleaser.yml", &goreleaser)
+
+	// The shared tags are copied from IMAGE:TAG, so each release must publish
+	// that name and no other release's.
+	published := sharedTagsStep(t).Env["IMAGE"]
+
+	tests := []struct {
+		name string
+		tag  string
+		// version and rawVersion are what GoReleaser derives from the tag.
+		version    string
+		rawVersion string
+		want       string
+	}{
+		{"final release", "v1.2.0", "1.2.0", "1.2.0", image + ":v1.2.0"},
+		{"pre-release leaves the final version's image alone", "v1.2.0-rc.1", "1.2.0-rc.1", "1.2.0", image + ":v1.2.0-rc.1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// GoReleaser cannot run here; its name templates are Go templates.
+			fields := map[string]string{"Tag": tt.tag, "Version": tt.version, "RawVersion": tt.rawVersion}
+
+			var names []string
+			for _, m := range goreleaser.Manifests {
+				tmpl, err := template.New("name").Option("missingkey=error").Parse(m.NameTemplate)
+				if err != nil {
+					t.Fatalf("failed to parse name template %q: %v", m.NameTemplate, err)
+				}
+				var name strings.Builder
+				if err := tmpl.Execute(&name, fields); err != nil {
+					t.Fatalf("failed to render name template %q: %v", m.NameTemplate, err)
+				}
+				names = append(names, name.String())
+			}
+
+			if !slices.Equal(names, []string{tt.want}) {
+				t.Errorf("releasing %s publishes %q, want %q", tt.tag, names, tt.want)
+			}
+			if copied := published + ":" + tt.tag; copied != tt.want {
+				t.Errorf("shared tags of %s are copied from %q, want %q", tt.tag, copied, tt.want)
 			}
 		})
 	}
