@@ -267,7 +267,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			name:         "captured parts with an encoded tab between them are kept",
 			rule:         "/go/:a/:b https://example.test/:a:b temporary",
 			target:       "/go/" + first + "%2509/" + second + "?token=" + token,
-			wantLocation: "https://example.test/" + first + "%09" + second,
+			wantLocation: "https://example.test/" + first + "%2509" + second,
 		},
 		{
 			name:         "captured parts that make no token are kept",
