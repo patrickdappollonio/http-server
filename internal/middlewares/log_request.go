@@ -287,8 +287,8 @@ func tokenParamSpans(rawURL string) []span {
 // tokenCharacters matches the characters a signed token is made of.
 var tokenCharacters = regexp.MustCompile(`^[A-Za-z0-9._-]*`)
 
-// namedTokenSpans returns the values after "token=" in path that have the
-// shape of a signed token.
+// namedTokenSpans returns the signed tokens after "token=" and any spaces in
+// path, each with all the text that can be part of its signature.
 func namedTokenSpans(path string) []span {
 	const name = TokenParam + "="
 
@@ -299,11 +299,15 @@ func namedTokenSpans(path string) []span {
 			return spans
 		}
 
-		start := end + at + len(name)
-		value := tokenCharacters.FindString(path[start:])
+		value := strings.TrimLeftFunc(path[end+at+len(name):], unicode.IsSpace)
+		start := len(path) - len(value)
+		value = tokenCharacters.FindString(value)
 		end = start + len(value)
-		if hasTokenShape(value) {
-			spans = append(spans, span{start, end})
+
+		payload := min(nextDot(value, 0)+1, len(value))
+		signature := min(nextDot(value, payload)+1, len(value))
+		if hasTokenShape(value[:signature]) {
+			spans = append(spans, span{start, start + nextDot(value, signature)})
 		}
 	}
 }
