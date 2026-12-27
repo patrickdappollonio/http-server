@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -284,8 +283,8 @@ func tokenParamSpans(rawURL string) []span {
 	return spans
 }
 
-// tokenCharacters matches the characters a signed token is made of.
-var tokenCharacters = regexp.MustCompile(`^[A-Za-z0-9._-]*`)
+// tokenCharacters are the characters a signed token is made of.
+const tokenCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
 
 // namedTokenSpans returns the signed tokens after "token=" and any spaces in
 // path, each with all the text that can be part of its signature.
@@ -301,7 +300,7 @@ func namedTokenSpans(path string) []span {
 
 		value := strings.TrimLeftFunc(path[end+at+len(name):], unicode.IsSpace)
 		start := len(path) - len(value)
-		value = tokenCharacters.FindString(value)
+		value = value[:len(value)-len(strings.TrimLeft(value, tokenCharacters))]
 		end = start + len(value)
 
 		payload := min(nextDot(value, 0)+1, len(value))
