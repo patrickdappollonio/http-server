@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,22 +93,38 @@ func (t *Tokens) In(text string) bool {
 	return len(t.spans(text)) > 0
 }
 
-// HideIn returns rawURL with the values of its token parameters, and every
-// other place that holds one of the tokens, encoded or not, replaced by REDACTED.
+// HideIn returns rawURL with the values of its token parameters, every copy of
+// one of the tokens, and what HideInPath hides in its path replaced by REDACTED.
 func (t *Tokens) HideIn(rawURL string) string {
-	spans := append(tokenParamSpans(rawURL), t.spans(rawURL)...)
+	path, _, hasQuery := strings.Cut(rawURL, "?")
+	if !hasQuery {
+		return t.HideInPath(rawURL)
+	}
+
+	query := rawURL[len(path):]
+	return t.HideInPath(path) + hide(query, append(tokenParamSpans(query), t.spans(query)...))
+}
+
+// HideInPath returns path with every copy of one of the tokens, and every
+// signed token after "token=", encoded or not, replaced by REDACTED.
+func (t *Tokens) HideInPath(path string) string {
+	return hide(path, append(namedTokenSpans(path), t.spans(path)...))
+}
+
+// hide returns text with each of spans replaced by REDACTED.
+func hide(text string, spans []span) string {
 	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
 
 	var b strings.Builder
 	shown := 0
 	for _, hidden := range spans {
 		if hidden.start >= shown {
-			b.WriteString(rawURL[shown:hidden.start])
+			b.WriteString(text[shown:hidden.start])
 			b.WriteString(redacted)
 		}
 		shown = max(shown, hidden.end)
 	}
-	b.WriteString(rawURL[shown:])
+	b.WriteString(text[shown:])
 
 	return b.String()
 }
@@ -218,6 +235,31 @@ func tokenParamSpans(rawURL string) []span {
 	return spans
 }
 
+// tokenCharacters matches the characters a signed token is made of.
+var tokenCharacters = regexp.MustCompile(`^[A-Za-z0-9._-]*`)
+
+// namedTokenSpans returns the values after "token=" in path, encoded or not,
+// that have the shape of a signed token.
+func namedTokenSpans(path string) []span {
+	const name = TokenParam + "="
+	decoded, positions := decodeFully(path)
+
+	var spans []span
+	for end := 0; ; {
+		at := strings.Index(decoded[end:], name)
+		if at < 0 {
+			return spans
+		}
+
+		start := end + at + len(name)
+		value := tokenCharacters.FindString(decoded[start:])
+		end = start + len(value)
+		if hasTokenShape(value) {
+			spans = append(spans, span{positions[start], positions[end]})
+		}
+	}
+}
+
 // span is the part of a text from start up to end.
 type span struct{ start, end int }
 
@@ -266,7 +308,8 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			next.ServeHTTP(lrw, r)
 
 			// Log the request after all middlewares have completed
-			urlpath := r.URL.Path
+			tokens := RequestTokens(r)
+			urlpath := tokens.HideInPath(r.URL.Path)
 			if r.URL.Query().Encode() != "" {
 				querystrings := r.URL.Query()
 				for _, key := range redactedQuerystringFields {
@@ -274,10 +317,10 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 						querystrings.Set(key, redacted)
 					}
 				}
-				urlpath = r.URL.Path + "?" + querystrings.Encode()
+				urlpath += tokens.HideIn("?" + querystrings.Encode())
 			}
 
-			urlpath = EscapeLogText(RequestTokens(r).HideIn(urlpath))
+			urlpath = EscapeLogText(urlpath)
 
 			// Get the status code or 200
 			statusCode := lrw.statusCode

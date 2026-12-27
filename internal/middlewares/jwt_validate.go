@@ -122,7 +122,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 				return
 			}
 
-			urlPath := RequestTokens(r).HideIn(r.URL.Path)
+			urlPath := RequestTokens(r).HideInPath(r.URL.Path)
 
 			// Check for errors during parsing (includes signature validation errors and method mismatch errors)
 			tkn, err := jwt.ParseWithClaims(token, &claims, signMethod([]byte(jwtSigningKey)))
