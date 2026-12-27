@@ -125,7 +125,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 // printRequestWarningf prints a warning about r, with the tokens of r hidden in
 // args the way the request line hides them.
 func (s *Server) printRequestWarningf(r *http.Request, format string, args ...any) {
-	tokens := middlewares.RequestTokens(r)
+	tokens := middlewares.RequestTokens(r).AlsoFrom(r.URL.Path)
 	for i, arg := range args {
 		switch arg := arg.(type) {
 		case string:
