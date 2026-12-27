@@ -260,6 +260,11 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 
+	// Without an extension, it can be a folder that has nothing to do with the settings
+	if name == configFilePrefix && info.IsDir() {
+		return "", nil, nil
+	}
+
 	// Reading a pipe or a device would wait for data that may never come
 	if !info.Mode().IsRegular() {
 		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
