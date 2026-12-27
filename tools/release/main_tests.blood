@@ -90,9 +90,15 @@ priv layer Registry(root: str, mode: str): Remote needs { std.sys.Fs } {
             }
             std.sys.write_text("$root/log", "$previous$action ")?
             if action == "upload" {
-                let expected: Vec<str> = ["gh", "release", "upload", "v2.10.4", "--clobber", "$root/artifacts/checksums.txt"]
-                for name in names() { expected.push("$root/artifacts/$name") }
-                assert args == expected
+                assert args == [
+                    "gh", "release", "upload", "v2.10.4", "--clobber", "$root/artifacts/checksums.txt",
+                    "$root/artifacts/http-server_linux_x86_64.tar.gz",
+                    "$root/artifacts/http-server_linux_arm64.tar.gz",
+                    "$root/artifacts/http-server_darwin_x86_64.tar.gz",
+                    "$root/artifacts/http-server_darwin_arm64.tar.gz",
+                    "$root/artifacts/http-server_windows_x86_64.zip",
+                    "$root/artifacts/http-server_windows_arm64.zip",
+                ]
             }
             if action == "download" {
                 assert args[4] == "--dir"

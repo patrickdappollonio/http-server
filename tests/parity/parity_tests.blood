@@ -1,15 +1,15 @@
 namespace parity
 
 test "gzip rejects a validator computed from the decoded payload" {
-    let body = b"compressed fixture"
-    let wire = std.compress.gzip.compress(body)
+    let wire = std.enc.hex_decode_vec("1f8b08000000000000034bcecf2d284a2d2e4e4d5148cbac28292d4a0500df30119212000000")?
+    let decoded_etag = "\"bf6dd7a05461d9423b1cfc0dba8670835aaa4e46\""
     let headers = Map.new<str, Vec<str>>()
     headers.insert("content-encoding", ["gzip"])
-    headers.insert("etag", [etag(body)])
+    headers.insert("etag", [decoded_etag.clone()])
     assert (try normalize(wire, mut headers, Map.new(), 200, "test")).is_err()
-    headers.insert("etag", [etag(wire)])
+    headers.insert("etag", ["\"17785fc214aae435d79df7a8ad8b91a9912f9d6f\""])
     assert (normalize(wire, mut headers, Map.new(), 200, "test") ?? []) == std.bytes.of_str("compressed fixture")
-    assert single(headers, "etag") == etag(body)
+    assert single(headers, "etag") == decoded_etag
 }
 
 test "chunk framing stops at the last trailer" {
@@ -31,10 +31,10 @@ test "only matching wire metadata is rewritten when HTML is normalized" {
     assert page == std.bytes.of_str("/_/{build-version}/assets/style.css")
     assert single(headers, "etag") == "wrong"
     assert single(headers, "content-length") == "1"
-    headers.insert("etag", [etag(bytes)])
+    headers.insert("etag", ["\"60f52cce8c73c0258a264a9de499984af2be7053\""])
     headers.insert("content-length", ["${bytes.len()}"])
     assert (normalize(bytes, mut headers, Map.new(), 200, "dev") ?? []) == page
-    assert single(headers, "etag") == etag(page)
+    assert single(headers, "etag") == "\"490369e1826fa2a0074357a62c38b93b0e1389f4\""
     assert single(headers, "content-length") == "${page.len()}"
 }
 
