@@ -154,6 +154,7 @@ func TestWarningsHideTokens(t *testing.T) {
 		header      string
 		permissions bool   // whether the warning comes from what files allow
 		link        string // a link to shut/lost.txt
+		file        string // one more file, with a name Windows doesn't take
 		wantWarning []string
 	}{
 		{
@@ -221,10 +222,25 @@ func TestWarningsHideTokens(t *testing.T) {
 			target:      "/open/" + token + "/?output=x" + url.QueryEscape(encoded) + "&token=" + token,
 			wantWarning: []string{"unsupported output format: xREDACTED"},
 		},
+		{
+			name:        "output format that holds the token of the path",
+			target:      "/d%3Ftoken=" + token + "/?output=" + token,
+			file:        "d?token=" + token + "/b.txt",
+			wantWarning: []string{"unsupported output format: REDACTED"},
+		},
+		{
+			name:        "output format that holds the token of the path encoded",
+			target:      "/d%3Ftoken=" + token + "/?output=x" + url.QueryEscape(encoded),
+			file:        "d?token=" + token + "/b.txt",
+			wantWarning: []string{"unsupported output format: xREDACTED"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.file != "" && runtime.GOOS == "windows" {
+				t.Skip("a file name can't have a question mark here")
+			}
 			if tt.permissions && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
 				t.Skip("file permissions are not enforced here")
 			}
@@ -237,6 +253,9 @@ func TestWarningsHideTokens(t *testing.T) {
 				}
 			}
 
+			if tt.file != "" {
+				writeFiles(t, s.Path, map[string]string{tt.file: "hello"})
+			}
 			if tt.link != "" {
 				link(t, filepath.Join(s.Path, "shut", "lost.txt"), s.Path, tt.link)
 				lockFolder(t, filepath.Join(s.Path, "shut"))
