@@ -68,7 +68,7 @@ The message names the setting, where it was read from and what it accepts, but n
 
 When the configuration file is not valid YAML, the line in the message is the one the YAML parser reported. The mistake may be on another line, before or after it: a quote left open on the first line is reported at the end of the file.
 
-In the configuration file and in environment variables, true or false settings take `true`, `false`, `1` and `0`. Other words, such as `yes` or `off`, stop the server.
+In the configuration file and in environment variables, true or false settings take `true`, `True`, `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`. Other words, such as `yes`, `off` or `tRUE`, stop the server.
 
 ### Static binary
 
