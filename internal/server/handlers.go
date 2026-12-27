@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -378,23 +380,11 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 }
 
-// statusCodeHijacker is a response writer that captures the status code
-// and the body of the response that would have been sent to the client.
-type statusCodeHijacker struct {
-	http.ResponseWriter
-	givenStatusCode int
-}
-
-// WriteHeader captures the status code that would have been sent to the client.
-func (s *statusCodeHijacker) WriteHeader(code int) {
-	s.givenStatusCode = code
-}
-
 // serveFile serves a file with the appropriate headers, including support
 // for ETag and Last-Modified headers, as well as range requests.
-// If the status code is not 0, the status code provided will be used
-// when serving the file. The name and type sent come from location, the path
-// the file was requested by.
+// If the status code is not 0, the whole file is sent with that status code,
+// whatever part or version of it the request asks for. The name and type sent
+// come from location, the path the file was requested by.
 func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -462,12 +452,18 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		return
 	}
 
-	// Write the status code sent by the caller.
+	// The ETag middleware reads this header after the file is sent, and answers
+	// a match with an empty 304 if the status code is in the 200 range.
+	r.Header.Del("If-None-Match")
+
+	w.Header().Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.Header().Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 	w.WriteHeader(statusCode)
 
-	// Call serve content with the hijacked response writer, which won't
-	// be able to overwrite the status code.
-	http.ServeContent(&statusCodeHijacker{ResponseWriter: w}, r, filepath.Base(location), fi.ModTime(), f)
+	if r.Method != http.MethodHead {
+		io.CopyN(w, f, fi.Size())
+	}
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK
