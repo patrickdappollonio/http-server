@@ -16,6 +16,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/patrickdappollonio/http-server/internal/common"
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -82,7 +83,7 @@ func run() error {
 
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
-				return fmt.Errorf("unable to validate configuration: %w", err)
+				return fmt.Errorf("unable to validate configuration: %w", withoutValues(cmd.Flags(), err))
 			}
 
 			// Add custom CSS file to skip force download list if specified
@@ -387,13 +388,18 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
-		if err := applySetting(flags, f, setting.value); err != nil {
-			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", setting.value, f.Name, setting.source, err))
-			return
-		}
-
 		_ = flags.SetAnnotation(f.Name, sourceAnnotation, []string{setting.source}) // only fails for a flag that doesn't exist
+
+		if err := applySetting(flags, f, setting.value); err != nil {
+			problems = append(problems, err)
+		}
 	})
+
+	if size := flags.Lookup(etagSizeSetting); size != nil {
+		if _, err := common.ParseSize(size.Value.String()); err != nil {
+			problems = append(problems, unusableValue(size, err.Error()))
+		}
+	}
 
 	flags.VisitAll(func(f *pflag.Flag) {
 		list, ok := f.Value.(pflag.SliceValue)
@@ -427,6 +433,62 @@ func settingSource(f *pflag.Flag) string {
 	return "the command line"
 }
 
+// unusableValue reports a setting whose value can't be used, by its name, where
+// it was read from and what it accepts.
+func unusableValue(f *pflag.Flag, accepted string) error {
+	return fmt.Errorf(
+		"the value of the %q setting, read from %s, cannot be used, and is not shown because it may hold a secret: %s",
+		f.Name, settingSource(f), accepted,
+	)
+}
+
+// withoutValues rewrites the problems that validating the server found in
+// single settings, whose messages include the value.
+func withoutValues(flags *pflag.FlagSet, err error) error {
+	found, ok := errors.AsType[*server.MultiError](err)
+	if !ok {
+		return err
+	}
+
+	for i, problem := range found.Errors {
+		invalid, ok := errors.AsType[*server.ValidationError](problem)
+		if !ok {
+			continue
+		}
+
+		if f := flags.Lookup(invalid.Field); f != nil {
+			if accepted := acceptedValue(f, invalid); accepted != "" {
+				found.Errors[i] = unusableValue(f, accepted)
+			}
+		}
+	}
+
+	return found
+}
+
+// acceptedValue describes what the setting that broke a validation rule
+// accepts, or returns an empty string for a conflict between settings.
+func acceptedValue(f *pflag.Flag, invalid *server.ValidationError) string {
+	switch invalid.Tag {
+	case "required":
+		return "must not be empty or zero"
+	case "min":
+		return "must be at least " + invalid.Param
+	case "max":
+		if f.Value.Type() == "string" {
+			return "must have at most " + invalid.Param + " characters"
+		}
+
+		return "must be at most " + invalid.Param
+	case "ispathprefix":
+		return "must start and end with a forward slash, with only letters, digits, dashes, underscores and single slashes in between"
+	case "file":
+		return "must be a file that exists"
+	}
+
+	return ""
+}
+
 // knownSettings returns the names of the flags that are settings.
 func knownSettings(flags *pflag.FlagSet) []string {
 	var known []string
@@ -447,8 +509,8 @@ const dashes = "-\u2013\u2014"
 // after it as in a flag, and not with a space as in "Q1 - report.pdf".
 var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]+[^` + dashes + `\s,"]`)
 
-// valueMistakes reports each value in args that its flag accepts and that is
-// a mistake all the same, without the value when it may hold a secret.
+// valueMistakes reports, without the value, each value in args that its flag
+// accepts and that is a mistake all the same.
 func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	var problems []error
 
@@ -526,11 +588,8 @@ func flagError(known []string, err error) error {
 		f := invalid.GetFlag()
 		msg := fmt.Sprintf("invalid value for the %q flag", "--"+f.Name)
 
-		switch f.Value.Type() {
-		case "bool":
-			msg += ": must be true or false"
-		case "int":
-			msg += ": must be a whole number"
+		if accepted := acceptedType(f); accepted != "" {
+			msg += ": " + accepted
 		}
 
 		// With one dash, -password is the -p flag with the value "assword"
@@ -631,13 +690,9 @@ func intendedSetting(text string, known []string) string {
 }
 
 // pathMistake describes a path given to a flag as written that is not a
-// directory, leaving the path out when it may hold a secret, or returns nil.
+// directory, without the path, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
-	if f.Name != pathSetting {
-		return nil
-	}
-
-	if info, err := os.Stat(path); err == nil && info.IsDir() { //nolint:gosec // the path comes from whoever starts the server
+	if f.Name != pathSetting || isDirectory(path) {
 		return nil
 	}
 
@@ -647,21 +702,24 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", short, "--"+guess)
 	}
 
-	if !server.MayHoldSecret(path) {
-		flag := "--" + f.Name
-		if !strings.HasPrefix(written, "--") {
-			flag = short
-		}
-
-		return fmt.Errorf("the path %q given to the %q flag is not a directory", path, flag)
+	flag := "--" + f.Name
+	if !strings.HasPrefix(written, "--") {
+		flag = short
 	}
 
-	msg := fmt.Sprintf("the %q setting given in the command line is not a directory, and is not shown because it may hold a secret", f.Name)
+	msg := fmt.Sprintf("the %q setting given to the %q flag is not a directory, and is not shown because it may hold a secret", f.Name, flag)
 	if guess := intendedSetting(path, known); guess != "" {
 		msg += fmt.Sprintf("; if you meant the %q setting, write it as a flag, as in %q", guess, "--"+guess)
 	}
 
 	return errors.New(msg)
+}
+
+// isDirectory reports whether path leads to a directory.
+func isDirectory(path string) bool {
+	info, err := os.Stat(path) //nolint:gosec // the path comes from whoever starts the server
+
+	return err == nil && info.IsDir()
 }
 
 // settingEnvNames lists the environment variables a flag can be set from,
@@ -693,6 +751,7 @@ const (
 	usernameSetting = "username"
 	passwordSetting = "password"
 	jwtKeySetting   = "jwt-key"
+	etagSizeSetting = "etag-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -993,22 +1052,28 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 // applySetting sets a flag from a value read from the environment or the
 // settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
-	switch f.Value.Type() {
-	case "bool":
-		if err := flags.Set(f.Name, value); err != nil {
-			return errors.New("must be true or false (1 and 0 also work)")
-		}
-
-		return nil
-
-	case "int":
-		if err := flags.Set(f.Name, value); err != nil {
-			return errors.New("must be a whole number")
-		}
-
-		return nil
+	if f.Name == pathSetting && !isDirectory(value) {
+		return unusableValue(f, "it is not a directory")
 	}
 
-	//nolint:wrapcheck // the flag set already names the flag
-	return flags.Set(f.Name, value)
+	if err := flags.Set(f.Name, value); err != nil {
+		return unusableValue(f, acceptedType(f))
+	}
+
+	return nil
+}
+
+// acceptedType describes the values a flag can be set to, or returns an empty
+// string for text, which can be anything.
+func acceptedType(f *pflag.Flag) string {
+	switch f.Value.Type() {
+	case "bool":
+		return "must be true or false (1 and 0 also work)"
+	case "int":
+		return "must be a whole number"
+	case "stringSlice":
+		return "must be a list separated by commas, where an item with a quote or a comma is inside quotes"
+	}
+
+	return ""
 }

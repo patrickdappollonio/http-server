@@ -39,13 +39,17 @@ func Humansize(s int64) string {
 	return fmt.Sprintf(format+" %s", size, symbols[int(i)])
 }
 
-var errSizeTooLarge = errors.New("size is too large: the largest is 8589934591G, or the same in smaller units")
+var (
+	errInvalidSize  = errors.New("must be a whole number, alone or followed by B, K, M or G")
+	errSizeTooLarge = errors.New("too large: the largest size is 8589934591G, or the same in smaller units")
+)
 
 // ParseSize converts a size string (e.g., "2M") to its equivalent in bytes.
+// Its errors say what is accepted, without the text given.
 func ParseSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, errors.New("empty size string")
+		return 0, errInvalidSize
 	}
 
 	// Find the index where the numeric part ends and the suffix begins
@@ -57,19 +61,15 @@ func ParseSize(s string) (int64, error) {
 	}
 
 	if i == 0 {
-		return 0, errors.New("no numeric value found")
+		return 0, errInvalidSize
 	}
 
 	numStr := s[:i]
 	suffix := strings.ToUpper(strings.TrimSpace(s[i:]))
 
 	num, err := strconv.ParseInt(numStr, 10, 64)
-	if errors.Is(err, strconv.ErrRange) {
-		return 0, errSizeTooLarge
-	}
-
 	if err != nil {
-		return 0, fmt.Errorf("invalid number: %w", err)
+		return 0, errSizeTooLarge // digits alone only fail for being too many
 	}
 
 	var multiplier int64
@@ -84,7 +84,7 @@ func ParseSize(s string) (int64, error) {
 	case "G":
 		multiplier = 1024 * 1024 * 1024
 	default:
-		return 0, fmt.Errorf("invalid size suffix: %s", suffix)
+		return 0, errInvalidSize
 	}
 
 	if num > math.MaxInt64/multiplier {
