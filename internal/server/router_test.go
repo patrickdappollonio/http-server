@@ -1126,6 +1126,24 @@ func TestRequestLogHidesToken(t *testing.T) {
 			noJWT:       true,
 			wantRequest: `GET "/a?token=eyJhbGciOiJIUzI1NiJ9.e30/b.txt" -- HTTP/1.1 404 Not Found`,
 		},
+		{
+			name:        "token in the path before the word token shows whole",
+			target:      "/" + header + ".e30.eA/a%3Ftoken=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/eyJhbGciOiJIUzI1NiJ9.e30.eA/a?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in a path without the word token shows whole",
+			target:      "/a%3Fkey=" + header + ".e30.eA/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?key=eyJhbGciOiJIUzI1NiJ9.e30.eA/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path right after letters whose first part names no algorithm shows whole",
+			target:      "/a%3Ftoken=xy" + noAlgHeader + ".e30.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=xyeyJ0eXAiOiJKV1QifQ.e30.c2ln" -- HTTP/1.1 404 Not Found`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1210,6 +1228,12 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		nestedText.WriteString(strings.Repeat("ICAg", 260) + signedStart + strings.Repeat("abcd", 260) + ".")
 	}
 
+	// Paths with many signed tokens after the word token.
+	var manyInPath strings.Builder
+	for i := range 28_000 {
+		fmt.Fprintf(&manyInPath, "token=%s%x/", signedStart, 0x10000+i)
+	}
+
 	tests := []struct {
 		name       string
 		target     string
@@ -1225,6 +1249,11 @@ func TestManyTokenParametersDoNotSlowTheServer(t *testing.T) {
 		{name: "redirect to another site with one signed value repeated", target: "/go?x=1" + repeated, wantStatus: 302},
 		{name: "file with a long parameter and signed values that hold each other", target: "/a.txt?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 401},
 		{name: "redirect to another site with signed values that hold each other", target: "/go?x=" + nestedText.String() + nestedSigned.String(), wantStatus: 302},
+		{name: "path with many signed tokens after the word token", target: "/" + manyInPath.String(), wantStatus: 401},
+		{name: "path with a long text that starts a JSON object everywhere", target: "/token=" + strings.Repeat("e3t7", 250_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with a long text that ends JSON objects everywhere", target: "/token=" + strings.Repeat("fX19", 250_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with a long text of quotes and backslashes", target: "/token=" + strings.Repeat("XFxc", 125_000) + strings.Repeat("Ilwi", 125_000) + ".e30.c2ln", wantStatus: 401},
+		{name: "path with the word token over and over", target: "/" + strings.Repeat("token=", 170_000), wantStatus: 401},
 	}
 
 	for _, tt := range tests {
