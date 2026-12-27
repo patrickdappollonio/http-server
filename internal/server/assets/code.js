@@ -9,8 +9,9 @@
       if (element.substring(0, 2) !== "f:") return;
 
       let file = element.substring(2);
-      let item = document.querySelectorAll(`[data-name="${file}"]`);
-      item.forEach(function(i) { i.classList.add("file-selected") })
+      document.querySelectorAll("[data-name]").forEach(function(item) {
+        if (item.dataset.name === file) item.classList.add("file-selected");
+      });
     });
   }
 
