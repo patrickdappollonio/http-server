@@ -728,6 +728,12 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			target: "/old/a/b%20c?x=1&tokens=2",
 			want:   `REDIR "/old/a/b%20c?x=1&tokens=2" -> "https://example.test/a/b%20c?x=1&tokens=2"` + temporary,
 		},
+		{
+			name:   "token in the path after an encoded question mark, with the rest of the path shown",
+			rule:   "/s/:splat /files/:splat temporary",
+			target: "/s/a%3Ftoken=eyJhbGciOiJIUzI1NiJ9.e30.c2ln/plan.txt",
+			want:   `REDIR "/s/a%3Ftoken=REDACTED/plan.txt" -> "/files/a%3Ftoken=REDACTED/plan.txt"` + temporary,
+		},
 	}
 
 	for _, tt := range tests {
@@ -972,6 +978,36 @@ func TestRequestLogHidesToken(t *testing.T) {
 			target:      "/docs/../a.txt?x=1&b=a%20b",
 			noJWT:       true,
 			wantRequest: `GET "/docs/../a.txt?b=a+b&x=1" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "path with an encoded question mark and the word token shows whole",
+			target:      "/a.txt%3Ftoken=/private/plan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=/private/plan.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "path with an encoded question mark and the word token shows whole beside a token parameter",
+			target:      "/a.txt%3Ftoken=/private/plan.txt?x=1&token=" + token,
+			wantPassed:  `JWT auth passed for url "/a.txt?token=/private/plan.txt"` + passed,
+			wantRequest: `GET "/a.txt?token=/private/plan.txt?token=REDACTED&x=1" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after an encoded question mark, with the rest of the path shown",
+			target:      "/a.txt%3Ftoken=" + unsigned + "/private/plan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED/private/plan.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path without a question mark",
+			target:      "/token=" + unsigned + "/a.txt",
+			noJWT:       true,
+			wantRequest: `GET "/token=REDACTED/a.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a question mark encoded twice",
+			target:      "/a.txt%253Ftoken%253D" + percentEncode(unsigned) + "%252Fplan.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a.txt%3Ftoken%3DREDACTED%2Fplan.txt" -- HTTP/1.1 404 Not Found`,
 		},
 	}
 
@@ -1247,6 +1283,7 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "token without issue time copied into the path", target: "/" + noIssueTime + "/a.txt?token=" + noIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'iat' claim for url: /REDACTED/a.txt"},
 		{name: "zero expiry copied into the path", target: "/" + zeroExpiry + "/a.txt?token=" + zeroExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /REDACTED/a.txt"},
 		{name: "zero issue time in the Authorization header, copied into the path encoded", target: "/" + percentEncode(zeroIssueTime) + "/a.txt", header: "Authorization: Bearer " + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /REDACTED/a.txt"},
+		{name: "rejected token beside a path with an encoded question mark and the word token", target: "/a%3Ftoken=/plan.txt?token=" + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a?token=/plan.txt": `},
 	}
 
 	for _, tt := range tests {
