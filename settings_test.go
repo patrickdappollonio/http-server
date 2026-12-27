@@ -1240,6 +1240,29 @@ func settingsListJourneys(t *testing.T, bin string) {
 		}
 	})
 
+	dashed := []struct {
+		name string
+		args []string
+	}{
+		{"with a space after it", []string{"--force-download-extensions=Q1 - report.pdf,jpg"}},
+		{"with a space after it, after a space", []string{"--force-download-extensions", "jpg,Q1 - report.pdf"}},
+		{"typed long with a space after it", []string{"--force-download-extensions", "Q1 \u2013 report.pdf,jpg"}},
+		{"at the end of an item", []string{"--force-download-extensions", "Q1 -,Q1 - report.pdf,jpg"}},
+		{"inside a word", []string{"--force-download-extensions", "Q1-report.pdf,Q1 - report.pdf,jpg"}},
+	}
+
+	for _, tt := range dashed {
+		t.Run("a list with a dash "+tt.name+" is accepted", func(t *testing.T) {
+			s := settingsRun{Files: with(map[string]string{"Q1 - report.pdf": "fake report", "Q1 \u2013 report.pdf": "fake report"}), Args: tt.args}.start(t, bin)
+
+			expect(t, s, true, false, false)
+
+			if short, long := downloads(t, s, "/Q1%20-%20report.pdf"), downloads(t, s, "/Q1%20%E2%80%93%20report.pdf"); short == long {
+				t.Errorf("expected only the listed report to be a download, got %v and %v", short, long)
+			}
+		})
+	}
+
 	empties := []struct {
 		name string
 		run  settingsRun
