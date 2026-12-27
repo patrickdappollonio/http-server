@@ -1247,3 +1247,72 @@ func TestContentTypeComesFromTheExtensionInAnyLetterCase(t *testing.T) {
 		})
 	}
 }
+
+func TestEveryAnswerTellsBrowsersNotToGuessItsType(t *testing.T) {
+	files := map[string]string{
+		"page.txt":        "page",
+		"docs/README.md":  "Welcome *visitor*",
+		"site/index.html": "<html>home</html>",
+		"_redirections":   "/old /new temporary",
+	}
+
+	tests := []struct {
+		name       string
+		server     Server
+		target     string
+		headers    []string
+		wantStatus int
+		wantType   string
+	}{
+		{name: "a file", target: "/page.txt", wantStatus: 200, wantType: "text/plain"},
+		{name: "part of a file", target: "/page.txt", headers: []string{"Range: bytes=0-1"}, wantStatus: 206, wantType: "text/plain"},
+		{name: "a file the visitor already has", target: "/page.txt", headers: []string{"If-Modified-Since: " + time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)}, wantStatus: 304},
+		{name: "a listing", target: "/", wantStatus: 200, wantType: "text/html"},
+		{name: "a compressed listing", server: Server{GzipEnabled: true}, target: "/", headers: []string{"Accept-Encoding: gzip"}, wantStatus: 200, wantType: "text/html"},
+		{name: "a rendered page", target: "/docs/README.md", wantStatus: 200, wantType: "text/html"},
+		{name: "an index page", target: "/site/", wantStatus: 200, wantType: "text/html"},
+		{name: "the page script", target: "/_/assets/code.js", wantStatus: 200, wantType: "text/javascript"},
+		{name: "the page stylesheet", target: "/_/assets/style.css", wantStatus: 200, wantType: "text/css"},
+		{name: "the health check", target: "/_/health", wantStatus: 200, wantType: "text/plain"},
+		{name: "a missing file", target: "/missing", wantStatus: 404, wantType: "text/plain"},
+		{name: "a hidden file", target: "/_redirections", wantStatus: 404, wantType: "text/plain"},
+		{name: "a rule", target: "/old", wantStatus: 302, wantType: "text/html"},
+		{name: "a folder without its slash", target: "/docs", wantStatus: 301, wantType: "text/html"},
+		{name: "an index file by its name", target: "/site/index.html", wantStatus: 301, wantType: "text/html"},
+		{name: "the address above the path prefix", server: Server{PathPrefix: "/files/"}, target: "/", wantStatus: 302, wantType: "text/html"},
+		{name: "an address outside the path prefix", server: Server{PathPrefix: "/files/"}, target: "/other", wantStatus: 404, wantType: "text/plain"},
+		{name: "a visitor without a password", server: Server{Username: "visitor", Password: "hunter2"}, target: "/page.txt", wantStatus: 401},
+		{name: "a visitor without a token", server: Server{JWTSigningKey: logEscapeKey}, target: "/page.txt", wantStatus: 401, wantType: "text/plain"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := tt.server
+			s.Path = newSite(t, files)
+			addr := startSite(t, &s)
+
+			got := get(t, addr, tt.target, tt.headers...)
+			contentType, _, _ := strings.Cut(got.header.Get("Content-Type"), ";")
+			if got.status != tt.wantStatus || contentType != tt.wantType {
+				t.Errorf("GET %s = %d with Content-Type %q, want %d with %q", tt.target, got.status, contentType, tt.wantStatus, tt.wantType)
+			}
+			if sniff := got.header.Values("X-Content-Type-Options"); len(sniff) != 1 || sniff[0] != "nosniff" {
+				t.Errorf("GET %s has X-Content-Type-Options %q, want it to be nosniff", tt.target, sniff)
+			}
+		})
+	}
+
+	t.Run("a method that is not allowed", func(t *testing.T) {
+		addr := startSite(t, &Server{Path: newSite(t, files)})
+
+		resp, err := http.Post("http://"+addr+"/page.txt", "text/plain", strings.NewReader("page"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+
+		if sniff := resp.Header.Get("X-Content-Type-Options"); resp.StatusCode != http.StatusMethodNotAllowed || sniff != "nosniff" {
+			t.Errorf("POST /page.txt = %d with X-Content-Type-Options %q, want 405 with nosniff", resp.StatusCode, sniff)
+		}
+	})
+}
