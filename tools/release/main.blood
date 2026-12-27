@@ -47,7 +47,7 @@ priv struct Reply { ok: bool, out: str, err: str }
 
 priv fn execute(program: str, args: Vec<str>) -> Reply needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
-    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.args = args.clone()
     let result = std.sys.Process.run_status(cmd)?
     Reply { ok: result.status == .Code { code: 0 }, out: result.stdout.clone(), err: result.stderr.trim() }
 }
@@ -165,7 +165,7 @@ priv fn publish_release(job: Release)
     }
     let draft = state ?? true
     let assets: Vec<str> = ["checksums.txt"]
-    for name in names() { assets.push(name.clone()) }
+    assets.append_move(names())
     if draft {
         write_checksums(job.artifacts)?
         let upload: Vec<str> = ["gh", "release", "upload", tag.clone(), "--clobber"]
@@ -197,7 +197,7 @@ priv struct Image {
 
 priv fn create_manifest(tag: str, sources: Vec<str>) needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
     let args: Vec<str> = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", tag.clone()]
-    for source in sources { args.push(source.clone()) }
+    args.append_cloned(sources)
     run(args)?
 }
 
