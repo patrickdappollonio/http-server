@@ -290,6 +290,11 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	// Generate a list of FileInfo objects
 	files := make([]os.FileInfo, 0, len(list))
+	var (
+		failures     int
+		firstFailed  string
+		firstFailure error
+	)
 	for _, f := range list {
 		fi, err := dir.Lstat(f.Name())
 		if err != nil {
@@ -308,13 +313,21 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
 			if _, err := s.statPublic(filepath.Join(name, fi.Name())); err != nil {
 				if !isUnlisted(err) {
-					s.printRequestWarningf(r, "left %q out of the listing: %s", filepath.Join(requestedPath, fi.Name()), err)
+					if failures == 0 {
+						firstFailed, firstFailure = fi.Name(), err
+					}
+					failures++
 				}
 				continue
 			}
 		}
 
 		files = append(files, fi)
+	}
+
+	// One warning for all of them: hiding the tokens of the request takes time
+	if failures > 0 {
+		s.printRequestWarningf(r, "left %q out of the listing: %s; %d more could not be looked up", filepath.Join(requestedPath, firstFailed), firstFailure, failures-1)
 	}
 
 	// Handle different output formats
