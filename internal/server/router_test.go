@@ -1009,6 +1009,12 @@ func TestRequestLogHidesToken(t *testing.T) {
 			noJWT:       true,
 			wantRequest: `GET "/a.txt%3Ftoken%3DREDACTED%2Fplan.txt" -- HTTP/1.1 404 Not Found`,
 		},
+		{
+			name:        "tokens in the path after an encoded question mark and an encoded ampersand",
+			target:      "/a.txt%3Ftoken=" + unsigned + "%26x=1%26token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a.txt?token=REDACTED&x=1&token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
 	}
 
 	for _, tt := range tests {
