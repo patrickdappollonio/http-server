@@ -659,7 +659,7 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			rule:   "/go?token=:t&b=:b https://example.test/x?token=:t&b=:b temporary",
 			target: "/go?token=pass%2Bword+1&b=pass%2Bword+1",
 			noJWT:  true,
-			want:   `REDIR "/go?token=REDACTED&b=pass%2Bword+1" -> "https://example.test/x?token=REDACTED&b=pass+word 1"` + temporary,
+			want:   `REDIR "/go?token=REDACTED&b=pass%2Bword+1" -> "https://example.test/x?token=REDACTED&b=pass%2Bword+1"` + temporary,
 		},
 		{
 			name:   "path sent as the token parameter",
