@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -144,5 +145,89 @@ func TestLoadedSettingsFileStaysHiddenUnderOtherNames(t *testing.T) {
 	}
 	if got := s.get(t, "/docs/", "", "", ""); got.Status != http.StatusOK || strings.Contains(got.Body, "keep private") {
 		t.Errorf("GET /docs/ = %d %q, want a listing without the settings", got.Status, got.Body)
+	}
+}
+
+// skipWithoutIdentityReuse skips the test unless the file system of dir gives
+// a new file the identity, or inode, of a deleted one, as ext4 does.
+func skipWithoutIdentityReuse(t *testing.T, dir string) {
+	t.Helper()
+
+	location := filepath.Join(dir, "probe")
+	write := func() os.FileInfo {
+		if err := os.WriteFile(location, []byte("probe"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(location)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(location); err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+
+	if !os.SameFile(write(), write()) {
+		t.Skipf("new files in %q don't take the identity of deleted ones: set TMPDIR to a folder on ext4 to run this", dir)
+	}
+}
+
+func TestReplacingTheSettingsOrRulesFileHidesNoNewFile(t *testing.T) {
+	bin := settingsBuild(t)
+
+	for name, content := range map[string]string{
+		".http-server.yaml": "title: keep private\n",
+		"_redirections":     "# keep private\n/old /new temporary\n",
+	} {
+		start := func(t *testing.T, setup func(t *testing.T, dir string)) (*settingsServer, string) {
+			var served string
+			s := settingsRun{
+				Files: map[string]string{name: content},
+				Setup: func(t *testing.T, dir string) {
+					served = dir
+					setup(t, dir)
+				},
+			}.start(t, bin)
+			s.serving(t)
+			return s, served
+		}
+
+		t.Run("files made after deleting "+name, func(t *testing.T) {
+			s, dir := start(t, skipWithoutIdentityReuse)
+
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 50 {
+				target := fmt.Sprintf("new-%d.txt", i)
+				if err := os.WriteFile(filepath.Join(dir, target), []byte("public"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if got := s.get(t, "/"+target, "", "", ""); got.Status != http.StatusOK || got.Body != "public" {
+					t.Errorf("GET /%s = %d %q, want 200 \"public\"", target, got.Status, got.Body)
+				}
+				if got := s.get(t, "/?output=plain-list", "", "", ""); !strings.Contains(got.Body, target+"\n") {
+					t.Errorf("GET / lists %q, want %s in it", got.Body, target)
+				}
+			}
+		})
+
+		t.Run("the old "+name+" under another name", func(t *testing.T) {
+			s, dir := start(t, func(*testing.T, string) {})
+
+			if err := os.Rename(filepath.Join(dir, name), filepath.Join(dir, "moved.txt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.get(t, "/moved.txt", "", "", ""); got.Status != http.StatusNotFound || strings.Contains(got.Body, "keep private") {
+				t.Errorf("GET /moved.txt = %d %q, want 404", got.Status, got.Body)
+			}
+			if got := s.get(t, "/?output=plain-list", "", "", ""); got.Body != "hello.txt\n" {
+				t.Errorf("GET / lists %q, want only hello.txt", got.Body)
+			}
+		})
 	}
 }
