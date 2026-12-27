@@ -26,6 +26,7 @@ type workflow struct {
 
 type job struct {
 	If          string `yaml:"if"`
+	RunsOn      string `yaml:"runs-on"`
 	Permissions any    `yaml:"permissions"`
 	Steps       []step `yaml:"steps"`
 }
@@ -298,5 +299,26 @@ func TestBuildsUseAPatchedGo(t *testing.T) {
 
 	if version.Compare(named, "go1.26.12") < 0 {
 		t.Errorf("go.mod names %q, want go1.26.12 or later", named)
+	}
+}
+
+func TestPullRequestsTestTheServerOnWindows(t *testing.T) {
+	var pullRequest workflow
+	readYAML(t, ".github/workflows/testing-pull-request.yaml", &pullRequest)
+
+	// internal/server has tests that only build on Windows.
+	const want = "go test ./internal/server"
+	var ran []string
+	for _, j := range pullRequest.Jobs {
+		if j.RunsOn != "windows-latest" {
+			continue
+		}
+		for _, s := range j.Steps {
+			ran = append(ran, strings.TrimSpace(s.Run))
+		}
+	}
+
+	if !slices.Contains(ran, want) {
+		t.Errorf("Windows jobs run %q, want %q among them", ran, want)
 	}
 }
