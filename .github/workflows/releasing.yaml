@@ -7,6 +7,7 @@ on:
 jobs:
   goreleaser:
     name: Release Application
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,6 +44,7 @@ jobs:
   shared-tags:
     name: Update shared image tags
     needs: goreleaser
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
     concurrency:
       group: shared-image-tags
