@@ -974,6 +974,42 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// A JWT key does not make up for the missing half of a username and password
+	const (
+		noPassword = "a username was set without a password"
+		noUsername = "a password was set without a username"
+	)
+
+	halfWithKey := []struct {
+		name string
+		args []string
+		file string
+		want string
+	}{
+		{"a username without a password in the flags", []string{"--username", "bobfake"}, "", noPassword},
+		{"a username with an empty password in the flags", []string{"--username", "bobfake", "--password="}, "", noPassword},
+		{"a password without a username in the flags", []string{"--password", "hunter2-fake"}, "", noUsername},
+		{"a password with an empty username in the flags", []string{"--password", "hunter2-fake", "--username="}, "", noUsername},
+		{"a username without a password in the settings file", nil, "username: bobfake\n", noPassword},
+		{"a username with an empty password in the settings file", nil, "username: bobfake\npassword:\n", noPassword},
+		{"a password without a username in the settings file", nil, "password: hunter2-fake\n", noUsername},
+		{"a password with an empty username in the settings file", nil, "password: hunter2-fake\nusername: \"\"\n", noUsername},
+	}
+
+	for _, tt := range halfWithKey {
+		t.Run(tt.name+" stops startup next to a JWT key", func(t *testing.T) {
+			run := settingsRun{Args: tt.args, Env: []string{"JWT_KEY=" + settingsJWTKey}}
+			if tt.file != "" {
+				run = settingsRun{Files: map[string]string{file: tt.file + "jwt-key: " + settingsJWTKey + "\n"}}
+			}
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want)
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", settingsJWTKey)
+		})
+	}
+
 	// Both set, from whichever places, is a login
 	pairs := []struct {
 		name string
@@ -1069,6 +1105,7 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		{"an empty variable for the JWT key", settingsRun{Env: []string{"JWT_KEY="}}, []string{"\"jwt-key\"", "JWT_KEY"}},
 		{"a JWT key without a value in the settings file", settingsRun{Files: map[string]string{file: "jwt-key:\n"}}, []string{"\"jwt-key\"", file}},
 		{"a JWT key in capitals without a value in the settings file", settingsRun{Files: map[string]string{file: "JWT-Key: \"\"\n"}}, []string{"\"jwt-key\"", file}},
+		{"a JWT key in capitals with nothing after the colon in the settings file", settingsRun{Files: map[string]string{file: "JWT-Key:\n"}}, []string{"\"jwt-key\"", file}},
 		{"an empty JWT key over a real one", settingsRun{
 			Args: []string{"--jwt-key="},
 			Env:  []string{"JWT_KEY=" + settingsJWTKey},
@@ -1077,6 +1114,10 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			Env:   []string{"JWT_KEY="},
 			Files: map[string]string{file: "jwt-key: " + settingsJWTKey + "\n"},
 		}, []string{"\"jwt-key\"", "JWT_KEY"}},
+		{"empty variables for the username and password over a real login in the settings file", settingsRun{
+			Env:   []string{"HTTP_USER=", "HTTP_PASS="},
+			Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"},
+		}, []string{"\"username\"", "HTTP_USER", "\"password\"", "HTTP_PASS"}},
 		{"an empty password over a real login", settingsRun{
 			Args: []string{"--password="},
 			Env:  []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
@@ -1118,6 +1159,9 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		}, true},
 		{"an empty JWT_KEY next to a JWT key in its prefixed variable", settingsRun{
 			Env: []string{"JWT_KEY=", "FILE_SERVER_JWT_KEY=" + settingsJWTKey},
+		}, true},
+		{"a JWT key in JWT_KEY next to another one in its prefixed variable", settingsRun{
+			Env: []string{"FILE_SERVER_JWT_KEY=another-" + settingsJWTKey, "JWT_KEY=" + settingsJWTKey},
 		}, true},
 		{"an empty JWT key over a real one next to a username and password", settingsRun{
 			Args: []string{"--jwt-key="},
@@ -1202,6 +1246,38 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
 			t.Errorf("expected status 401 without a token, got %d", got.Status)
 		}
+	})
+
+	// Next to a JWT key only the system's username is left out, not one an operator gave
+	own := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"from the username flag", settingsRun{Args: []string{"--username", "bobfake"}}},
+		{"from the HTTP_USER variable", settingsRun{Env: []string{"HTTP_USER=bobfake"}}},
+		{"from the FILE_SERVER_USERNAME variable", settingsRun{Env: []string{"FILE_SERVER_USERNAME=bobfake"}}},
+		{"from the settings file", settingsRun{Files: map[string]string{file: "username: bobfake\n"}}},
+	}
+
+	for _, tt := range own {
+		t.Run("next to a JWT key and a username "+tt.name+" startup stops", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake", "JWT_KEY=" + settingsJWTKey}, run.Env...)
+
+			out := run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "a username was set without a password")
+			settingsExpectAbsent(t, out, "ambientfake", "bobfake", settingsJWTKey)
+		})
+	}
+
+	t.Run("next to a password and a JWT key startup stops saying what conflicts", func(t *testing.T) {
+		out := settingsRun{
+			Env: []string{"USERNAME=ambientfake", "HTTP_PASS=fakepass", "JWT_KEY=" + settingsJWTKey},
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "username", "password", "jwt-key")
+		settingsExpectAbsent(t, out, "ambientfake", "fakepass", settingsJWTKey)
 	})
 
 	shapes := []struct {
@@ -1943,6 +2019,14 @@ func settingsFileJourneys(t *testing.T, bin string) {
 			"an alias that is not defined", "username: bobfake\npassword: *hunter2-fake\n",
 			[]string{"YAML alias", "not defined", "quotes"},
 		},
+		{
+			"a setting written twice in a merged mapping", "title: fake\n<<: {password: hunter2-fake, password: again-fake}\n",
+			[]string{"a setting is written more than once", "line 2"},
+		},
+		{
+			"a setting written twice after a value that repeats a name", "title: {a: 1, a: 2}\npassword: hunter2-fake\npassword: again-fake\n",
+			[]string{"a setting is written more than once", "line 3"},
+		},
 	}
 
 	for _, tt := range explained {
@@ -1982,6 +2066,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
 		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
 		{"a third document after an empty one", "title: fake\n---\n---\njwt-key: " + settingsJWTKey + "\n"},
+		{"plain text in the second document", "title: fake\n---\nhunter2-fake\n"},
+		{"a list in the second document", "title: fake\n---\n- hunter2-fake\n- bobfake\n"},
 	}
 
 	for _, tt := range documents {
