@@ -1,0 +1,1706 @@
+{
+  "cli": {
+    "help": [
+      "--help"
+    ],
+    "short-help": [
+      "-h"
+    ],
+    "version": [
+      "--version"
+    ],
+    "short-version": [
+      "-v"
+    ],
+    "unknown-flag": [
+      "--no-such-option"
+    ],
+    "missing-flag-argument": [
+      "--title"
+    ],
+    "invalid-integer": [
+      "--port=not-an-int"
+    ],
+    "invalid-boolean": [
+      "--cors=perhaps"
+    ],
+    "zero-port": [
+      "--port=0"
+    ],
+    "high-port": [
+      "--port=65536"
+    ],
+    "bad-path": [
+      "--path=absent"
+    ],
+    "bad-prefix": [
+      "--pathprefix=missing/slashes"
+    ],
+    "invalid-title": [
+      "--title=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "invalid-banner": [
+      "--banner=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "invalid-etag-size": [
+      "--etag-max-size=5MiB"
+    ],
+    "empty-etag-size": [
+      "--etag-max-size="
+    ],
+    "404-code-without-file": [
+      "--custom-404-code=410"
+    ],
+    "missing-404-file": [
+      "--custom-404=absent"
+    ],
+    "unsupported-404-code": [
+      "--custom-404=site/404.html",
+      "--custom-404-code=999"
+    ],
+    "outside-css": [
+      "--path=site",
+      "--custom-css-file=absent.css"
+    ],
+    "missing-css": [
+      "--path=site",
+      "--custom-css-file=site/absent.css"
+    ],
+    "exclusive-auth": [
+      "--jwt-key=parity-fixture-key-used-only-in-tests",
+      "--username=reader",
+      "--password=parity-pass"
+    ],
+    "invalid-redirections": [
+      "--path=bad-redirects"
+    ],
+    "multiple-validation-errors": [
+      "--port=0",
+      "--path=absent",
+      "--pathprefix=invalid"
+    ]
+  },
+  "extra_cli": {
+    "negative-port": [
+      "--port=-1"
+    ],
+    "sibling-css": [
+      "-d",
+      "safe",
+      "--custom-css-file=safe-other/theme.css"
+    ],
+    "symlink-css": [
+      "-d",
+      "safe",
+      "--custom-css-file=safe/link.css"
+    ],
+    "wildcard-position": [
+      "-d",
+      "bad-pattern"
+    ]
+  },
+  "groups": {
+    "default": {
+      "requests": [
+        {
+          "name": "health",
+          "target": "/_/health",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "health-head",
+          "target": "/_/health",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "file",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "head",
+          "target": "/hello.txt",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "binary",
+          "target": "/data.bin",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty",
+          "target": "/empty.dat",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "sniff",
+          "target": "/sniff",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "legacy-charset",
+          "target": "/legacy.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "escaped-name",
+          "target": "/caf%C3%A9%20%26%20tea%2B.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "ordinary-dotfile",
+          "target": "/.ordinary",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "config-filter",
+          "target": "/.http-server.yaml",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "config-prefix-filter",
+          "target": "/.http-server.backup",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "encoded-config-filter",
+          "target": "/%2Ehttp-server.yaml",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "legacy-redirect-filter",
+          "target": "/_redirects",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "current-redirect-file",
+          "target": "/_redirections",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "missing",
+          "target": "/no-such-file",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "missing-head",
+          "target": "/no-such-file",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "unsupported-method",
+          "target": "/hello.txt",
+          "method": "POST",
+          "headers": {}
+        },
+        {
+          "name": "html",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "html-head",
+          "target": "/",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "json",
+          "target": "/?output=json",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "terminal",
+          "target": "/?output=terminal",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "plain-list",
+          "target": "/?output=plain-list",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "subdir-html",
+          "target": "/catalog/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "subdir-json",
+          "target": "/catalog/?output=json",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "subdir-terminal",
+          "target": "/catalog/?output=terminal",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty-html",
+          "target": "/empty/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty-json",
+          "target": "/empty/?output=json",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty-plain-list",
+          "target": "/empty/?output=plain-list",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "explicit-html-format",
+          "target": "/?output=html",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "unknown-format",
+          "target": "/?output=other",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "format-case",
+          "target": "/?output=JSON",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "first-format",
+          "target": "/?output=json&output=terminal",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "html-index",
+          "target": "/docs/?output=json",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "htm-index",
+          "target": "/htm/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "index-redirect",
+          "target": "/docs/index.html?discard=value",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "htm-redirect",
+          "target": "/htm/index.htm",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "slash-redirect",
+          "target": "/catalog?discard=value",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "readme-direct",
+          "target": "/README.md",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "markdown-index-direct",
+          "target": "/catalog/index.markdown",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "markdown-raw",
+          "target": "/chapter.md",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "style",
+          "target": "/_/{build-version}/assets/style.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "style-head",
+          "target": "/_/{build-version}/assets/style.css",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "svg",
+          "target": "/_/{build-version}/assets/file-server.svg",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "asset-directory",
+          "target": "/_/{build-version}/assets/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "font",
+          "target": "/_/{build-version}/assets/fonts/fa-brands-400.woff2",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "unknown-asset",
+          "target": "/_/{build-version}/assets/absent.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "wrong-asset-version",
+          "target": "/_/old/assets/style.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-first-rule",
+          "target": "/old?discard=value",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-head",
+          "target": "/old",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "redirect-captures",
+          "target": "/pick/example?key=sample&more=a+b&more=c",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-missing-query",
+          "target": "/pick/example",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-splat",
+          "target": "/wild/one/two",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-external",
+          "target": "/external",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "etag-match",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "{static-etag}"
+          }
+        },
+        {
+          "name": "etag-miss",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "\"missing\""
+          }
+        },
+        {
+          "name": "etag-weak",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "W/{static-etag}"
+          }
+        },
+        {
+          "name": "etag-wildcard",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "*"
+          }
+        },
+        {
+          "name": "etag-match-head",
+          "target": "/hello.txt",
+          "method": "HEAD",
+          "headers": {
+            "If-None-Match": "{static-etag}"
+          }
+        },
+        {
+          "name": "modified-since",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-Modified-Since": "Thu, 02 Jan 2020 03:04:05 GMT"
+          }
+        },
+        {
+          "name": "unmodified-since",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-Unmodified-Since": "Wed, 01 Jan 2020 00:00:00 GMT"
+          }
+        },
+        {
+          "name": "if-match",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-Match": "{static-etag}"
+          }
+        },
+        {
+          "name": "closed-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=1-4"
+          }
+        },
+        {
+          "name": "suffix-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=-4"
+          }
+        },
+        {
+          "name": "open-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=34-"
+          }
+        },
+        {
+          "name": "mixed-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=0-2,10-12"
+          }
+        },
+        {
+          "name": "range-head",
+          "target": "/hello.txt",
+          "method": "HEAD",
+          "headers": {
+            "Range": "bytes=1-4"
+          }
+        },
+        {
+          "name": "invalid-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=not-a-range"
+          }
+        },
+        {
+          "name": "unsatisfiable-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=500-"
+          }
+        },
+        {
+          "name": "if-range-date",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=1-4",
+            "If-Range": "Thu, 02 Jan 2020 03:04:05 GMT"
+          }
+        },
+        {
+          "name": "if-range-etag",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=1-4",
+            "If-Range": "{static-etag}"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "presentation": {
+      "requests": [
+        {
+          "name": "html",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "markdown",
+          "target": "/chapter.md",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "uppercase-markdown",
+          "target": "/INDEX.MD",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "custom-css",
+          "target": "/custom.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "embedded-css",
+          "target": "/_/assets/style.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "old-style",
+          "target": "/_/{build-version}/assets/style.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "forced-text",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "forced-quoted-name",
+          "target": "/report%20%22quote%22.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "forced-filename",
+          "target": "/Dockerfile",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "forced-case",
+          "target": "/draft.CSV",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "not-forced",
+          "target": "/data.bin",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "etag-disabled",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "{static-etag}"
+          }
+        },
+        {
+          "name": "server-config-disabled",
+          "target": "/old",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "--title",
+        "Fixture <site>",
+        "--banner",
+        "Welcome **friend**. [Help](/docs/)",
+        "--hide-links",
+        "--disable-cache-buster",
+        "--markdown-before-dir",
+        "--render-all-markdown",
+        "--disable-etag",
+        "--disable-redirects",
+        "--custom-css-file",
+        "custom.css",
+        "--force-download-extensions",
+        ".txt,css",
+        "--force-download-extensions",
+        "Dockerfile,CSV"
+      ],
+      "cwd": "site",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "hide-files": {
+      "requests": [
+        {
+          "name": "readme-listing",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty-listing",
+          "target": "/empty/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "json-still-lists",
+          "target": "/catalog/?output=json",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--hide-files-in-markdown"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "disable-markdown": {
+      "requests": [
+        {
+          "name": "listing",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "readme-direct",
+          "target": "/README.md",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "other-markdown",
+          "target": "/chapter.md",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--disable-markdown"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "disable-listing": {
+      "requests": [
+        {
+          "name": "readme-directory",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "plain-directory",
+          "target": "/catalog/?output=json",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "html-index",
+          "target": "/docs/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "single-markdown",
+          "target": "/README.md",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "missing-custom-status",
+          "target": "/missing",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "missing-custom-head",
+          "target": "/missing",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "missing-custom-range",
+          "target": "/missing",
+          "method": "GET",
+          "headers": {
+            "Range": "bytes=0-4"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--disable-directory-listing",
+        "--custom-404",
+        "site/404.html",
+        "--custom-404-code",
+        "410"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "custom-404": {
+      "requests": [
+        {
+          "name": "default-status",
+          "target": "/missing",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--custom-404",
+        "site/404.html"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "gzip": {
+      "requests": [
+        {
+          "name": "compress-text",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "identity-text",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "identity"
+          }
+        },
+        {
+          "name": "gzip-zero-quality",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip;q=0"
+          }
+        },
+        {
+          "name": "gzip-multiple",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "br, gzip;q=0.5"
+          }
+        },
+        {
+          "name": "small-body",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "binary-body",
+          "target": "/data.bin",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "range",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip",
+            "Range": "bytes=0-4095"
+          }
+        },
+        {
+          "name": "head",
+          "target": "/large.txt",
+          "method": "HEAD",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "html",
+          "target": "/",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "asset",
+          "target": "/_/{build-version}/assets/style.css",
+          "method": "GET",
+          "headers": {
+            "Accept-Encoding": "gzip"
+          }
+        },
+        {
+          "name": "cors-error",
+          "target": "/missing",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        },
+        {
+          "name": "cors-method-order",
+          "target": "/hello.txt",
+          "method": "OPTIONS",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        },
+        {
+          "name": "cors-filter-order",
+          "target": "/.http-server.yaml",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        },
+        {
+          "name": "cors-redirect",
+          "target": "/old",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--gzip",
+        "--cors"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "etag-size": {
+      "requests": [
+        {
+          "name": "text-at-limit",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "If-None-Match": "{static-etag}"
+          }
+        },
+        {
+          "name": "over-limit",
+          "target": "/large.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "under-limit",
+          "target": "/_/health",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--etag-max-size",
+        "37"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "basic": {
+      "requests": [
+        {
+          "name": "prefix-root-redirect",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "prefix-slash-redirect",
+          "target": "/locked",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "prefix-starts-at-boundary",
+          "target": "/locked-outside/hello.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "anonymous",
+          "target": "/locked/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        },
+        {
+          "name": "malformed-auth",
+          "target": "/locked/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic ?"
+          }
+        },
+        {
+          "name": "wrong-password",
+          "target": "/locked/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOndyb25n"
+          }
+        },
+        {
+          "name": "authenticated",
+          "target": "/locked/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOnBhcml0eS1wYXNz"
+          }
+        },
+        {
+          "name": "authenticated-head",
+          "target": "/locked/hello.txt",
+          "method": "HEAD",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOnBhcml0eS1wYXNz"
+          }
+        },
+        {
+          "name": "authenticated-listing",
+          "target": "/locked/",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOnBhcml0eS1wYXNz"
+          }
+        },
+        {
+          "name": "authenticated-subdir",
+          "target": "/locked/catalog/?output=json",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOnBhcml0eS1wYXNz"
+          }
+        },
+        {
+          "name": "anonymous-health",
+          "target": "/locked/_/health",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "anonymous-asset",
+          "target": "/locked/_/{build-version}/assets/file-server.svg",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "anonymous-index-redirect",
+          "target": "/locked/docs/index.html",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "filter-then-auth",
+          "target": "/locked/.http-server.yaml",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "redirect-then-auth",
+          "target": "/old",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--username",
+        "reader",
+        "--password",
+        "parity-pass",
+        "--pathprefix",
+        "/locked/",
+        "--cors"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "basic-legacy-env": {
+      "requests": [
+        {
+          "name": "anonymous",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "authenticated",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Basic cmVhZGVyOnBhcml0eS1wYXNz"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site"
+      ],
+      "cwd": ".",
+      "env": {
+        "HTTP_USER": "reader",
+        "HTTP_PASS": "parity-pass"
+      },
+      "port_env": "FILE_SERVER_PORT",
+      "reject": false
+    },
+    "basic-partial": {
+      "requests": [
+        {
+          "name": "username-only",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--username",
+        "reader"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": true
+    },
+    "jwt": {
+      "requests": [
+        {
+          "name": "anonymous",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "malformed",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer broken"
+          }
+        },
+        {
+          "name": "signed",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps"
+          }
+        },
+        {
+          "name": "raw-authorization",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps"
+          }
+        },
+        {
+          "name": "query-token",
+          "target": "/hello.txt?token=eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "header-precedence",
+          "target": "/hello.txt?token=eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer broken"
+          }
+        },
+        {
+          "name": "wrong-signature",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.e30.KJ3_sfNyR7G0VkJ5N2C_plcONWH7xvsQoEPXkgIjk1Y"
+          }
+        },
+        {
+          "name": "different-algorithm",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMzODQiLCAidHlwIjogIkpXVCJ9.e30.SfbvJpC2oWGc6X_TIYcIdBhI4nlvlaTKeR3rmHvrOC8eORt9vIQ6DDnXtvoerrGG"
+          }
+        },
+        {
+          "name": "expired",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJleHAiOiAxNTc3OTM0MjQ1fQ.8MeaNUeKr6Ux-nj7rQnub7oVLpGD879KDczh_YIKbBk"
+          }
+        },
+        {
+          "name": "future-not-before",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJuYmYiOiA0MTAyNDQ0ODAwfQ.2GZ3Nz9wqCfGqKcr8_uwCk4PHmjoyqATgSnWkFSOIk0"
+          }
+        },
+        {
+          "name": "health",
+          "target": "/_/health",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--jwt-key",
+        "parity-fixture-key-used-only-in-tests"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "timed-jwt": {
+      "requests": [
+        {
+          "name": "valid",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAibmJmIjogMTU3NzkzNDI0NSwgImV4cCI6IDQxMDI0NDQ4MDB9.AqK-hku37sKWszcHukMv5TNMJPuR0kVPxoSoFw-UDbQ"
+          }
+        },
+        {
+          "name": "missing-times",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps"
+          }
+        },
+        {
+          "name": "missing-issued-at",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJleHAiOiA0MTAyNDQ0ODAwfQ.9NX1Fg8bDXtIi606i3ApSrf2PfsiypzxPUMvRtRzN-Q"
+          }
+        },
+        {
+          "name": "future-issued-at",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiA0MTAyNDQ0ODAwLCAiZXhwIjogNDEwMjQ0NDgwMH0.QD0HUAZK40-qAwIx16jj2TL_MHJJdQss4QBBQsuX7ds"
+          }
+        },
+        {
+          "name": "invalid-expiration",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAiZXhwIjogIm5ldmVyIn0.RuhOt2dMnJ-hMIyJ_eabfUnhuHO1Uuesx-bxArHC9Xw"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site"
+      ],
+      "cwd": ".",
+      "env": {
+        "FILE_SERVER_JWT_KEY": "parity-fixture-key-used-only-in-tests",
+        "ENSURE_UNEXPIRED_JWT": "true"
+      },
+      "port_env": "",
+      "reject": false
+    },
+    "config": {
+      "requests": [
+        {
+          "name": "path-from-config",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "title-from-config",
+          "target": "/from-config/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "cors-and-download-from-config",
+          "target": "/from-config/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        }
+      ],
+      "flags": [],
+      "cwd": "config",
+      "env": {},
+      "port_env": "PORT",
+      "reject": false
+    },
+    "env": {
+      "requests": [
+        {
+          "name": "path-alias",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "unprefixed-title-wins",
+          "target": "/from-env/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "unprefixed-cors-wins",
+          "target": "/from-env/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        }
+      ],
+      "flags": [],
+      "cwd": "config",
+      "env": {
+        "FILE_SERVER_PATH": "../alternate",
+        "FILE_SERVER_PATH_PREFIX": "/from-env/",
+        "FILE_SERVER_TITLE": "Prefixed title",
+        "TITLE": "Unprefixed title",
+        "FILE_SERVER_PAGE_TITLE": "Title alias",
+        "FILE_SERVER_CORS": "true",
+        "CORS": "false",
+        "FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS": "txt,Dockerfile"
+      },
+      "port_env": "FILE_SERVER_PORT",
+      "reject": false
+    },
+    "flag-precedence": {
+      "requests": [
+        {
+          "name": "pathprefix-flag-wins",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "title-flag-wins",
+          "target": "/from-flag/",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "boolean-flag-wins",
+          "target": "/from-flag/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Origin": "https://example.test"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "../site",
+        "--pathprefix",
+        "/from-flag/",
+        "--title",
+        "Flag title",
+        "--cors=false"
+      ],
+      "cwd": "config",
+      "env": {
+        "FILE_SERVER_PATH": "absent",
+        "FILE_SERVER_PAGE_TITLE": "Alias title",
+        "FILE_SERVER_PATH_PREFIX": "/from-env/",
+        "CORS": "true",
+        "PORT": "0"
+      },
+      "port_env": "",
+      "reject": false
+    },
+    "alias-title": {
+      "requests": [
+        {
+          "name": "title-alias-wins-over-config",
+          "target": "/from-config/",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [],
+      "cwd": "config",
+      "env": {
+        "FILE_SERVER_PAGE_TITLE": "Alias title"
+      },
+      "port_env": "",
+      "reject": false
+    },
+    "json-config": {
+      "requests": [
+        {
+          "name": "listing",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [],
+      "cwd": "json-config",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "toml-config": {
+      "requests": [
+        {
+          "name": "listing",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [],
+      "cwd": "toml-config",
+      "env": {},
+      "port_env": "",
+      "reject": true
+    },
+    "bad-config": {
+      "requests": [
+        {
+          "name": "ignored-malformed-config",
+          "target": "/",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [],
+      "cwd": "bad-config",
+      "env": {},
+      "port_env": "",
+      "reject": true
+    },
+    "default-path": {
+      "requests": [
+        {
+          "name": "working-directory",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [],
+      "cwd": "site",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    }
+  },
+  "extra": {
+    "safety": {
+      "requests": [
+        {
+          "name": "encoded-rules",
+          "target": "/%5Fredirections",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "rules-head",
+          "target": "/_redirections",
+          "method": "HEAD",
+          "headers": {}
+        },
+        {
+          "name": "via-link",
+          "target": "/rules",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "outside",
+          "target": "/link.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "parent",
+          "target": "/%2E%2E/safe-other/theme.css",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "malformed-query",
+          "target": "/jump?next=%zz",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "no-capture",
+          "target": "/jump?next=one;two",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "normal",
+          "target": "/jump?next=local",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "empty-authority",
+          "target": "/jump?next=%2Fexample.test",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "backslash",
+          "target": "/jump?next=%5Cexample.test",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "line-break",
+          "target": "/jump?next=a%0D%0Ab",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "logs",
+          "target": "/carry?token=first-secret&%74oken=next-secret&q=1",
+          "method": "GET",
+          "headers": {}
+        }
+      ],
+      "flags": [
+        "-d",
+        "safe",
+        "--gzip",
+        "--etag-max-size",
+        "37"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    },
+    "basic-password-only": {
+      "requests": [],
+      "flags": [
+        "-d",
+        "site"
+      ],
+      "cwd": ".",
+      "env": {
+        "HTTP_PASS": "parity-pass"
+      },
+      "port_env": "",
+      "reject": true
+    },
+    "bad-jwt-setting": {
+      "requests": [],
+      "flags": [],
+      "cwd": "bad-jwt-setting",
+      "env": {},
+      "port_env": "",
+      "reject": true
+    },
+    "bad-jwt-env": {
+      "requests": [],
+      "flags": [
+        "-d",
+        "site"
+      ],
+      "cwd": ".",
+      "env": {
+        "JWT_KEY": "parity-fixture-key-used-only-in-tests",
+        "ENSURE_UNEXPIRED_JWT": "private"
+      },
+      "port_env": "",
+      "reject": true
+    },
+    "timed-jwt-flag": {
+      "requests": [
+        {
+          "name": "valid",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAibmJmIjogMTU3NzkzNDI0NSwgImV4cCI6IDQxMDI0NDQ4MDB9.AqK-hku37sKWszcHukMv5TNMJPuR0kVPxoSoFw-UDbQ"
+          }
+        },
+        {
+          "name": "missing-times",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiZml4dHVyZS11c2VyIiwgImlzcyI6ICJmaXh0dXJlLWlzc3VlciJ9.349XUfuAyRU5tTGKsiNz4wDzse_7lcjGBjOzhkU8Zps"
+          }
+        },
+        {
+          "name": "missing-issued-at",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJleHAiOiA0MTAyNDQ0ODAwfQ.9NX1Fg8bDXtIi606i3ApSrf2PfsiypzxPUMvRtRzN-Q"
+          }
+        },
+        {
+          "name": "future-issued-at",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiA0MTAyNDQ0ODAwLCAiZXhwIjogNDEwMjQ0NDgwMH0.QD0HUAZK40-qAwIx16jj2TL_MHJJdQss4QBBQsuX7ds"
+          }
+        },
+        {
+          "name": "invalid-expiration",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAiZXhwIjogIm5ldmVyIn0.RuhOt2dMnJ-hMIyJ_eabfUnhuHO1Uuesx-bxArHC9Xw"
+          }
+        },
+        {
+          "name": "health",
+          "target": "/_/health",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "slash-redirect",
+          "target": "/catalog?token=eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAibmJmIjogMTU3NzkzNDI0NSwgImV4cCI6IDQxMDI0NDQ4MDB9.AqK-hku37sKWszcHukMv5TNMJPuR0kVPxoSoFw-UDbQ",
+          "method": "GET",
+          "headers": {}
+        },
+        {
+          "name": "missing",
+          "target": "/no-such-file",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAibmJmIjogMTU3NzkzNDI0NSwgImV4cCI6IDQxMDI0NDQ4MDB9.AqK-hku37sKWszcHukMv5TNMJPuR0kVPxoSoFw-UDbQ"
+          }
+        },
+        {
+          "name": "closed-range",
+          "target": "/hello.txt",
+          "method": "GET",
+          "headers": {
+            "Authorization": "Bearer eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJpYXQiOiAxNTc3OTM0MjQ1LCAibmJmIjogMTU3NzkzNDI0NSwgImV4cCI6IDQxMDI0NDQ4MDB9.AqK-hku37sKWszcHukMv5TNMJPuR0kVPxoSoFw-UDbQ",
+            "Range": "bytes=1-4"
+          }
+        }
+      ],
+      "flags": [
+        "-d",
+        "site",
+        "--jwt-key",
+        "parity-fixture-key-used-only-in-tests",
+        "--ensure-unexpired-jwt"
+      ],
+      "cwd": ".",
+      "env": {},
+      "port_env": "",
+      "reject": false
+    }
+  }
+}

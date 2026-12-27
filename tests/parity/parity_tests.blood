@@ -1,0 +1,66 @@
+namespace parity
+
+test "gzip rejects a validator computed from the decoded payload" {
+    let body = b"compressed fixture"
+    let wire = std.compress.gzip.compress(body)
+    let headers = Map.new<str, Vec<str>>()
+    headers.insert("content-encoding", ["gzip"])
+    headers.insert("etag", [etag(body)])
+    assert (try normalize(wire, mut headers, Map.new(), 200, "test")).is_err()
+    headers.insert("etag", [etag(wire)])
+    assert (normalize(wire, mut headers, Map.new(), 200, "test") ?? []) == std.bytes.of_str("compressed fixture")
+    assert single(headers, "etag") == etag(body)
+}
+
+test "chunk framing stops at the last trailer" {
+    let input = b"3\r\nabc\r\n2\r\nde\r\n0\r\nx-end: ok\r\n\r\n"
+    assert (chunks(input) ?? .None) == .Some(std.bytes.of_str("abcde"))
+    assert (chunks(input[0..input.len - 1]) ?? .None).is_none()
+    assert (try chunks(b"3\r\nabc!!")).is_err()
+}
+
+test "only matching wire metadata is rewritten when HTML is normalized" {
+    let bytes = std.bytes.of_str("/_/dev/assets/style.css")
+    let headers = Map.new<str, Vec<str>>()
+    headers.insert("content-type", ["text/html"])
+    headers.insert("etag", ["wrong"])
+    headers.insert("content-length", ["1"])
+    let page = normalize(bytes, mut headers, Map.new(), 200, "dev") ?? []
+    assert page == std.bytes.of_str("/_/{build-version}/assets/style.css")
+    assert single(headers, "etag") == "wrong"
+    assert single(headers, "content-length") == "1"
+    headers.insert("etag", [etag(bytes)])
+    headers.insert("content-length", ["${bytes.len()}"])
+    assert (normalize(bytes, mut headers, Map.new(), 200, "dev") ?? []) == page
+    assert single(headers, "etag") == etag(page)
+    assert single(headers, "content-length") == "${page.len()}"
+}
+
+test "multipart normalization only rewrites complete delimiter lines" {
+    let token = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef"
+    let kind = "multipart/byteranges; boundary=$token"
+    let text = "--$token\r\n--${token}x\r\n--$token--\r\n"
+    let headers = Map.new<str, Vec<str>>()
+    let canonical = "000000000000000000000000000000000000000000000000000000000000"
+    assert normalize_text(text, kind, Map.new(), 206, "dev", mut headers) == "--$canonical\r\n--${token}x\r\n--$canonical--\r\n"
+    assert single(headers, "content-type") == "multipart/byteranges; boundary=$canonical"
+    assert normalize_text(text, kind, Map.new(), 200, "dev", mut headers) == text
+}
+
+test "recording requires one unfiltered reference and version labels are path components" {
+    assert (try parse(["bin", "--record", "file", "--only", "default"])).is_err()
+    assert (try parse(["bin", "reference", "--record", "file"])).is_err()
+    for label in ["../bad", "a/b", ".hidden", ""] {
+        assert (try parse(["bin", "--candidate-version", label.clone()])).is_err()
+    }
+    assert valid_version("1.0.0-rc1+build_2")
+}
+
+test "comparison ignores header order and preserves repeated header values" {
+    let a = parse_headers("HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nx-a: c") ?? Response { status: 0 }
+    let b = parse_headers("HTTP/1.1 200 OK\r\nx-b: b\r\nx-a: a\r\nx-a: c") ?? Response { status: 0 }
+    assert a.status == 200
+    assert same(header_object(a.headers), header_object(b.headers))
+    b.headers.insert("x-a", ["c", "a"])
+    assert !same(header_object(a.headers), header_object(b.headers))
+}

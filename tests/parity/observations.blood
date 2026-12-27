@@ -1,0 +1,148 @@
+namespace parity
+
+priv struct Results {
+    data: Map<str, std.json.Value> = Map.new()
+    raw: Map<str, Vec<u8>> = Map.new()
+}
+
+priv fn sha256(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+priv fn compact(mut results: Results, key: str, data: Vec<u8>) -> std.json.Value {
+    let obj = std.json.object()
+    results.raw.insert(key.clone(), data.clone())
+    if data.len() > 640 {
+        obj.push("bytes", std.json.Value.from_u64(data.len()))
+        obj.push("sha256", .Str(sha256(data)))
+    } else if (try std.text.from_utf8(data)) is .Ok(text) {
+        return .Str(move text)
+    } else {
+        obj.push("base64", .Str(std.enc.base64_str(data, .Standard)))
+    }
+    obj.finish()
+}
+
+priv fn error(message: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("error", .Str(message.clone()))
+    obj.finish()
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(v) = b.get_view(keys[i]) else { return false }
+            if !same(values[i], v) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn header_object(fields: Map<str, Vec<str>>) -> std.json.Value {
+    let obj = std.json.object()
+    for name in fields.keys_view() {
+        let values = fields.get(name) ?? []
+        let items = std.buf.new<std.json.Value>()
+        for value in values { items.push(.Str(value.clone())) }
+        obj.push(name, .List(move items))
+    }
+    obj.finish()
+}
+
+priv fn gzip_checks(port: u16, path: str, response: Response, version: str) needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let current = etag(response.body)
+    if single(response.headers, "etag") != current || single(response.headers, "content-encoding") != "gzip" {
+        fail Invalid { message: "expected gzip with a wire ETag" }
+    }
+    let old = "\"6bc54542340c5b415f4e26b92279fe95619edffb\""
+    let fields = Map.new<str, str>()
+    fields.insert("Accept-Encoding", "gzip")
+    fields.insert("If-None-Match", if current == old { etag(gunzip(response.body)?) } else { old })
+    let fresh = send(port, "GET", path, fields)?
+    if fresh.status != 200 || fresh.body != response.body || single(fresh.headers, "etag") != current || single(fresh.headers, "content-encoding") != "gzip" {
+        fail Invalid { message: "different gzip validator did not return a fresh representation" }
+    }
+    fields.insert("If-None-Match", current.clone())
+    let cached = send(port, "GET", path, fields)?
+    if cached.status != 304 || !cached.body.is_empty() || single(cached.headers, "etag") != current {
+        fail Invalid { message: "current gzip validator did not allow reuse" }
+    }
+    let _ = fields.remove("If-None-Match")
+    let head = send(port, "HEAD", "/", fields)?
+    let page = send(port, "GET", "/", Map.new())?
+    if head.status != 200 || !head.body.is_empty() || !same(header_object(head.headers), header_object(page.headers)) || single(head.headers, "etag") != etag(page.body) {
+        fail Invalid { message: "generated HEAD metadata differs from the uncompressed page" }
+    }
+    let assets = ASSETS.replace("{build-version}", version)
+    let fonts = send(port, "HEAD", "$assets/fonts", fields)?
+    if fonts.status != 301 || !fonts.body.is_empty() || fonts.headers.contains("content-length") || single(fonts.headers, "location") != "fonts/" {
+        fail Invalid { message: "unexpected embedded directory HEAD redirect" }
+    }
+}
+
+priv fn request(port: u16, fixture: Fixture, probe: Probe, version: str, mut results: Results, name: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let fields = Map.new<str, str>()
+    for key in probe.headers.keys_view() {
+        let value = probe.headers.get(key) ?? ""
+        fields.insert(key.clone(), value.replace("{static-etag}", fixture.file_etag))
+    }
+    let path = probe.target.replace("{build-version}", version)
+    let response = send(port, probe.method, path, fields)?
+    if probe.name == "unsupported-method" {
+        let unknown = send(port, "UNKNOWN", path, fields)?
+        if unknown.status != response.status || unknown.body != response.body || !same(header_object(unknown.headers), header_object(response.headers)) {
+            fail Invalid { message: "unsupported methods returned different rejection responses" }
+        }
+    }
+    if probe.name == "compress-text" { gzip_checks(port, path, response, version)? }
+    let status = response.status
+    let headers = response.headers.clone()
+    if probe.method == "HEAD" && single(headers, "content-type").starts_with("text/html") && response.body.is_empty() {
+        let page = send(port, "GET", path, fields)?
+        if page.status == status && single(headers, "content-encoding") == single(page.headers, "content-encoding") {
+            let _ = normalize(page.body, mut headers, fixture.dirs, status, version)?
+        }
+    } else {
+        response.body = normalize(response.body, mut headers, fixture.dirs, status, version)?
+    }
+    let obj = std.json.object()
+    obj.push("status", std.json.Value.from_u64(status))
+    obj.push("headers", header_object(headers))
+    obj.push("body", compact(mut results, "$name/body", response.body))
+    obj.finish()
+}
+
+priv fn streams(port: u16, fixture: Fixture, mut results: Results) needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let fd = connect(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    for name in ["stream", "stream-gzip", "after-stream"] {
+        let fields = Map.new<str, str>()
+        if name == "stream-gzip" { fields.insert("Accept-Encoding", "gzip") }
+        let path = if name == "after-stream" { "/_/health" } else { "/stream.txt" }
+        let response = exchange(fd, "GET", path, fields, true)?
+        let obj = std.json.object()
+        obj.push("status", std.json.Value.from_u64(response.status))
+        obj.push("same_socket", .Bool(!response.closed))
+        if name == "after-stream" {
+            obj.push("body", compact(mut results, "safety/$name/body", response.body))
+        } else {
+            if response.headers.contains("etag") { fail Invalid { message: "stream above the configured ETag limit has a validator" } }
+            let encoding = single(response.headers, "content-encoding")
+            if encoding == "gzip" { response.body = gunzip(response.body)? }
+            obj.push("encoding", if response.headers.contains("content-encoding") { .Str(encoding) } else { .Null })
+            obj.push("body", .Bool(response.body == fixture.stream))
+        }
+        results.data.insert("safety/$name", obj.finish())
+    }
+}
+
+priv fn log_redaction(text: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("secrets", .Bool(text.contains("first-secret") || text.contains("next-secret")))
+    obj.push("request", .Bool(text.contains("GET \"/carry?q=1&token=REDACTED\" -- HTTP/1.1 302 Found")))
+    obj.push("redirect", .Bool(text.contains("REDIR \"/carry?q=1&token=REDACTED\" -> \"/target?q=1&token=REDACTED\" (status: 302)")))
+    obj.finish()
+}
