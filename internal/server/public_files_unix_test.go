@@ -3,9 +3,12 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -176,4 +179,65 @@ func TestTextListingsEscapeControlCharacters(t *testing.T) {
 			}
 		}
 	})
+}
+
+// openInBrowser returns the page at address as a browser holds it after running
+// its scripts, and skips the test where no browser it knows is installed.
+func openInBrowser(t *testing.T, address string) string {
+	t.Helper()
+
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome-headless-shell"} {
+		browser, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		page, err := exec.CommandContext(ctx, browser, "--headless", "--disable-gpu", "--user-data-dir="+t.TempDir(), "--dump-dom", address).Output()
+		if err != nil {
+			t.Fatalf("%s can't open %q: %v", name, address, err)
+		}
+		return string(page)
+	}
+
+	t.Skip("no Chrome or Chromium is installed")
+	return ""
+}
+
+func TestAddressHighlightsTheFilesItNames(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":       "page",
+		"other.txt":      "other",
+		`back\slash.txt`: "page",
+		`end\`:           "page",
+	})
+	addr := startSite(t, &Server{Path: served})
+	highlighted := regexp.MustCompile(`data-name="([^"]*)" class="file-selected"`)
+
+	tests := []struct {
+		name  string
+		hash  string
+		wants []string
+	}{
+		{name: "one file", hash: "f:page.txt", wants: []string{"page.txt"}},
+		{name: "no file", hash: "f:missing.txt"},
+		{name: "a backslash in a name", hash: `f:back\slash.txt`, wants: []string{`back\slash.txt`}},
+		{name: "a backslash at the end of a name", hash: `f:end\/f:page.txt`, wants: []string{`end\`, "page.txt"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := openInBrowser(t, "http://"+addr+"/#"+tt.hash)
+
+			var got []string
+			for _, match := range highlighted.FindAllStringSubmatch(page, -1) {
+				got = append(got, match[1])
+			}
+			if !slices.Equal(got, tt.wants) {
+				t.Errorf("/#%s highlights %q, want %q", tt.hash, got, tt.wants)
+			}
+		})
+	}
 }
