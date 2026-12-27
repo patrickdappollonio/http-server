@@ -32,3 +32,16 @@ jobs:
           distribution: goreleaser
           version: ~> v2
           args: release --snapshot --skip=publish --clean
+
+  test-windows:
+    name: Test Server on Windows
+    runs-on: windows-latest
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Test server package
+        run: go test ./internal/server
