@@ -431,6 +431,12 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?%25zz=" + first + "%09x" + second,
 		},
 		{
+			name:         "token with a tab right after a percent sign and a digit is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + token + "&x=%254" + first + "%09" + second,
+			wantLocation: "https://example.test/x?a=1",
+		},
+		{
 			name:         "badly encoded value with a tab is kept when it holds no token",
 			rule:         "/go?! https://example.test/x temporary",
 			target:       "/go?token=" + token + "&x=%zz" + first + "%09y" + second,
