@@ -4,9 +4,11 @@
 
 ### Plain username and password
 
-You can enable basic authentication by using the `--username` and `--password` flags. If both flags are provided, the server will require the provided username and password to access its contents. A username without a password, or a password without a username, stops the server at startup, and an empty value counts as not set.
+You can enable basic authentication by using the `--username` and `--password` flags. If both flags are provided, the server will require the provided username and password to access its contents. A username without a password, or a password without a username, stops the server at startup.
 
-Some systems, such as Windows, set the `USERNAME` environment variable to the name of the logged in user. If it is the only place a username comes from and no password is set, it is ignored and the server starts without basic authentication, or with JWT if a key is set. Together with a password, `USERNAME` is used as the username. `FILE_SERVER_USERNAME`, `HTTP_USER` and the `--username` flag are always taken as a username.
+Without a username, a password or a JWT key, the server starts without a login. One that is given but empty stops the server instead, whether it is a flag (`--password=`), an environment variable that exists without a value, or a blank entry in the configuration file. The value that counts is the one in effect: `--jwt-key=` replaces a key in `JWT_KEY` with an empty one. An empty value is not a mistake when another login is complete: the server then starts with that JWT key, or with that username and password.
+
+Some systems, such as Windows, set the `USERNAME` environment variable to the name of the logged in user, and the server takes it as a username like any other. Without a password the server does not start: give a password, or remove the variable (`env -u USERNAME http-server` on Linux and macOS, `set "USERNAME="` before starting it in the Windows command prompt). If a JWT key is set and `USERNAME` is the only place a username comes from, it is ignored when there is no password.
 
 This is the simplest form of authentication. The username and password are sent in plain text over the network if you are not serving `http-server` via HTTPS. As such, it's not recommended for production use. If you still decide to use it, use a strong password.
 
