@@ -60,14 +60,24 @@ func get(t *testing.T, addr, target string, headers ...string) visit {
 	return request(t, addr, http.MethodGet, target, headers...)
 }
 
-// request is get for any method. The body it returns is everything that comes
-// after the headers, also where the method allows none.
+// request is get for any method.
 func request(t *testing.T, addr, method, target string, headers ...string) visit {
 	t.Helper()
 
+	got, err := send(addr, method, target, headers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// send is request for goroutines, which can't stop the test. The body it
+// returns is everything that comes after the headers, also where the method
+// allows none.
+func send(addr, method, target string, headers ...string) (visit, error) {
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		t.Fatalf("unable to connect to %q: %v", addr, err)
+		return visit{}, fmt.Errorf("unable to connect to %q: %w", addr, err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -81,7 +91,7 @@ func request(t *testing.T, addr, method, target string, headers ...string) visit
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("%s %s got no answer: %v", method, target, err)
+		return visit{}, fmt.Errorf("%s %s got no answer: %w", method, target, err)
 	}
 	defer resp.Body.Close()
 
@@ -91,9 +101,9 @@ func request(t *testing.T, addr, method, target string, headers ...string) visit
 	}
 	body, err := io.ReadAll(content)
 	if err != nil {
-		t.Fatalf("unable to read the answer to %s %s: %v", method, target, err)
+		return visit{}, fmt.Errorf("unable to read the answer to %s %s: %w", method, target, err)
 	}
-	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}
+	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}, nil
 }
 
 // writeFiles creates files under dir, given as slash-separated name and content pairs.
@@ -1264,7 +1274,10 @@ func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
 		for range cap(underway) {
 			visitors.Go(func() {
 				for asked := 0; ; asked++ {
-					if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+					got, err := send(addr, http.MethodGet, "/missing")
+					if err != nil {
+						t.Errorf("visitor during swap %d: %v", i, err)
+					} else if got.status != http.StatusNotFound || got.body != "custom page" {
 						t.Errorf("GET /missing during swap %d = %d %q, want 404 with the custom page", i, got.status, got.body)
 					}
 
