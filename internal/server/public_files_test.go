@@ -1191,6 +1191,8 @@ func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
 		".http-server.d/note.txt":  "# keep private",
 		"index/index.html/doc.txt": "page",
 		"locked/page.txt":          "page",
+		"page.txt":                 "page",
+		"folder/page.txt":          "page",
 	})
 	parent := filepath.Dir(served)
 	writeFiles(t, parent, map[string]string{"vault/note.txt": outsideContent})
@@ -1200,6 +1202,10 @@ func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
 	link(t, "../locked/page.txt", served, "links/locked.txt")
 	link(t, "loop.txt", served, "links/loop.txt")
 	link(t, "nowhere.txt", served, "links/broken.txt")
+	link(t, "../page.txt", served, "links/page.txt")
+	link(t, "../folder", served, "links/folder")
+	longName := strings.Repeat("a", 300)
+	link(t, longName, served, "long/index.html")
 
 	var logged serverLog
 	addr := startSite(t, &Server{
@@ -1225,6 +1231,11 @@ func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
 		{name: "a folder named like an index file", target: "/index/", file: "index.html", wants: []string{"refused to serve", "is a folder"}},
 		{name: "a missing file", target: "/missing.txt", file: "missing.txt", wants: []string{"attempted to access non-existent path: "}},
 		{name: "a broken link", target: "/links/broken.txt", file: "broken.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a path below a file behind a link", target: "/links/page.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a path below a file outside behind a link", target: "/links/outside.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name that is too long behind a link", target: "/links/folder/" + longName, file: longName, wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name with a zero byte behind a link", target: "/links/folder/zero%00byte", file: "zero", wants: []string{"attempted to access non-existent path: "}},
+		{name: "an index file that links to a name that is too long", target: "/long/", file: "index.html", wants: []string{"attempted to access non-existent path: "}},
 	}
 
 	for _, tt := range tests {
@@ -1270,6 +1281,8 @@ func TestListingLogsOnlyTheEntriesItFailsToLookUp(t *testing.T) {
 	link(t, "../app.yaml", served, "links/settings.txt")
 	link(t, "loop.txt", served, "links/loop.txt")
 	link(t, "nowhere.txt", served, "links/broken.txt")
+	link(t, "../page.txt/foo", served, "links/below.txt")
+	link(t, strings.Repeat("a", 300), served, "links/long.txt")
 
 	var logged serverLog
 	addr := startSite(t, &Server{Path: served, SettingsFile: filepath.Join(served, "app.yaml"), LogOutput: &logged})
