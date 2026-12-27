@@ -136,6 +136,9 @@ func TestSharedTagsStep(t *testing.T) {
 
 func TestPublishedImageName(t *testing.T) {
 	var goreleaser struct {
+		Dockers []struct {
+			ImageTemplates []string `yaml:"image_templates"`
+		} `yaml:"dockers"`
 		Manifests []struct {
 			NameTemplate string `yaml:"name_template"`
 		} `yaml:"docker_manifests"`
@@ -143,39 +146,62 @@ func TestPublishedImageName(t *testing.T) {
 	readYAML(t, ".goreleaser.yml", &goreleaser)
 
 	// The shared tags are copied from IMAGE:TAG, so each release must publish
-	// that name and no other release's.
+	// that name and no other release's. "latest" and the major tag belong to
+	// scripts/release-tags.sh, so no image is published under them here.
 	published := sharedTagsStep(t).Env["IMAGE"]
 
 	tests := []struct {
 		name string
 		tag  string
-		// version and rawVersion are what GoReleaser derives from the tag.
+		// major, version and rawVersion are what GoReleaser derives from the tag.
+		major      string
 		version    string
 		rawVersion string
 		want       string
+		// wantPlatforms are the images that the name above combines.
+		wantPlatforms []string
 	}{
-		{"final release", "v1.2.0", "1.2.0", "1.2.0", image + ":v1.2.0"},
-		{"pre-release leaves the final version's image alone", "v1.2.0-rc.1", "1.2.0-rc.1", "1.2.0", image + ":v1.2.0-rc.1"},
+		{
+			"final release", "v1.2.0", "1", "1.2.0", "1.2.0", image + ":v1.2.0",
+			[]string{image + ":v1.2.0-amd64", image + ":v1.2.0-arm64"},
+		},
+		{
+			"pre-release leaves the final version's image alone", "v1.2.0-rc.1", "1", "1.2.0-rc.1", "1.2.0", image + ":v1.2.0-rc.1",
+			[]string{image + ":v1.2.0-rc.1-amd64", image + ":v1.2.0-rc.1-arm64"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// GoReleaser cannot run here; its name templates are Go templates.
-			fields := map[string]string{"Tag": tt.tag, "Version": tt.version, "RawVersion": tt.rawVersion}
-
-			var names []string
-			for _, m := range goreleaser.Manifests {
-				tmpl, err := template.New("name").Option("missingkey=error").Parse(m.NameTemplate)
+			fields := map[string]string{"Tag": tt.tag, "Major": tt.major, "Version": tt.version, "RawVersion": tt.rawVersion}
+			render := func(text string) string {
+				tmpl, err := template.New("name").Option("missingkey=error").Parse(text)
 				if err != nil {
-					t.Fatalf("failed to parse name template %q: %v", m.NameTemplate, err)
+					t.Fatalf("failed to parse name template %q: %v", text, err)
 				}
 				var name strings.Builder
 				if err := tmpl.Execute(&name, fields); err != nil {
-					t.Fatalf("failed to render name template %q: %v", m.NameTemplate, err)
+					t.Fatalf("failed to render name template %q: %v", text, err)
 				}
-				names = append(names, name.String())
+				return name.String()
 			}
 
+			var platforms []string
+			for _, d := range goreleaser.Dockers {
+				for _, text := range d.ImageTemplates {
+					platforms = append(platforms, render(text))
+				}
+			}
+
+			var names []string
+			for _, m := range goreleaser.Manifests {
+				names = append(names, render(m.NameTemplate))
+			}
+
+			if !slices.Equal(platforms, tt.wantPlatforms) {
+				t.Errorf("releasing %s publishes platform images %q, want %q", tt.tag, platforms, tt.wantPlatforms)
+			}
 			if !slices.Equal(names, []string{tt.want}) {
 				t.Errorf("releasing %s publishes %q, want %q", tt.tag, names, tt.want)
 			}
