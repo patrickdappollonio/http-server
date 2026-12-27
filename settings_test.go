@@ -825,6 +825,15 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectContains(t, out, "username", "password", "jwt-key")
 	})
 
+	t.Run("a login next to a JWT key says what conflicts, whatever other variable of the key is empty", func(t *testing.T) {
+		out := settingsRun{Env: []string{
+			"JWT_KEY=", "FILE_SERVER_JWT_KEY=" + settingsJWTKey, "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake",
+		}}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "username", "password", "jwt-key")
+		settingsExpectAbsent(t, out, secrets...)
+	})
+
 	// A setting typed where a path goes can bring its secret along. Such a value
 	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
 	withheld := []struct {
@@ -998,6 +1007,12 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			Env:   []string{"USERNAME=bobfake", "FILE_SERVER_USERNAME=otherfake", "PASSWORD=hunter2-fake"},
 			Files: map[string]string{file: "username: [filefake]\n"},
 		}},
+		{"both variables next to an empty USERNAME", settingsRun{
+			Env: []string{"USERNAME=", "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+		}},
+		{"both variables next to an empty PASSWORD", settingsRun{
+			Env: []string{"PASSWORD=", "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+		}},
 	}
 
 	for _, tt := range pairs {
@@ -1100,6 +1115,9 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		{"USERNAME and an empty password next to a JWT key", settingsRun{
 			Args: []string{"--password=", "--jwt-key", settingsJWTKey},
 			Env:  []string{"USERNAME=ambientfake"},
+		}, true},
+		{"an empty JWT_KEY next to a JWT key in its prefixed variable", settingsRun{
+			Env: []string{"JWT_KEY=", "FILE_SERVER_JWT_KEY=" + settingsJWTKey},
 		}, true},
 		{"an empty JWT key over a real one next to a username and password", settingsRun{
 			Args: []string{"--jwt-key="},
