@@ -1292,6 +1292,8 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "zero expiry copied into the path", target: "/" + zeroExpiry + "/a.txt?token=" + zeroExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'exp' claim for url: /REDACTED/a.txt"},
 		{name: "zero issue time in the Authorization header, copied into the path encoded", target: "/" + percentEncode(zeroIssueTime) + "/a.txt", header: "Authorization: Bearer " + zeroIssueTime, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: zero 'iat' claim for url: /REDACTED/a.txt"},
 		{name: "rejected token beside a path with an encoded question mark and the word token", target: "/a%3Ftoken=/plan.txt?token=" + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a?token=/plan.txt": `},
+		{name: "Authorization header with no space after Bearer", target: "/a.txt", header: "Authorization: Bearer" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header with a tab after bearer", target: "/a.txt", header: "Authorization: bearer\t" + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 	}
 
 	for _, tt := range tests {
