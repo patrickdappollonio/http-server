@@ -1,11 +1,14 @@
 package redirects
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/middlewares"
@@ -413,24 +416,27 @@ func queryParamsMatch(ruleParams map[string]string, requestQueryParams url.Value
 	return true
 }
 
+// placeholders returns the replacer of the placeholders of params with their
+// values, which reads the text once and leaves what it inserts as it is.
+func placeholders(params map[string]string) *strings.Replacer {
+	// ":id" is also the start of ":idx", and the first match wins.
+	longestFirst := slices.SortedFunc(maps.Keys(params), func(a, b string) int {
+		return cmp.Compare(len(b), len(a))
+	})
+
+	pairs := make([]string, 0, 2*len(params)+2)
+	for _, name := range longestFirst {
+		pairs = append(pairs, ":"+name, params[name])
+	}
+	if splat, ok := params["splat"]; ok {
+		pairs = append(pairs, "*", splat)
+	}
+
+	return strings.NewReplacer(pairs...)
+}
+
 func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQuery string) string {
-	// Replace placeholders in the 'To' path
-	destination := rule.To
-
-	// Replace :splat
-	if splatValue, ok := params["splat"]; ok {
-		destination = strings.ReplaceAll(destination, "*", splatValue)
-		destination = strings.ReplaceAll(destination, ":splat", splatValue)
-	}
-
-	// Replace other placeholders
-	for key, value := range params {
-		if key == "splat" {
-			continue
-		}
-		placeholder := ":" + key
-		destination = strings.ReplaceAll(destination, placeholder, value)
-	}
+	destination := placeholders(params).Replace(rule.To)
 
 	// Replace colon placeholders back to colons
 	destination = strings.ReplaceAll(destination, colonPlaceholder, ":")
