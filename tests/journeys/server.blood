@@ -1,0 +1,94 @@
+namespace journeys
+
+@derive(Copy)
+priv enum Mode { Normal, Override, Blocked, FullOut, FullErr, Limited }
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn remaining(deadline: u64, action: str) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail std.sys.io(.TimedOut, action) }
+    deadline - now
+}
+
+priv fn listener(port: u16, open: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let ns = std.num.min(remaining(deadline, "listener on $port")?, 200_000_000)
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: ns.to_i64() })) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                if open { return }
+            },
+            .Err(error) => {
+                if error.kind == .Other(std.os.ECONNREFUSED) {
+                    if !open { return }
+                } else if open || error.kind != .Other(std.os.ECONNRESET) { fail error }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+priv fn terminate(child: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM) ?? fail std.sys.io(.Invalid, "SIGTERM")
+}
+
+priv fn await_exit(mut child: std.sys.IoChild, deadline: u64) -> std.sys.Exit
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if child.try_wait()? is .Some(status) { return status }
+        let _ = remaining(deadline, "server exit")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn server(binary: str, root: str, flags: Vec<str>, mode: Mode, check: |mut std.sys.IoChild, u16| -> () fails E) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux } fails { std.sys.IoError, E } {
+    let port = free_port()?
+    let cmd = command(binary, root, ["-p", "$port"])
+    cmd.timeout_ns = 0
+    for arg in flags { cmd.args.push(arg.clone()) }
+    if mode is .Override {
+        let env = cmd.env ?? []
+        env.push("HTTP_USER=reader")
+        cmd.env = .Some(env)
+    }
+    let log = "$root/output.log"
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.detached = true
+    opts.stdout = .File { path: log.clone() }
+    opts.stderr = .MergeStdout
+    if mode is .Blocked || mode is .FullOut {
+        opts.stdout = if mode is .Blocked { .Capture } else { .File { path: "/dev/full" } }
+        opts.stderr = .File { path: log.clone() }
+    }
+    if mode is .FullErr { opts.stderr = .File { path: "/dev/full" } }
+    let child = std.sys.spawn_io(cmd, opts)?
+    {
+        errdefer child.abort()
+        if mode is .Limited {
+            let _ = Linux.prlimit(child.pid().to_i32(), RLIMIT_NOFILE, Limit { soft: 48, hard: 48 }, 0) ?? fail std.sys.io(.Invalid, "RLIMIT_NOFILE")
+        }
+        listener(port, true, std.sys.Clock.now() + NETWORK)?
+        check(mut child, port)?
+        if child.try_wait()?.is_none() {
+            terminate(child)?
+            let _ = await_exit(mut child, std.sys.Clock.now() + PROCESS)?
+        }
+    }
+    let _ = child.wait()?
+    std.sys.Fs.read_text(log) ?? fail std.sys.io(.Invalid, log)
+}
+
+priv fn resize(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.truncate(file, size)?
+}

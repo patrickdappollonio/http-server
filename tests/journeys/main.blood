@@ -1,0 +1,102 @@
+namespace journeys
+
+priv const NETWORK: u64 = 6_000_000_000
+priv const PROCESS: u64 = 8_000_000_000
+priv const SIZE: u64 = 16 * 1024 * 1024
+priv const PREFIX: u64 = 4096
+priv const SMALL: str = "another client\n"
+
+priv fn expect(ok: bool, message: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, message) }
+}
+
+priv fn command(binary: str, root: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(binary)
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    let path = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
+    cmd.env = .Some(["PATH=$path", "TZ=UTC", "LC_ALL=C", "XDG_CACHE_HOME=$root/cache"])
+    cmd.timeout_ns = PROCESS
+    cmd
+}
+
+priv fn access(binary: str, name: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Linux } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("http-server-access-")?
+    defer dir.close_quiet()
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(dir.join(name)?) ?? fail std.sys.io(.Invalid, name)
+        let _ = Linux.mkfifo(path, 384) ?? fail std.sys.io(.Invalid, name)
+    }
+    let cmd = command(binary, dir.path(), [])
+    cmd.timeout_ns = 5_000_000_000
+    cmd.env = .Some(["PATH=/bin:/usr/bin"])
+    let result = std.sys.Process.run_status(cmd)?
+    expect(result.status == .Code(1) && result.stderr.contains(name), "$name FIFO startup returned ${result.status} ${result.stderr}")?
+}
+
+priv fn rejections(binary: str, root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for (contents, message) in [
+        ("username: reader\npassword: !!null private", "setting \"password\""),
+        ("ensure-unexpired-jwt: !!int 1", "setting \"ensure-unexpired-jwt\""),
+        ("force-download-extensions: [private, null]", "setting \"force-download-extensions\""),
+        ("title: private\nTitle: private", "duplicate setting at mapping entry 2"),
+        ("title: private\n---\nprivate: [", "line 3, column "),
+    ] {
+        std.sys.write_text("$root/.http-server.yaml", contents)?
+        let result = std.sys.Process.run_status(command(binary, root, ["--port=0"]))?
+        let out = "${result.stdout}${result.stderr}"
+        expect(result.status == .Code(1) && out.contains(".http-server.yaml") && out.contains(message) && !out.contains("private"),
+            "expected redacted startup error containing $message, got $out")?
+    }
+}
+
+priv fn configuration(binary: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, Linux, std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("http-server-journeys-")?
+    defer dir.close_quiet()
+    rejections(binary, dir.path())?
+    let root = dir.path()
+    std.sys.write_text("$root/.http-server.yaml", "username: !!null private\npassword: !!bool private\ngzip: !!int 1\npathprefix: /first/\n---\npathprefix: /second/\n")?
+    std.sys.write_text("$root/sample.txt", "authenticated")?
+    let log = server(binary, root, ["--password=provided", "--gzip=false"], .Override) { mut _child, port =>
+        let target = "/first/sample.txt"
+        expect(request(port, "GET", target, "")?.status == 401, "missing Basic authentication challenge")?
+        let token = std.enc.base64_str("reader:provided", .Standard)
+        let reply = request(port, "GET", target, "Authorization: Basic $token\r\n")?
+        expect(reply.status == 200 && std.bytes.eq(reply.body, "authenticated"), "ignored credentials or first document prefix")?
+    }?
+    expect(!log.contains("private") && !log.contains("provided"), "startup log disclosed a password")?
+}
+
+priv fn run(args: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, Linux, std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    expect(args.len() == 1 || (args.len() == 3 && args[1] == "--short-drain-binary"), "usage: journeys BINARY [--short-drain-binary PATH]")?
+    let binary = std.path.resolve(args[0])?
+    std.sys.Stdio.eprintln("Checking FIFO handling and configuration")
+    access(binary, ".http-server.yaml")?
+    access(binary, "_redirections")?
+    configuration(binary)?
+    let site = std.r#test.TempDir.with_prefix("http-server-site-")?
+    defer site.close_quiet()
+    std.sys.Fs.make_dir_all(site.join("site")?)?
+    std.sys.write_text(site.join("site/small.txt")?, SMALL)?
+    std.sys.Stdio.eprintln("Checking lifecycle")
+    lifecycle(binary, site.path())?
+    std.sys.Stdio.eprintln("Checking gzip")
+    gzip(binary, site.path())?
+    let short = if args.len() == 3 { std.path.resolve(args[2])? } else { "" }
+    transport(binary, site.path(), short)?
+    std.sys.Stdio.eprintln("Server journeys passed")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Linux } {
+        run(std.os.args()) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path (${kind.message()})")
+                return 1
+            },
+        }
+        0
+    }
+}

@@ -1,0 +1,127 @@
+namespace journeys
+
+priv const FIRST: str = "GET /_/health HTTP/1.1\r\nHost: test\r\n"
+priv const LAST: str = "GET /small.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+
+priv fn raw(port: u16, bytes: str) -> str needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bytes)?
+    read_until_close(fd)?.into_str_lossy()
+}
+
+priv fn framing(port: u16) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    for (field, body) in [
+        ("Content-Length: 4", "body"),
+        ("Transfer-Encoding: chunked", "2;x=\"abc\"\r\nbo\r\n2\r\ndy\r\n0\r\nX-Test: ok\r\n\r\n"),
+    ] {
+        for extra in ["", "\r\nExpect: 100-continue"] {
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "$FIRST$field$extra\r\n\r\n")?
+            let offset: u64 = 0
+            if !extra.is_empty() {
+                let interim = std.bytes.Bytes.new()
+                let expected = "HTTP/1.1 100 Continue\r\n\r\n"
+                read_exact(fd, mut interim, expected.len())?
+                expect(std.bytes.eq(interim, expected), "missing 100 Continue")?
+                std.sys.Net.send(fd, body[0..2])?
+                offset = 2
+            }
+            std.sys.Net.send(fd, "${body[offset..body.len()]}$LAST")?
+            let data = read_until_close(fd)?.into_str_lossy()
+            expect(data.starts_with("HTTP/1.1 200 ") && data.contains("\r\n\r\nOKHTTP/1.1 200 ") && data.ends_with(SMALL), data)?
+        }
+    }
+    for target in ["/%00", "/%ZZ", "*"] {
+        let data = raw(port, "HEAD $target HTTP/1.0\r\nHost: test\r\n\r\n")?
+        expect(data.starts_with("HTTP/1.0 400 ") && (data.find("\r\n\r\n") ?? 0) + 4 == data.len(), data)?
+    }
+    let invalid = raw(port, "INVALID / HTTP/1.0\r\nHost: test\r\n\r\n")?
+    expect(invalid.starts_with("HTTP/1.0 405 ") && invalid.contains("\r\nAllow: GET, HEAD\r\n"), invalid)?
+    let malformed = raw(port, "?\r\nHEAD / HTTP/1.0\r\n\r\n")?
+    expect(malformed.starts_with("HTTP/1.1 400 ") && (malformed.find("\r\n\r\n") ?? malformed.len()) + 4 < malformed.len(), malformed)?
+    let bad_chunk = raw(port, "${FIRST}Transfer-Encoding: chunked\r\n\r\ninvalid\r\n$LAST")?
+    expect(bad_chunk.starts_with("HTTP/1.1 400 ") && bad_chunk.split("HTTP/").len() == 2, bad_chunk)?
+    for field in ["Content-Length: 262145\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\n40001\r\n"] {
+        let data = raw(port, "$FIRST$field$LAST")?
+        expect(data.contains("Connection: close\r\n") && data.split("HTTP/").len() == 2, data)?
+    }
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "${FIRST}Content-Length: 4\r\n\r\nab")?
+    std.sys.Net.shutdown_write(fd)?
+    let data = std.bytes.Bytes.new()
+    expect(std.sys.Net.recv_upto(fd, mut data, 1)? == 0, "incomplete request returned a response")?
+    next_request(port, "after incomplete body")?
+}
+
+priv fn close_all(move clients: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move clients { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn burst(port: u16) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let clients = Vec.new_linear<std.os.Fd>()
+    defer close_all(move clients)
+    for _ in 0..384 {
+        let fd = dial(port)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        health(fd, "")?
+        clients.push_linear(move fd)
+    }
+    for fd in clients.view_linear() {
+        std.sys.Net.send(fd, "GET /small.txt HTTP/1.1\r\nHost: fixture.test\r\n\r\n")?
+    }
+    for fd in clients.view_linear() {
+        let reply = receive(fd)?
+        expect(reply.status == 200 && std.bytes.eq(reply.body, SMALL), "burst response HTTP ${reply.status}")?
+    }
+}
+
+priv fn slow_clients(port: u16, body: [u8]) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let clients = Vec.new_linear<std.os.Fd>()
+    defer close_all(move clients)
+    for _ in 0..128 { clients.push_linear(pause(port, body)?) }
+    next_request(port, "with paused downloads")?
+    let fd = pause(port, body)?
+    defer std.sys.Net.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    read_exact(fd, mut data, SIZE - PREFIX)?
+    expect(std.bytes.eq(data, body[PREFIX..SIZE]), "download mismatch with paused clients")?
+}
+
+@derive(Copy, std.Show)
+priv enum Transport { Framing, Burst, Logs, Pressure, Compression, Backoff }
+
+priv fn transport(binary: str, root: str, short: str)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let body = Vec.filled<u8>(SIZE, 0)
+    std.sys.Fs.write("$root/site/large.bin", body)?
+    if !short.is_empty() {
+        std.sys.Stdio.eprintln("Checking transport deadlines")
+        deadlines(short, root, body)?
+    }
+    let flags: Vec<str> = ["-d", "site"]
+    let failures: Vec<str> = []
+    for name in [Transport.Framing, .Burst, .Logs, .Pressure, .Compression, .Backoff] {
+        std.sys.Stdio.eprintln("$name")
+        try {
+            match name {
+                .Framing => {
+                    let _ = server(binary, root, flags, .Normal) { mut _child, port => framing(port)? }?
+                },
+                .Burst => {
+                    let _ = server(binary, root, flags, .Normal) { mut _child, port => burst(port)? }?
+                    let _ = server(binary, root, flags, .Normal) { mut _child, port => slow_clients(port, body)? }?
+                },
+                .Logs => logs(binary, root, body)?,
+                .Pressure => pressure(binary, root)?,
+                .Compression => compression(binary, root)?,
+                .Backoff => backoff(binary, root)?,
+            }
+        } catch {
+            std.sys.IoError { kind, path } => failures.push("$name failed $path (${kind.message()})"),
+        }
+    }
+    expect(failures.is_empty(), std.text.join(failures, "\n"))?
+}
