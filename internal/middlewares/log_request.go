@@ -1,7 +1,9 @@
 package middlewares
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,6 +78,7 @@ func isInvisible(r rune) bool {
 // memory besides the text and the tokens, which can be as long as a URL.
 type Tokens struct {
 	values []string
+	path   string // of the request
 
 	// The first search sorts values and fills in the rest.
 	indexed     bool
@@ -85,11 +88,11 @@ type Tokens struct {
 
 // In reports whether text holds one of the tokens, encoded or not.
 func (t *Tokens) In(text string) bool {
-	return len(t.spans(text, t.find)) > 0
+	return len(t.spans(text)) > 0
 }
 
-// HideIn returns rawURL with the values of its token parameters, every copy of
-// one of the tokens, and what HideInPath hides in its path replaced by REDACTED.
+// HideIn returns rawURL with the values of its token parameters, and what
+// HideInPath hides, replaced by REDACTED.
 func (t *Tokens) HideIn(rawURL string) string {
 	path, _, hasQuery := strings.Cut(rawURL, "?")
 	if !hasQuery {
@@ -97,15 +100,28 @@ func (t *Tokens) HideIn(rawURL string) string {
 	}
 
 	query := rawURL[len(path):]
-	return t.HideInPath(path) + hide(query, append(tokenParamSpans(query), t.spans(query, t.find)...))
+	return t.HideInPath(path) + hide(query, append(tokenParamSpans(query), t.with(namedTokens(t.path)).spans(query)...))
 }
 
-// HideInPath returns path with every copy of one of the tokens, and every
-// signed token after "token=", encoded or not, replaced by REDACTED.
+// HideInPath returns path with every copy of one of the tokens, and of every
+// signed token after "token=" in it or in the path of the request, encoded or
+// not, replaced by REDACTED.
 func (t *Tokens) HideInPath(path string) string {
-	return hide(path, t.spans(path, func(text string) []span {
-		return append(namedTokenSpans(text), t.find(text)...)
-	}))
+	named := namedTokens(path)
+	if !strings.Contains(path, t.path) {
+		named = append(named, namedTokens(t.path)...)
+	}
+
+	return hide(path, t.with(named).spans(path))
+}
+
+// with returns the tokens together with others.
+func (t *Tokens) with(others []string) *Tokens {
+	if len(others) == 0 {
+		return t
+	}
+
+	return &Tokens{values: append(others, t.values...)}
 }
 
 // hide returns text with each of spans replaced by REDACTED.
@@ -141,16 +157,15 @@ func joined(spans []span) []span {
 	return kept
 }
 
-// spans returns the parts of text that find returns for it as it is, and for
-// it fully decoded.
-func (t *Tokens) spans(text string, find func(string) []span) []span {
-	spans := find(text)
+// spans returns the parts of text that are a token, as it is or fully decoded.
+func (t *Tokens) spans(text string) []span {
+	spans := t.find(text)
 	if !strings.ContainsAny(text, "%+") {
 		return spans
 	}
 
 	decoded, _ := decodeFully(make([]byte, 0, len(text)), text, nil)
-	inDecoded := joined(find(string(decoded)))
+	inDecoded := joined(t.find(string(decoded)))
 	if len(inDecoded) == 0 {
 		return spans
 	}
@@ -283,32 +298,119 @@ func tokenParamSpans(rawURL string) []span {
 	return spans
 }
 
-// tokenCharacters are the characters a signed token is made of.
-const tokenCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+// outsideTokens reports whether r is no character of a signed token.
+func outsideTokens(r rune) bool {
+	switch {
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', r == '-', r == '_', r == '.':
+		return false
+	}
 
-// namedTokenSpans returns the signed tokens after "token=" and any spaces in
-// path, each with all the text that can be part of its signature.
-func namedTokenSpans(path string) []span {
+	return true
+}
+
+// namedTokens returns the signed tokens after the first "token=" in path, as it
+// is and fully decoded.
+func namedTokens(path string) []string {
 	const name = TokenParam + "="
 
-	var spans []span
-	for end := 0; ; {
-		at := strings.Index(path[end:], name)
-		if at < 0 {
-			return spans
-		}
+	if !strings.Contains(path, "%") {
+		_, after, _ := strings.Cut(path, name)
+		return signedTokens(after)
+	}
 
-		value := strings.TrimLeftFunc(path[end+at+len(name):], unicode.IsSpace)
-		start := len(path) - len(value)
-		value = value[:len(value)-len(strings.TrimLeft(value, tokenCharacters))]
-		end = start + len(value)
+	decoded, _ := decodeFully(make([]byte, 0, len(path)), path, nil)
+	at := bytes.Index(decoded, []byte(name))
+	if at < 0 {
+		return nil
+	}
+	inDecoded := signedTokens(string(decoded[at:]))
 
-		payload := min(nextDot(value, 0)+1, len(value))
-		signature := min(nextDot(value, payload)+1, len(value))
-		if hasTokenShape(value[:signature]) {
-			spans = append(spans, span{start, start + nextDot(value, signature)})
+	_, places := decodeFully(decoded, path, []int{at})
+	return append(inDecoded, signedTokens(path[places[0]:])...)
+}
+
+// signedTokens returns the signed tokens in text, whatever is around them, each
+// with all the text that can be part of its signature.
+func signedTokens(text string) []string {
+	var tokens []string
+	last, start := "", -1 // tokens of one site often share their first part
+	for run := range strings.FieldsFuncSeq(text, outsideTokens) {
+		for {
+			header, rest, _ := strings.Cut(run, ".")
+			payload, signature, found := strings.Cut(rest, ".")
+			if !found {
+				break
+			}
+
+			if header != last {
+				last, start = header, headerStart(header)
+			}
+
+			// No base64 text leaves one character over after groups of four.
+			if start >= 0 && len(payload)%4 != 1 {
+				end := len(run) - len(signature) + nextDot(signature, 0)
+				tokens = append(tokens, run[start:end])
+			}
+			run = rest
 		}
 	}
+
+	return tokens
+}
+
+// headerStart returns the place in text where the first part of a signed token
+// starts that ends where text ends, or -1.
+func headerStart(text string) int {
+	// Every four characters are three bytes, so the bytes depend on where the
+	// first four start.
+	for start := range min(4, len(text)) {
+		header, err := base64.RawURLEncoding.DecodeString(text[start:])
+		if err != nil {
+			continue
+		}
+
+		object := objectStart(header)
+		if object < 0 {
+			continue
+		}
+
+		// Blank bytes before the object can be part of the token.
+		blank := len(bytes.TrimRight(header[:object], " \t\r\n"))
+		groups := (blank + 2) / 3
+		if 3*groups <= object && namesAlgorithm(header[object:]) {
+			return start + 4*groups
+		}
+	}
+
+	return -1
+}
+
+// objectStart returns the place of the only brace that can start a JSON object
+// that ends where text ends, or -1.
+func objectStart(text []byte) int {
+	depth, quoted := 0, false
+	for i := len(text) - 1; i >= 0; i-- {
+		switch text[i] {
+		case '"':
+			backslashes := i - len(bytes.TrimRight(text[:i], `\`))
+			if backslashes%2 == 0 {
+				quoted = !quoted
+			}
+		case '}':
+			if !quoted {
+				depth++
+			}
+		case '{':
+			if quoted {
+				continue
+			}
+			if depth--; depth <= 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
 }
 
 // span is the part of a text from start up to end.

@@ -22,7 +22,7 @@ Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity)
 
 In the request, sign-in and redirection lines of the logs, and in warnings about a request, the value of every `token` querystring parameter is written as `REDACTED`, whatever it holds. A token sent in the `Authorization` header or in a `token` parameter is also written as `REDACTED` wherever else the URL of the request holds a copy of it, including its path and other parameters.
 
-Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token. A value with that shape is also hidden after `token=` in the path of a URL, as in a link whose question mark was sent encoded.
+Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token. Every value with that shape anywhere after `token=` in the path of a URL is also hidden, as in a link whose question mark was sent encoded, and so are its copies in the rest of the URL.
 
 If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
 

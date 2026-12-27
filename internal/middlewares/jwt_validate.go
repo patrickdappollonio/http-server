@@ -45,7 +45,7 @@ func RequestTokens(r *http.Request) *Tokens {
 		}
 	}
 
-	tokens := &Tokens{}
+	tokens := &Tokens{path: r.URL.Path}
 	for _, token := range candidates {
 		if token = strings.TrimSpace(token); hasTokenShape(token) {
 			tokens.values = append(tokens.values, token)
@@ -63,19 +63,29 @@ func hasTokenShape(value string) bool {
 		return false
 	}
 
-	var header map[isAlg]json.RawMessage
 	for i, part := range parts {
 		decoded, err := base64.RawURLEncoding.DecodeString(part)
 		if err != nil {
 			return false
 		}
-		if i == 0 && json.Unmarshal(decoded, &header) != nil {
+		if i == 0 && !namesAlgorithm(decoded) {
 			return false
 		}
 	}
 
+	return true
+}
+
+// namesAlgorithm reports whether header is a JSON object whose "alg" is a text
+// that is not empty.
+func namesAlgorithm(header []byte) bool {
+	var members map[isAlg]json.RawMessage
+	if json.Unmarshal(header, &members) != nil {
+		return false
+	}
+
 	var alg string
-	return json.Unmarshal(header[true], &alg) == nil && alg != ""
+	return json.Unmarshal(members[true], &alg) == nil && alg != ""
 }
 
 // isAlg keeps of a member name only whether it is "alg", so that a header with
