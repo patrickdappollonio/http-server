@@ -99,8 +99,9 @@ func (s *Server) Validate() error {
 
 	// Validate that if custom CSS is set, that it lives in the path where
 	// we're serving files
+	stylesheet, inPath := fileInPath(s.Path, s.CustomCSS)
 	if s.CustomCSS != "" {
-		if !validateIsFileInPath(s.Path, s.CustomCSS) {
+		if !inPath {
 			return fmt.Errorf(
 				"css file path %s is outside the server's path %s: it must be served from the server itself",
 				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
@@ -136,7 +137,23 @@ func (s *Server) Validate() error {
 		return fmt.Errorf("unable to validate configuration: %w", err)
 	}
 
-	return s.validateServedFolder()
+	if err := s.validateServedFolder(); err != nil {
+		return err
+	}
+
+	// Check that visitors can get the custom CSS file
+	if s.CustomCSS != "" {
+		f, err := s.openPublic(stylesheet)
+		if err != nil {
+			return fmt.Errorf(
+				"css file %s can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
+				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
+			)
+		}
+		f.Close()
+	}
+
+	return nil
 }
 
 // validateServedFolder checks that the server can read the served folder,
@@ -174,23 +191,25 @@ func validateIsPathPrefix(field validator.FieldLevel) bool {
 	return reIsPathPrefix.MatchString(field.Field().String())
 }
 
-func validateIsFileInPath(basepath, file string) bool {
+// fileInPath returns the name of file inside basepath, or false if it isn't
+// written as a path inside it.
+func fileInPath(basepath, file string) (string, bool) {
 	absbasepath, err := filepath.Abs(basepath)
 	if err != nil {
-		return false
+		return "", false
 	}
 
 	absfile, err := filepath.Abs(file)
 	if err != nil {
-		return false
+		return "", false
 	}
 
 	rel, err := filepath.Rel(absbasepath, absfile)
 	if err != nil {
-		return false
+		return "", false
 	}
 
-	return rel != "." && filepath.IsLocal(rel)
+	return rel, rel != "." && filepath.IsLocal(rel)
 }
 
 func (s *Server) printWarningf(format string, args ...interface{}) {
