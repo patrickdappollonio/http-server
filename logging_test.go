@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -585,6 +586,15 @@ func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
 	long := signedStart + strings.Repeat("abcd", 120_000) + "." + strings.Repeat("abcd", 120_000)
 	half := signedStart + strings.Repeat("abcd", 60_000) + "." + strings.Repeat("abcd", 60_000)
 
+	// Tokens whose first part is one large JSON object.
+	object := func(members string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"`+members+`}`)) + ".."
+	}
+	var keys strings.Builder
+	for i := range 84_000 {
+		fmt.Fprintf(&keys, `,"%x":1`, i)
+	}
+
 	tests := []struct {
 		name       string
 		target     string
@@ -616,6 +626,18 @@ func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
 			flags:      []string{"--jwt-key", "a-signing-key-used-only-by-these-tests"},
 			wantStatus: 401,
 			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 401`,
+		},
+		{
+			name:       "token with a huge array in its first part",
+			target:     "/gone?token=" + object(`,"a":[`+strings.Repeat("1,", 385_000)+`1]`),
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
+		},
+		{
+			name:       "token with thousands of keys in its first part",
+			target:     "/gone?token=" + object(keys.String()),
+			wantStatus: 404,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 404`,
 		},
 	}
 
