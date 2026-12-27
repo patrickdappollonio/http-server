@@ -863,7 +863,7 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingV
 }
 
 // fileSetting finds the value of a flag in the settings file, and returns the
-// same as lookupSetting.
+// same as lookupSetting. A blank entry counts as not set.
 func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
 	if !v.IsSet(f.Name) {
 		return settingValue{}, nil
@@ -905,7 +905,9 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingVal
 		return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
 	}
 
-	return settingValue{v.GetString(f.Name), source, true}, nil
+	value := v.GetString(f.Name)
+
+	return settingValue{value, source, value != ""}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
@@ -913,17 +915,8 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingVal
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	switch f.Value.Type() {
 	case "bool":
-		// Accept the words that settings files and environments commonly
-		// use besides what strconv understands
-		switch strings.ToLower(value) {
-		case "yes", "on":
-			value = "true"
-		case "no", "off":
-			value = "false"
-		}
-
 		if err := flags.Set(f.Name, value); err != nil {
-			return errors.New("must be true or false (yes, no, on and off also work)")
+			return errors.New("must be true or false (1 and 0 also work)")
 		}
 
 		return nil
