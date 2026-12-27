@@ -2,3 +2,4 @@ http-server
 dist/
 _redirections
 /assets_generated.blood
+/.build/
