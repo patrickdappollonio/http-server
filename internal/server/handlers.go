@@ -138,13 +138,13 @@ func (s *Server) printRequestWarningf(r *http.Request, format string, args ...an
 
 // isMissing returns true for errors that visitors see as "not found".
 func isMissing(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPublic)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errImpossible) || errors.Is(err, errNotPublic)
 }
 
 // isUnlisted returns true for errors of what listings leave out by design,
 // unlike a failure to look it up.
 func isUnlisted(err error) bool {
-	return slices.ContainsFunc([]error{fs.ErrNotExist, errOutside, errPrivate, errIrregular, errLoop}, func(target error) bool {
+	return slices.ContainsFunc([]error{fs.ErrNotExist, errImpossible, errOutside, errPrivate, errIrregular, errLoop}, func(target error) bool {
 		return errors.Is(err, target)
 	})
 }

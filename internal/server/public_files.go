@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // A path that goes through more links than maxLinks, the limit Linux has, or
@@ -33,6 +34,9 @@ var (
 	errFolder    = fmt.Errorf("%w: it is a folder", errNotPublic)
 	errIrregular = fmt.Errorf("%w: it is not a regular file or a folder", errNotPublic)
 )
+
+// errImpossible is returned for paths behind a link that no file can have.
+var errImpossible = errors.New("no file can have this path")
 
 // localName converts the URL path of a file, without its path prefix, to a name
 // inside the served folder. It returns false for a path no file there can have.
@@ -56,8 +60,8 @@ func localName(urlPath string) (string, bool) {
 }
 
 // resolvePublic returns the served folder and the path inside it that name
-// leads to, both free of links, or errNotPublic with the reason if that is
-// outside, hidden, or behind a link that can't be followed.
+// leads to, both free of links. It fails with errImpossible, or with errNotPublic
+// for what is outside, hidden, or behind a link that can't be followed.
 func (s *Server) resolvePublic(name string) (string, string, error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
@@ -76,6 +80,9 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		}
 		if errors.Is(err, fs.ErrNotExist) || !hasLink(root, name) {
 			return "", "", err
+		}
+		if isImpossible(name, err) {
+			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
 		}
 
 		// Visitors must not learn what a link leads to, so this is a refusal too.
@@ -341,6 +348,21 @@ func hasLink(root, name string) bool {
 		}
 	}
 	return false
+}
+
+// isImpossible returns true if err, the failure to look up name, means that no
+// file can have that path: it goes on after a file, or a name in it is not valid.
+func isImpossible(name string, err error) bool {
+	if strings.ContainsRune(name, 0) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+
+	// Windows has its own errors for names that are too long or not valid.
+	const (
+		invalidName = syscall.Errno(123)
+		nameTooLong = syscall.Errno(206)
+	)
+	return runtime.GOOS == "windows" && (errors.Is(err, invalidName) || errors.Is(err, nameTooLong))
 }
 
 // isLink returns true for symbolic links and for Windows directory junctions,
