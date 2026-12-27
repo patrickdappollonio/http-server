@@ -356,6 +356,8 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 
+	onlyFromSystem := usernameOnlyFromSystem(v, flags)
+
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound
 		if _, ok := ignoredFlags[f.Name]; ok {
@@ -369,17 +371,13 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 		if f.Name == usernameSetting && !usernameVariableSet(f) {
 			// The system can set USERNAME, so it doesn't make up for a mistake in the file
-			if _, err := fileSetting(v, f, settingsFile); err != nil {
+			if _, err := fileSetting(v, f, contents, settingsFile); err != nil {
 				problems = append(problems, err)
-				return
-			}
-
-			if ambientUsername(v, flags, settingsFile) {
 				return
 			}
 		}
 
-		setting, err := lookupSetting(v, f, settingsFile)
+		setting, err := lookupSetting(v, f, contents, settingsFile)
 		if err != nil {
 			problems = append(problems, err)
 			return
@@ -391,7 +389,10 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 		if err := applySetting(flags, f, setting.value); err != nil {
 			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", setting.value, f.Name, setting.source, err))
+			return
 		}
+
+		_ = flags.SetAnnotation(f.Name, sourceAnnotation, []string{setting.source}) // only fails for a flag that doesn't exist
 	})
 
 	flags.VisitAll(func(f *pflag.Flag) {
@@ -405,7 +406,25 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
+	// A login that could not be read would also look incomplete
+	if len(problems) == 0 {
+		problems = loginProblems(flags, onlyFromSystem)
+	}
+
 	return errors.Join(problems...)
+}
+
+// sourceAnnotation marks a flag with where its value was read from.
+const sourceAnnotation = "http-server-source"
+
+// settingSource returns where the value given for a setting was read from, for
+// error messages.
+func settingSource(f *pflag.Flag) string {
+	if source := f.Annotations[sourceAnnotation]; len(source) > 0 {
+		return source[0]
+	}
+
+	return "the command line"
 }
 
 // knownSettings returns the names of the flags that are settings.
@@ -560,8 +579,8 @@ func unknownFlagError(name string, known []string) error {
 	return errors.New(msg)
 }
 
-// secretSettings are the settings whose value is never printed.
-var secretSettings = []string{usernameSetting, passwordSetting, "jwt-key"}
+// secretSettings are the parts of a login, where a blank value is a mistake.
+var secretSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
 
 // reSettingName matches text that looks like the name of a setting.
 var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -673,6 +692,7 @@ const (
 	pathSetting     = "path"
 	usernameSetting = "username"
 	passwordSetting = "password"
+	jwtKeySetting   = "jwt-key"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -688,25 +708,50 @@ func usernameVariableSet(username *pflag.Flag) bool {
 	})
 }
 
-// ambientUsername reports whether USERNAME, which the system sets, is the only
-// username left besides the operator's variables, and no password goes with it.
-func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
-	if os.Getenv(ambientUsernameVar) == "" {
-		return false
+// usernameOnlyFromSystem reports whether USERNAME, which the system can set, is
+// the only place a username comes from.
+func usernameOnlyFromSystem(v *viper.Viper, flags *pflag.FlagSet) bool {
+	username := flags.Lookup(usernameSetting)
+
+	return username != nil && !username.Changed && !usernameVariableSet(username) &&
+		os.Getenv(ambientUsernameVar) != "" && v.GetString(usernameSetting) == ""
+}
+
+// loginProblems reports a username that comes only from USERNAME and has no
+// password, and each part of a login given without a value. They are not a
+// mistake next to another complete login, and such a USERNAME is then dropped.
+func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
+	username, _ := flags.GetString(usernameSetting)
+	password, _ := flags.GetString(passwordSetting)
+	key, _ := flags.GetString(jwtKeySetting)
+
+	if key != "" && password == "" && onlyFromSystem {
+		_ = flags.Set(usernameSetting, "") // a text flag takes any value
 	}
 
-	if v.GetString(usernameSetting) != "" {
-		return false
+	if key != "" || username != "" && password != "" {
+		return nil
 	}
 
-	password := flags.Lookup(passwordSetting)
-	if password.Changed {
-		return password.Value.String() == ""
+	var problems []error
+
+	if onlyFromSystem {
+		problems = append(problems, fmt.Errorf(
+			"the environment variable %[1]s sets a username without a password: give a password, or clear %[1]s: remove the variable, as an empty one also stops the server (Windows and some desktops set it to the name of the logged in user)",
+			ambientUsernameVar,
+		))
 	}
 
-	setting, _ := lookupSetting(v, password, settingsFile)
+	for _, name := range secretSettings {
+		if f := flags.Lookup(name); f != nil && f.Changed && f.Value.String() == "" {
+			problems = append(problems, fmt.Errorf(
+				"the %q setting read from %s is empty: give it a value or remove it (without a username, a password or a JWT key, the server starts without a login)",
+				name, settingSource(f),
+			))
+		}
+	}
 
-	return setting.value == ""
+	return problems
 }
 
 // unknownSettings reports the settings in the settings file that do not
@@ -879,26 +924,32 @@ type settingValue struct {
 }
 
 // lookupSetting finds the value of a flag that was not given in the command
-// line, from the environment first and the settings file after. Empty environment
-// variables count as not set, and errors never include the value: it can be secret.
-func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
+// line, from the environment first and the settings file after. A blank value counts
+// as not set, except for a secret setting. Errors never include the value.
+func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	for _, name := range settingEnvNames(f) {
-		if value := os.Getenv(name); value != "" {
+		value, present := os.LookupEnv(name)
+		if value != "" || present && slices.Contains(secretSettings, f.Name) {
 			return settingValue{value, "the environment variable " + name, true}, nil
 		}
 	}
 
-	return fileSetting(v, f, settingsFile)
+	return fileSetting(v, f, contents, settingsFile)
 }
 
 // fileSetting finds the value of a flag in the settings file, and returns the
-// same as lookupSetting. A blank entry counts as not set.
-func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
-	if !v.IsSet(f.Name) {
-		return settingValue{}, nil
-	}
-
+// same as lookupSetting.
+func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	source := fmt.Sprintf("the settings file %q", settingsFile)
+
+	// viper says that a name without a value is not set
+	if !v.IsSet(f.Name) {
+		written := slices.ContainsFunc(topLevelEntries(contents), func(entry settingsEntry) bool {
+			return strings.EqualFold(entry.key.Value, f.Name)
+		})
+
+		return settingValue{source: source, found: written && slices.Contains(secretSettings, f.Name)}, nil
+	}
 
 	switch raw := v.Get(f.Name).(type) {
 	case []any:
@@ -936,7 +987,7 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingVal
 
 	value := v.GetString(f.Name)
 
-	return settingValue{value, source, value != ""}, nil
+	return settingValue{value, source, value != "" || slices.Contains(secretSettings, f.Name)}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
