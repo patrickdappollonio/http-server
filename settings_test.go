@@ -1954,6 +1954,27 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// The names inside a value are not settings, even when they are spelled like one
+	inside := []struct {
+		name    string
+		content string
+		line    string
+	}{
+		{"on one line", "title: {hunter2-fake: 1, hunter2-fake: 2}\n", "line 1"},
+		{"on several lines", "cors: true\ntitle:\n  hunter2-fake: 1\n  hunter2-fake: 2\n", "line 4"},
+		{"that is also the name of the setting", "title: {title: hunter2-fake, title: again-fake}\n", "line 1"},
+		{"inside a list", "force-download-extensions: [{hunter2-fake: 1, hunter2-fake: 2}]\n", "line 1"},
+	}
+
+	for _, tt := range inside {
+		t.Run("a file with a value that repeats a name "+tt.name+" stops startup without calling it a setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "not a mapping")
+			settingsExpectAbsent(t, out, "setting is written more than once", "hunter2-fake", "again-fake")
+		})
+	}
+
 	documents := []struct {
 		name    string
 		content string
