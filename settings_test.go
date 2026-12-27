@@ -1680,6 +1680,17 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	for _, page := range []string{".http-server-404.html", ".HTTP-Server.html", "_redirects"} {
+		t.Run("the custom 404 page "+page+" that visitors can't see stops startup saying which names those are", func(t *testing.T) {
+			out := settingsRun{
+				Files: map[string]string{"site-fake/": "", page: "fake page"},
+				Args:  []string{"--path", "site-fake", "--custom-404", page},
+			}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "cannot be used", "hidden from visitors", "start with \".http-server\"", "\"_redirections\"", "\"_redirects\"")
+		})
+	}
+
 	// The time claims are only checked when the setting is on, and the
 	// token used here has none.
 	words := []struct {
