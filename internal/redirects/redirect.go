@@ -310,7 +310,34 @@ func (rule *RedirectRule) Match(requestPath, requestRawQuery string) (map[string
 		return nil, false
 	}
 
-	return params, true
+	return params, rule.keepsSite(params)
+}
+
+var (
+	// siteName captures the part of a destination that names the site it leads to.
+	siteName = regexp.MustCompile(`^(?:[^/?#]*:)?//([^/\\?#]+)`)
+
+	// siteNamePart matches the values that can't move a site name to another site.
+	siteNamePart = regexp.MustCompile(`^[A-Za-z0-9-]*$`)
+)
+
+// keepsSite reports whether every value of params used in the site name of the
+// destination fits there, and together they don't leave it empty.
+func (rule *RedirectRule) keepsSite(params map[string]string) bool {
+	found := siteName.FindStringSubmatch(rule.To)
+	if found == nil {
+		return true
+	}
+
+	// A site name holds no slash, so one marks a value that does not fit.
+	name := fillIn(found[1], placeholders(params), func(value string) string {
+		if !siteNamePart.MatchString(value) {
+			return "/"
+		}
+		return value
+	})
+
+	return name != "" && !strings.Contains(name, "/")
 }
 
 // pathMatch checks if the request path matches the 'From' pattern.
