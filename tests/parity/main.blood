@@ -12,6 +12,7 @@ priv struct Options {
     record: str = ""
     scratch: str = ""
     strict: bool = false
+    help: bool = false
     only: Set<str> = Set.new()
 }
 
@@ -39,6 +40,7 @@ priv fn parse(args: Vec<str>) -> Options fails { Invalid } {
             else { fail Invalid { message: "unexpected argument $arg" } }
             continue
         }
+        if arg == "--help" || arg == "-h" { opts.help = true; return opts }
         if arg == "--strict-release" { opts.strict = true; continue }
         let at = arg.find("=") ?? arg.len()
         let flag = arg[0..at].clone()
@@ -75,9 +77,13 @@ priv fn program(path: str, version: str, verify: bool) -> Program needs { std.sy
     Program { binary, version: version.clone(), release }
 }
 
+priv fn scratch_dir(scratch: str) -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if scratch.is_empty() { return std.r#test.TempDir.with_prefix("http-server-parity-")? }
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(scratch)?, "http-server-parity-")?
+}
+
 priv fn observe(program: Program, scratch: str, files: Map<str, str>, cases: Cases, selected: Set<str>, extended: bool) -> Results needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let temp = if scratch.is_empty() { std.r#test.TempDir.with_prefix("http-server-parity-")? }
-        else { std.r#test.TempDir.new_in(scratch, "http-server-parity-")? }
+    let temp = scratch_dir(scratch)?
     let root = temp.path()
     defer temp.close_quiet()
     let fixture = fixture(root, files, extended && (selected.contains("cli") || selected.contains("safety")))?
@@ -187,16 +193,22 @@ priv fn run(opts: Options, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     compare(expected, actual, corrections)?
 }
 
+priv fn fixture_dir(executable: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(executable) ?? "."
+    if std.sys.Fs.exists("$dir/cases.json")? { return dir }
+    if std.sys.Fs.exists("tests/parity/cases.json")? { "tests/parity" } else { "." }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         try {
-            if args.contains("--help") || args.contains("-h") {
+            let opts = parse(args)?
+            if opts.help {
                 std.sys.Stdio.write_out("Check release behavior and intentional fixes.\nUsage: parity candidate [reference] [--candidate-version VERSION] [--reference-version VERSION] [--baseline PATH] [--record PATH] [--scratch DIR] [--strict-release] [--only GROUP]...\n")?
                 return 0
             }
-            let dir = if std.sys.Fs.exists("tests/parity/cases.json")? { "tests/parity" } else { "." }
-            run(parse(args)?, dir)?
+            run(opts, fixture_dir(std.sys.Process.self_path() ?? "")?)?
         } catch {
             Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 2 },

@@ -7,7 +7,7 @@ priv fn chunks(input: [u8]) -> Option<Vec<u8>> fails { Invalid } {
         let end = std.bytes.find(input, pos, input.len, b"\r\n")
         if end == input.len { return .None }
         let n: u64 = 0
-        if end == pos { fail Invalid { message: "missing chunk size" } }
+        if end == pos || input[pos] == ';' { fail Invalid { message: "missing chunk size" } }
         for i in pos..end {
             if input[i] == ';' { break }
             let .Some(digit) = std.enc.hex_nibble(input[i]) else { fail Invalid { message: "bad chunk size" } }
@@ -52,10 +52,10 @@ priv fn parse_headers(text: str) -> Response fails { Invalid } {
         if colon == 0 { fail Invalid { message: "bad header $line" } }
         let key = std.text.ascii_lower_str(line[0..colon].clone())
         let values = result.headers.shift_remove(key) ?? []
-        values.push(line[colon + 1..line.len()].trim())
+        values.push(line[colon + 1..line.len()].trim_start())
         result.headers.insert(move key, move values)
     }
-    result.closed = single(result.headers, "connection").eq_ignore_ascii_case("close")
+    result.closed = single(result.headers, "connection").trim().eq_ignore_ascii_case("close")
     result
 }
 
@@ -91,8 +91,8 @@ priv fn exchange(fd: std.os.Fd, method: str, path: str, fields: Map<str, str>, k
         if end != bytes.len() { break end + 4 }
     }
     let result = parse_headers(std.text.from_utf8_slice(bytes.view_of()[0..start - 4]) ?? "")?
-    let chunked = single(result.headers, "transfer-encoding").eq_ignore_ascii_case("chunked")
-    let length = std.num.parse_u64(single(result.headers, "content-length")) ?? std.u64.MAX
+    let chunked = single(result.headers, "transfer-encoding").trim().eq_ignore_ascii_case("chunked")
+    let length = std.num.parse_u64(single(result.headers, "content-length").trim()) ?? std.u64.MAX
     for key in ["connection", "date", "keep-alive", "transfer-encoding"] {
         let _ = result.headers.shift_remove(key)
     }

@@ -17,6 +17,8 @@ test "chunk framing stops at the last trailer" {
     assert (chunks(input) ?? .None) == .Some(std.bytes.of_str("abcde"))
     assert (chunks(input[0..input.len - 1]) ?? .None).is_none()
     assert (try chunks(b"3\r\nabc!!")).is_err()
+    assert (try chunks(b";x\r\n\r\n")).is_err()
+    assert (chunks(b"1;x\r\na\r\n0;x\r\n\r\n") ?? .None) == .Some(std.bytes.of_str("a"))
 }
 
 test "only matching wire metadata is rewritten when HTML is normalized" {
@@ -60,7 +62,36 @@ test "comparison ignores header order and preserves repeated header values" {
     let a = parse_headers("HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nx-a: c") ?? Response { status: 0 }
     let b = parse_headers("HTTP/1.1 200 OK\r\nx-b: b\r\nx-a: a\r\nx-a: c") ?? Response { status: 0 }
     assert a.status == 200
+    let padded = parse_headers("HTTP/1.1 200 OK\r\nX-B: \tb \t") ?? Response { status: 0 }
+    assert single(padded.headers, "x-b") == "b \t"
     assert same(header_object(a.headers), header_object(b.headers))
     b.headers.insert("x-a", ["c", "a"])
     assert !same(header_object(a.headers), header_object(b.headers))
+}
+
+test "help flags following the option delimiter name binaries" {
+    for flag in ["--help", "-h"] {
+        assert (parse([flag.clone()]) ?? Options {}).help
+        let opts = parse(["candidate", "--only", "cli", "--", flag.clone()]) ?? Options {}
+        assert !opts.help
+        assert opts.reference == flag
+    }
+}
+
+test "fixtures beside the executable work outside the checkout" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        std.sys.write_text("$dir/cases.json", "{}")?
+        assert fixture_dir("$dir/parity")? == dir
+    }
+}
+
+test "scratch accepts a relative directory" {
+    provide { std.sys.Host } {
+        let temp = scratch_dir(".")?
+        defer temp.close_quiet()
+        assert std.path.parent(temp.path())? == std.sys.Fs.resolve(".")?
+    }
 }
