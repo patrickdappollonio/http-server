@@ -1017,6 +1017,54 @@ func TestRequestLogHidesToken(t *testing.T) {
 			noJWT:       true,
 			wantRequest: `GET "/a.txt?token=REDACTED&x=1&token=REDACTED" -- HTTP/1.1 404 Not Found`,
 		},
+		{
+			name:        "token in the path with a dot after it",
+			target:      "/a%3Ftoken=" + unsigned + ".",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED." -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a file extension after it",
+			target:      "/a%3Ftoken=" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with an encoded dot after it",
+			target:      "/a%3Ftoken=" + unsigned + "%2E",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED." -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "encoded token in the path with a dot encoded twice after it",
+			target:      "/a%253Ftoken%253D" + percentEncode(unsigned) + "%252Etxt/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a%3Ftoken%3DREDACTED%2Etxt/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a hyphen after it",
+			target:      "/a%3Ftoken=" + unsigned + "-/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with an underscore after it",
+			target:      "/a%3Ftoken=" + unsigned + "_",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a space before it",
+			target:      "/a%3Ftoken=%20" + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token= REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path with a space written as a plus sign before it, and a dot after it",
+			target:      "/a%3Ftoken=+" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=+REDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
 	}
 
 	for _, tt := range tests {
