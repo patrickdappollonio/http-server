@@ -52,3 +52,67 @@ test "local dates include the clock change across midnight and fractional hour o
     let html = "<li data-name=\"probe.txt\"><span class=\"date\">Dec 31, 2023 2:30pm -0930</span></li>"
     assert date_error("html", html, "probe.txt", date, "Marquesas Standard Time", offset).is_empty()
 }
+
+test "chunked JSON is decoded before validating the listing" {
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2;id=1\r\n{\"\r\na\r\nfiles\":[]}\r\n0\r\nX-Test: yes\r\n\r\n"
+    assert response_body(raw, "/")? == r#"{"files":[]}"#
+    let split = std.bytes.Bytes.new()
+    split.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n")
+    split.push_byte(0xc3)
+    split.push_str("\r\n1\r\n")
+    split.push_byte(0xa9)
+    split.push_str("\r\n0\r\n\r\n")
+    assert response_body(split.view_of(), "/")? == "é"
+}
+
+test "a complete HTML row cannot stand in for the chunk terminator" {
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let row = "<li data-name=\"probe.txt\"><span class=\"date\">Jan 1, 2024 12:00am UTC</span></li>"
+    raw.push("50\r\n$row\r\n")
+    assert (try response_body(raw, "/")).is_err()
+    raw.push("0\r\n\r\n")
+    assert response_body(raw, "/")? == row
+}
+
+test "the probe requires exactly one successful response" {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+    assert response_body("$head{}", "/")? == "{}"
+    assert response_body("HTTP/1.0 200 OK\r\n\r\nok", "/")? == "ok"
+    for raw in ["$head{", "$head{}!", "HTTP/1.1 400 Bad Request\r\n\r\n"] {
+        assert (try response_body(raw, "/")).is_err()
+    }
+}
+
+test "the archive verifier checks the executable and its reported version before serving" {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Windows } {
+            let dir = std.r#test.TempDir.with_prefix("archive")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let file = dir.join("invalid.exe")?
+            std.sys.write_text(file, "invalid")?
+            let .Err(error) = try verify([file, host_target(), "2.10.4"]) else { assert false; return }
+            assert error.path.contains("does not contain")
+            let .Some(compiler) = std.sys.which("blood", .BinaryOnly) else { assert false; return }
+            let .Err(wrong) = try verify([compiler, host_target(), "2.10.4"]) else { assert false; return }
+            assert wrong.path.contains("wanted 'http-server version 2.10.4'")
+        }
+    }
+}
+
+test "listing verification rejects a wrong date in the terminal response" {
+    provide { std.Unsafe } {
+        provide { Windows } {
+            let stamps: Vec<(str, i64)> = [("probe.txt", 1704067200), ("summer.txt", 1719792000)]
+            let body = "FILE probe.txt 31 2024-01-01T00:00:00Z\nFILE summer.txt 31 2024-01-01T00:00:00Z\n"
+            let .Err(error) = try verify_dates("terminal", body, stamps, "UTC") else { assert false; return }
+            assert error.path.contains("expected")
+            if !(std.os.target() is .Windows) { assert error.path.contains("summer.txt") }
+        }
+    }
+}
+
+test "Windows local time fields give the offset across a year boundary" {
+    let (date, offset) = local_fields([2023, 12, 0, 31, 14, 30, 0, 0], 1704067200)?
+    assert offset == -34200
+    assert std.time.format_civil(date, "%FT%T") == "2023-12-31T14:30:00"
+}

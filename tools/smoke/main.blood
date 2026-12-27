@@ -194,6 +194,7 @@ priv const TIMEOUT: u64 = 10_000_000_000
 
 @target(os: "windows")
 priv shareable extern service Windows {
+    fn local_time(zone: u64, @ptr source: [u16], @ptr mut local: [u16]) -> i32 = "SystemTimeToTzSpecificLocalTimeEx";
     fn load(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
     fn lookup(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
     fn release(module: u64) -> i32 = "FreeLibrary";
@@ -204,6 +205,39 @@ priv shareable extern service Windows {
 priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800
 priv const HKEY_LOCAL_MACHINE: u64 = 0xffffffff80000002
 priv const RRF_RT_REG_SZ: u32 = 2
+
+priv fn local_fields(fields: [u16; 8], stamp: i64) -> (std.time.DateTime, i64) fails { std.sys.IoError } {
+    let month = std.time.Month.check(fields[1].to_u8()) ?? fail std.sys.io(.Invalid, "Windows month")
+    let day = std.time.Day.check(fields[3].to_u8()) ?? fail std.sys.io(.Invalid, "Windows day")
+    let hour = std.time.Hour.check(fields[4].to_u8()) ?? fail std.sys.io(.Invalid, "Windows hour")
+    let minute = std.time.Minute.check(fields[5].to_u8()) ?? fail std.sys.io(.Invalid, "Windows minute")
+    let second = std.time.Second.check(fields[6].to_u8()) ?? fail std.sys.io(.Invalid, "Windows second")
+    let date = std.time.date(fields[0].to_i32(), month, day) ?? fail std.sys.io(.Invalid, "Windows local date")
+    let time = std.time.TimeOfDay { hour, minute, second, nano: 0 }
+    let local = std.time.days_from_civil(date) * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    (std.time.DateTime { date, time }, local - stamp)
+}
+
+priv fn expected_date(stamp: i64) -> (std.time.DateTime, i64) needs { Windows } fails { std.sys.IoError } {
+    let utc = std.time.utc(std.time.Timestamp { ns: stamp * 1000000000 })
+    if !(std.os.target() is .Windows) { return (utc, 0) }
+    let source: [u16; 8] = [
+        utc.date.year.to_u16(), utc.date.month.to_u16(), 0, utc.date.day.to_u16(),
+        utc.time.hour.to_u16(), utc.time.minute.to_u16(), utc.time.second.to_u16(), 0,
+    ]
+    let local: [u16; 8] = [0; 8]
+    if Windows.local_time(0, source, mut local) == 0 { fail std.sys.io(.Invalid, "SystemTimeToTzSpecificLocalTimeEx") }
+    local_fields(local, stamp)?
+}
+
+priv fn verify_dates(output: str, body: str, stamps: Vec<(str, i64)>, key: str)
+    needs { Windows } fails { std.sys.IoError } {
+    for (name, stamp) in stamps {
+        let (date, offset) = expected_date(stamp)?
+        let error = date_error(output, body, name, date, key, offset_text(offset))
+        if !error.is_empty() { fail std.sys.io(.Invalid, error) }
+    }
+}
 
 priv fn zone_key() -> str needs { Windows } fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) { return "UTC" }
@@ -283,19 +317,27 @@ priv fn request(address: std.sys.SocketAddr, path: str, seconds: i64) -> str
             },
         }
     }
-    let response = bytes.to_str() ?? fail std.sys.io(.Invalid, path)
-    let end = response.find("\r\n\r\n") ?? fail std.sys.io(.UnexpectedEof, path)
-    if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
-        fail std.sys.io(.Invalid, "${address.text()} $path returned $response")
+    response_body(bytes.view_of(), path)?
+}
+
+priv fn response_body(bytes: [u8], path: str) -> str fails { std.sys.IoError } {
+    let head = http.parse_reply_head_span(bytes, false) ?? fail std.sys.io(.Invalid, "$path invalid HTTP headers")
+    if head.status != 200 { fail std.sys.io(.Invalid, "$path returned HTTP ${head.status}") }
+    let body = bytes[head.body_start..bytes.len()]
+    match head.framing {
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let decoded = std.bytes.Bytes.new()
+            let used = decoder.feed(body, mut decoded) ?? fail std.sys.io(.Invalid, "$path malformed chunk")
+            if !decoder.is_done() { fail std.sys.io(.UnexpectedEof, path) }
+            if used != body.len() { fail std.sys.io(.Invalid, "$path extra bytes after chunks") }
+            return decoded.to_str() ?? fail std.sys.io(.Invalid, path)
+        },
+        .Sized(len) => if len != body.len() { fail std.sys.io(.UnexpectedEof, path) },
+        .UntilClose => (),
+        .Empty => fail std.sys.io(.Invalid, path),
     }
-    let body = response[end + 4..response.len()].clone()
-    for line in response[0..end].lines() {
-        if std.text.lower(line).starts_with("content-length:") {
-            let length = std.num.parse_u64(line[15..line.len()].trim()) ?? fail std.sys.io(.Invalid, line)
-            if length != body.len() { fail std.sys.io(.UnexpectedEof, path) }
-        }
-    }
-    body
+    std.text.from_utf8_slice(body) ?? fail std.sys.io(.Invalid, path)
 }
 
 priv fn probe(mut child: std.sys.IoChild, address: std.sys.SocketAddr)
@@ -352,12 +394,7 @@ priv fn serve(binary: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, st
     let key = zone_key()?
     for output in ["html", "json", "terminal"] {
         let body = request(address, "/?output=$output", 10)?
-        for (name, stamp) in stamps {
-            let instant = std.time.Timestamp { ns: stamp * 1000000000 }
-            let offset = if std.os.target() is .Windows { std.sys.win_zone_offset(instant)? } else { 0 }
-            let error = date_error(output, body, name, std.time.at_offset(instant, offset), key, offset_text(offset))
-            if !error.is_empty() { fail std.sys.io(.Invalid, error) }
-        }
+        verify_dates(output, body, stamps, key)?
     }
 }
 
