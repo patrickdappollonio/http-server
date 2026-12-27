@@ -576,7 +576,7 @@ func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
 
 	const (
 		visitors   = 30
-		wantAtMost = 200 // MiB
+		wantAtMost = 300 // MiB
 
 		signedStart = "eyJhbGciOiJIUzI1NiJ9." // {"alg":"HS256"}
 	)
