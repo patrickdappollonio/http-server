@@ -1,0 +1,159 @@
+namespace parity
+
+priv struct Program {
+    binary: str
+    version: str
+    release: bool
+}
+
+priv fn command(program: Program, root: str, cwd: str, flags: Vec<str>, env: Map<str, str>) -> std.sys.Command needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
+    let vars: Vec<str> = ["PATH=$path", "LC_ALL=C", "TZ=UTC", "XDG_CACHE_HOME=$root/cache"]
+    for key in env.keys_view() {
+        let value = env.get(key) ?? ""
+        vars.push("$key=$value")
+    }
+    let cmd = std.sys.command(program.binary)
+    cmd.env = .Some(move vars)
+    cmd.args = flags.clone()
+    cmd.cwd = "$root/$cwd"
+    cmd
+}
+
+priv fn process_result(name: str, status: std.sys.Exit, stdout: str, stderr: str, mut results: Results) -> std.json.Value {
+    let obj = std.json.object()
+    let code = match status {
+        .Code(value) => value.to_i64(),
+        .Signal(value) => -value.to_i64(),
+        .Unknown => -999,
+    }
+    obj.push("exit", std.json.Value.from_i64(code))
+    obj.push("stdout", compact(mut results, "$name/stdout", std.bytes.of_str(stdout)))
+    obj.push("stderr", compact(mut results, "$name/stderr", std.bytes.of_str(stderr)))
+    obj.finish()
+}
+
+priv fn cli(program: Program, root: str, name: str, flags: Vec<str>, mut results: Results) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command(program, root, ".", flags, Map.new())
+    std.sys.timeout(mut cmd, 8000000000)
+    let output = std.sys.run_bytes(cmd, 0)?
+    if output.timed_out || output.truncated { return error("command timed out or exceeded capture limit") }
+    let .Ok(out) = try std.text.from_utf8(output.stdout) else { return error("invalid stdout encoding") }
+    let .Ok(err) = try std.text.from_utf8(output.stderr) else { return error("invalid stderr encoding") }
+    let stdout = normalize_log(out, root)
+    if name == "cli/version" || name == "cli/short-version" {
+        let expected = "http-server version ${program.version}\n"
+        if stdout == expected || (program.release && stdout.is_empty()) {
+            stdout = "http-server version {build-version}\n"
+        } else {
+            return error("${flags[flags.len() - 1]} expected $expected, got $stdout")
+        }
+    }
+    process_result(name, output.status, stdout, normalize_log(err, root), mut results)
+}
+
+priv fn cli_checks(program: Program, root: str, commands: Map<str, Vec<str>>, mut results: Results) needs { std.sys.Env, std.sys.Process } {
+    for key in commands.keys_view() {
+        let name = "cli/$key"
+        let flags = commands.get(key) ?? []
+        let result = cli(program, root, name, flags, mut results) catch { e => error("$e") }
+        if (key == "version" || key == "short-version") && result.get_view("error").is_none() {
+            let positional = cli(program, root, name, ["ignored", flags[0].clone()], mut results) catch { e => error("$e") }
+            if !same(result, positional) { result = error("${flags[0]} after a positional argument gave ${positional.encode()}") }
+        }
+        results.data.insert(move name, move result)
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn ready(mut child: std.sys.IoChild, port: u16) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 6000000000
+    while std.sys.Clock.now() < deadline && child.try_wait()?.is_none() {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 200000000 }))) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25000000 })
+    }
+    false
+}
+
+priv fn stop(move child: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError, Invalid } {
+    if (child.try_wait() catch { e => { child.abort(); fail e } }).is_none() {
+        if (try std.sys.Process.kill(child.pid().to_u64(), 15)) is .Err(e) && e.code != std.os.ESRCH {
+            child.abort()
+            fail Invalid { message: "could not send SIGTERM: ${e.code}" }
+        }
+        let status = child.wait_within(8000000000) catch { e => { child.abort(); fail e } }
+        if status.is_none() {
+            child.abort()
+            fail Invalid { message: "server did not exit after SIGTERM" }
+        }
+    }
+    child.wait()?
+}
+
+priv fn scenario_checks(program: Program, fixture: Fixture, group: str, scenario: Scenario, reject: bool, mut results: Results) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Invalid, std.Malformed } {
+    let port = free_port()?
+    let root = fixture.root.clone()
+    let flags = scenario.flags.clone()
+    let env = scenario.env.clone()
+    if scenario.port_env.is_empty() {
+        flags.push("-p")
+        flags.push("$port")
+    } else { env.insert(scenario.port_env.clone(), "$port") }
+    let cmd = command(program, root, scenario.cwd, flags, env)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "$root/stdout" },
+        stderr: .File { path: "$root/stderr" },
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    results.data.insert("$group/startup", .Null)
+    let listening = ready(mut child, port) catch { e => {
+        child.abort()
+        fail e
+    } }
+    if listening {
+        for probe in scenario.requests {
+            let name = "$group/${probe.name}"
+            let result = request(port, fixture, probe, program.version, mut results, name) catch {
+                Invalid { message } => error(message),
+                e => error("$e"),
+            }
+            results.data.insert(move name, move result)
+        }
+        if group == "safety" {
+            streams(port, fixture, mut results) catch {
+                Invalid { message } => results.data.insert("safety/stream", error(message)),
+                e => results.data.insert("safety/stream", error("$e")),
+            }
+        }
+    }
+    let status = stop(move child)?
+    if !listening {
+        if !reject || status != (std.sys.Exit.Code { code: 1 }) {
+            fail Invalid { message: "server did not listen on the requested port (exit $status)" }
+        }
+        for probe in scenario.requests {
+            let obj = std.json.object()
+            obj.push("listening", .Bool(false))
+            results.data.insert("$group/${probe.name}", obj.finish())
+        }
+    }
+    let stdout = normalize_log(std.sys.Fs.read_text("$root/stdout")?, root)
+    let stderr = normalize_log(std.sys.Fs.read_text("$root/stderr")?, root)
+    if group == "safety" { results.data.insert("safety/log-redaction", log_redaction(stdout)) }
+    let marker = "Starting server...\n"
+    if (try stdout.find(marker)) is .Ok(at) { stdout = stdout[0..at + marker.len()].clone() }
+    stdout = stdout.replace("Configured to use port: $port\n", "Configured to use port: <port>\n")
+    let name = "$group/startup"
+    let startup = process_result(name, status, stdout, stderr, mut results)
+    results.data.insert(move name, move startup)
+}

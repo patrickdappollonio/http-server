@@ -1,0 +1,136 @@
+namespace parity
+
+priv fn chunks(input: [u8]) -> Option<Vec<u8>> fails { Invalid } {
+    let out = Vec.new<u8>()
+    let pos: u64 = 0
+    loop {
+        let end = std.bytes.find(input, pos, input.len, b"\r\n")
+        if end == input.len { return .None }
+        let n: u64 = 0
+        if end == pos || input[pos] == ';' { fail Invalid { message: "missing chunk size" } }
+        for i in pos..end {
+            if input[i] == ';' { break }
+            let .Some(digit) = std.enc.hex_nibble(input[i]) else { fail Invalid { message: "bad chunk size" } }
+            if n > std.u64.MAX / 16 { fail Invalid { message: "chunk size overflow" } }
+            n = n * 16 + digit.to_u64()
+        }
+        pos = end + 2
+        if n == 0 {
+            while pos < input.len {
+                let next = std.bytes.find(input, pos, input.len, b"\r\n")
+                if next == input.len { return .None }
+                if next == pos { return .Some(move out) }
+                pos = next + 2
+            }
+            return .None
+        }
+        if n > input.len - pos || input.len - pos - n < 2 { return .None }
+        out.push_bytes(input[pos..pos + n])
+        pos += n
+        if input[pos] != '\r' || input[pos + 1] != '\n' { fail Invalid { message: "bad chunk delimiter" } }
+        pos += 2
+    }
+}
+
+priv struct Response {
+    status: u64
+    headers: Map<str, Vec<str>> = Map.new()
+    body: Vec<u8> = []
+    closed: bool = false
+}
+
+priv fn parse_headers(text: str) -> Response fails { Invalid } {
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/") { fail Invalid { message: "bad status line" } }
+    let status = std.num.parse_u64(words[1]) ?? 0
+    if status < 100 || status > 999 { fail Invalid { message: "bad status" } }
+    let result = Response { status }
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? 0
+        if colon == 0 { fail Invalid { message: "bad header $line" } }
+        let key = std.text.ascii_lower_str(line[0..colon].clone())
+        let values = result.headers.shift_remove(key) ?? []
+        values.push(line[colon + 1..line.len()].trim_start())
+        result.headers.insert(move key, move values)
+    }
+    result.closed = single(result.headers, "connection").trim().eq_ignore_ascii_case("close")
+    result
+}
+
+priv fn receive(fd: std.os.Fd, mut buf_in: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 6000000000
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut buf_in, 256 * 1024)) {
+            .Ok(n) => return n > 0,
+            .Err(e) if e.kind is .WouldBlock => {
+                if std.sys.Clock.now() >= deadline { fail Invalid { message: "network timeout" } }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn exchange(fd: std.os.Fd, method: str, path: str, fields: Map<str, str>, keep: bool) -> Response needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let request = "$method $path HTTP/1.1\r\nHost: fixture.test\r\n"
+    if !keep { request.push("Connection: close\r\n") }
+    if !fields.contains("Accept-Encoding") { request.push("Accept-Encoding: identity\r\n") }
+    if method == "POST" { request.push("Content-Length: 0\r\n") }
+    for key in fields.keys_view() {
+        let value = fields.get(key) ?? ""
+        request.push("$key: $value\r\n")
+    }
+    request.push("\r\n")
+    std.sys.Net.send(fd, request)?
+    let bytes = std.bytes.Bytes.new()
+    let start = loop {
+        if !receive(fd, mut bytes)? { fail Invalid { message: "incomplete HTTP headers" } }
+        let end = std.bytes.find(bytes.view_of(), 0, bytes.len(), b"\r\n\r\n")
+        if end != bytes.len() { break end + 4 }
+    }
+    let result = parse_headers(std.text.from_utf8_slice(bytes.view_of()[0..start - 4]) ?? "")?
+    let chunked = single(result.headers, "transfer-encoding").trim().eq_ignore_ascii_case("chunked")
+    let length = std.num.parse_u64(single(result.headers, "content-length").trim()) ?? std.u64.MAX
+    for key in ["connection", "date", "keep-alive", "transfer-encoding"] {
+        let _ = result.headers.shift_remove(key)
+    }
+    if method == "HEAD" {
+        while receive(fd, mut bytes)? {}
+        result.body.push_bytes(bytes.view_of()[start..bytes.len()])
+        return result
+    }
+    if result.status == 304 || result.status == 204 { return result }
+    loop {
+        let count = bytes.len() - start
+        if chunked {
+            if chunks(bytes.view_of()[start..bytes.len()])? is .Some(body) {
+                result.body = move body
+                return result
+            }
+        } else if count >= length {
+            result.body.push_bytes(bytes.view_of()[start..start + length])
+            return result
+        }
+        if !receive(fd, mut bytes)? {
+            if chunked || length != std.u64.MAX { fail Invalid { message: "incomplete HTTP body" } }
+            result.closed = true
+            result.body.push_bytes(bytes.view_of()[start..bytes.len()])
+            return result
+        }
+    }
+}
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn send(port: u16, method: str, path: str, fields: Map<str, str>) -> Response needs { std.sys.Net, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let fd = connect(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    exchange(fd, method, path, fields, false)?
+}

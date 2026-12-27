@@ -1,0 +1,432 @@
+{
+  "cli/negative-port": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"port\" is invalid: value must be at least 1 (current value: \"-1\")\n"
+  },
+  "cli/sibling-css": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: css file path \"safe-other/theme.css\" is outside the server's path \"safe\": it must be served from the server itself\n"
+  },
+  "cli/symlink-css": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: parameter \"custom-css-file\" is invalid: file:  (current value: \"safe/link.css\")\n"
+  },
+  "cli/wildcard-position": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to load redirections file: redirection error on file \"bad-pattern/_redirections\": invalid use of wildcard on line 2: \"*\" can only be used at the end of a path\n"
+  },
+  "basic-password-only/startup": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: unable to validate configuration: provide both username and password for Basic authentication\n"
+  },
+  "bad-jwt-setting/startup": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: invalid value for setting \"ensure-unexpired-jwt\" in .http-server.yaml: expected a boolean\n"
+  },
+  "bad-jwt-env/startup": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: invalid value for setting \"ensure-unexpired-jwt\": expected a boolean\n"
+  },
+  "timed-jwt-flag/startup": {
+    "exit": 0,
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: site\n > ETag headers enabled for files smaller than 5M\n > JWT authentication enabled with given key\n > JWT claims \"exp\" and \"iat\" required\n > Redirections enabled from \"site/_redirections\" (found 5 redirections)\nStarting server...\n",
+    "stderr": ""
+  },
+  "timed-jwt-flag/valid": {
+    "status": 200,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "0123456789abcdefghijklmnopqrstuvwxyz\n"
+  },
+  "timed-jwt-flag/missing-times": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt-flag/missing-issued-at": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt-flag/future-issued-at": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt-flag/invalid-expiration": {
+    "status": 401,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "unauthorized\n"
+  },
+  "timed-jwt-flag/health": {
+    "status": 200,
+    "headers": {
+      "etag": [
+        "\"9ce3bd4224c8c1780db56b4125ecf3f24bf748b7\""
+      ],
+      "content-length": [
+        "2"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ]
+    },
+    "body": "OK"
+  },
+  "timed-jwt-flag/slash-redirect": {
+    "status": 301,
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "location": [
+        "/catalog/"
+      ],
+      "content-length": [
+        "44"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "<a href=\"/catalog/\">Moved Permanently</a>.\n\n"
+  },
+  "timed-jwt-flag/missing": {
+    "status": 404,
+    "headers": {
+      "content-length": [
+        "13"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "404 not found"
+  },
+  "timed-jwt-flag/closed-range": {
+    "status": 206,
+    "headers": {
+      "accept-ranges": [
+        "bytes"
+      ],
+      "content-length": [
+        "4"
+      ],
+      "content-range": [
+        "bytes 1-4/37"
+      ],
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "etag": [
+        "\"42d0c6e2bc60071188104e2a610bc2f8f903b431\""
+      ],
+      "last-modified": [
+        "Thu, 02 Jan 2020 03:04:05 GMT"
+      ],
+      "cache-control": [
+        "private, no-store"
+      ]
+    },
+    "body": "1234"
+  },
+  "safety/startup": {
+    "exit": 0,
+    "stderr": "Gzip enabled for all requests\n",
+    "stdout": "SETUP:\n > Configured to use port: <port>\n > Serving path: safe\n > Gzip compression enabled for supported content types\n > ETag headers enabled for files smaller than 37\n > Redirections enabled from \"safe/_redirections\" (found 2 redirections)\nStarting server...\n"
+  },
+  "safety/encoded-rules": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": "404 not found\n"
+  },
+  "safety/rules-head": {
+    "status": 404,
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "x-content-type-options": [
+        "nosniff"
+      ],
+      "content-length": [
+        "14"
+      ]
+    },
+    "body": ""
+  },
+  "safety/malformed-query": {
+    "status": 400,
+    "body": "400 Bad Request",
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "15"
+      ]
+    }
+  },
+  "safety/via-link": {
+    "status": 404,
+    "body": "404 not found",
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/outside": {
+    "status": 404,
+    "body": "404 not found",
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/parent": {
+    "status": 404,
+    "body": "404 not found",
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/no-capture": {
+    "status": 404,
+    "body": "404 not found",
+    "headers": {
+      "content-type": [
+        "text/plain; charset=utf-8"
+      ],
+      "content-length": [
+        "13"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/normal": {
+    "status": 302,
+    "body": "<a href=\"/local\">Found</a>.\n\n",
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "content-length": [
+        "29"
+      ],
+      "location": [
+        "/local"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/empty-authority": {
+    "status": 302,
+    "body": "<a href=\"/example.test\">Found</a>.\n\n",
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "content-length": [
+        "36"
+      ],
+      "location": [
+        "/example.test"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/backslash": {
+    "status": 302,
+    "body": "<a href=\"/%5Cexample.test\">Found</a>.\n\n",
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "content-length": [
+        "39"
+      ],
+      "location": [
+        "/%5Cexample.test"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/line-break": {
+    "status": 302,
+    "body": "<a href=\"/a%0D%0Ab\">Found</a>.\n\n",
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "content-length": [
+        "32"
+      ],
+      "location": [
+        "/a%0D%0Ab"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/logs": {
+    "status": 302,
+    "body": "<a href=\"/target?token=first-secret&amp;token=next-secret&amp;q=1\">Found</a>.\n\n",
+    "headers": {
+      "content-type": [
+        "text/html; charset=utf-8"
+      ],
+      "content-length": [
+        "79"
+      ],
+      "location": [
+        "/target?token=first-secret&token=next-secret&q=1"
+      ],
+      "vary": [
+        "Accept-Encoding"
+      ]
+    }
+  },
+  "safety/log-redaction": {
+    "secrets": false,
+    "request": true,
+    "redirect": true
+  },
+  "safety/stream": {
+    "status": 200,
+    "encoding": null,
+    "body": true,
+    "same_socket": true
+  },
+  "safety/stream-gzip": {
+    "status": 200,
+    "encoding": "gzip",
+    "body": true,
+    "same_socket": true
+  },
+  "safety/after-stream": {
+    "status": 200,
+    "body": "OK",
+    "same_socket": true
+  }
+}

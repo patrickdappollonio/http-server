@@ -1,0 +1,125 @@
+namespace parity
+
+@derive(std.Show)
+priv struct Invalid {
+    message: str
+}
+
+priv const ASSETS: str = "/_/{build-version}/assets"
+priv const GENERATOR: str = "<meta name=\"generator\" content=\"github.com/patrickdappollonio/http-server "
+
+priv fn etag(body: [u8]) -> str {
+    "\"${std.enc.hex_str(std.crypto.sha1(body))}\""
+}
+
+priv fn single(headers: Map<str, Vec<str>>, name: str) -> str {
+    let .Some(values) = headers.get_view(name) else { return "" }
+    if values.len() == 1 { values[0].clone() } else { "" }
+}
+
+priv fn timestamp(text: str, pattern: str) -> bool {
+    if text.len() < pattern.len() { return false }
+    for i in 0..pattern.len() {
+        if pattern.byte(i) == '#' {
+            if !std.text.is_ascii_digit(text.byte(i)) { return false }
+        } else if text.byte(i) != pattern.byte(i) { return false }
+    }
+    true
+}
+
+priv fn normalize_log(text: str, root: str) -> str {
+    let lines = text.split("\n")
+    for line in mut lines {
+        if timestamp(line, "####/##/## ##:##:## ") { line = line[20..line.len()].clone() }
+    }
+    std.text.join(lines, "\n").replace("$root/", "<fixture>/")
+}
+
+priv fn skip_spaces(line: str, start: u64) -> u64 {
+    let pos = start
+    while pos < line.len() && line.byte(pos) == ' ' { pos += 1 }
+    pos
+}
+
+priv fn normalize_terminal(line: str, dirs: Map<str, str>) -> str {
+    if !line.starts_with("DIR ") { return line.clone() }
+    let first = skip_spaces(line, 3)
+    for name in dirs.keys_view() {
+        if !line[first..line.len()].starts_with("$name ") { continue }
+        let start = skip_spaces(line, first + name.len())
+        let size = dirs.get(name) ?? ""
+        if !line[start..line.len()].starts_with("$size ") { continue }
+        let end = skip_spaces(line, start + size.len())
+        if timestamp(line[end..line.len()], "####-##-##T") {
+            let result = line[0..start].clone()
+            result.push("0")
+            for _ in start + 1..end { result.push(" ") }
+            result.push(line[end..line.len()])
+            return result
+        }
+    }
+    line.clone()
+}
+
+priv fn normalize_text(text: str, kind: str, dirs: Map<str, str>, status: u64, version: str, mut headers: Map<str, Vec<str>>) -> str {
+    let prefix = "multipart/byteranges; boundary="
+    if status == 206 && kind.starts_with(prefix) {
+        let token = kind[prefix.len()..kind.len()].clone()
+        if token.len() == 60 && std.enc.is_lower_hex(token) {
+            let zeros = "000000000000000000000000000000000000000000000000000000000000"
+            headers.insert("content-type", ["$prefix$zeros"])
+            let lines = text.split("\n")
+            for line in mut lines {
+                if line == "--$token\r" || line == "--$token--\r" { line = line.replace(token, zeros) }
+            }
+            return std.text.join(lines, "\n")
+        }
+    }
+    if kind.starts_with("text/html") {
+        let actual = ASSETS.replace("{build-version}", version)
+        return text.replace("$actual/", "$ASSETS/").replace("$GENERATOR$version\">", "$GENERATOR{build-version}\">")
+    }
+    if status == 200 && kind == "application/json" {
+        let body = text.clone()
+        for name in dirs.keys_view() {
+            let size = dirs.get(name) ?? ""
+            let first = "\"name\":\"$name\",\"size\":"
+            let last = ",\"is_directory\":true"
+            body = body.replace("$first$size$last", "${first}0$last")
+        }
+        return body
+    }
+    if status == 200 && text.starts_with("Current directory:") {
+        let lines = text.split("\n")
+        for line in mut lines { line = normalize_terminal(line, dirs) }
+        return std.text.join(lines, "\n")
+    }
+    text.clone()
+}
+
+priv fn gunzip(wire: [u8]) -> Vec<u8> fails { Invalid } {
+    std.compress.gzip.decompress(wire, 64 * 1024 * 1024) catch {
+        _ => fail Invalid { message: "invalid gzip response" },
+    }
+}
+
+priv fn normalize(raw: Vec<u8>, mut headers: Map<str, Vec<str>>, dirs: Map<str, str>, status: u64, version: str) -> Vec<u8> fails { Invalid } {
+    let body = raw.clone()
+    if !raw.is_empty() && single(headers, "content-encoding") == "gzip" {
+        if headers.contains("etag") && single(headers, "etag") != etag(raw) {
+            fail Invalid { message: "gzip ETag does not match the compressed body" }
+        }
+        body = gunzip(raw)?
+    }
+    if (try std.text.from_utf8(body)) is .Ok(text) {
+        let kind = single(headers, "content-type")
+        body = std.bytes.of_str(normalize_text(text, kind, dirs, status, version, mut headers))
+    }
+    if body != raw {
+        if single(headers, "content-length") == "${raw.len()}" {
+            headers.insert("content-length", ["${body.len()}"])
+        }
+        if single(headers, "etag") == etag(raw) { headers.insert("etag", [etag(body)]) }
+    }
+    body
+}

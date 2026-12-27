@@ -1,0 +1,219 @@
+namespace parity
+
+priv const RELEASE: str = "2.10.3"
+priv const RELEASE_SHA256: str = "85daedaaef4aa6f72a188e5a454c209db4dfeb39aac497988821e28a528e9403"
+
+priv struct Options {
+    candidate: str = ""
+    reference: str = ""
+    candidate_version: str = "development"
+    reference_version: str = RELEASE
+    baseline: str = ""
+    record: str = ""
+    scratch: str = ""
+    strict: bool = false
+    help: bool = false
+    only: Set<str> = Set.new()
+}
+
+priv fn valid_version(label: str) -> bool {
+    if label.is_empty() { return false }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) { continue }
+        if i == 0 || !(c is '.' | '_' | '+' | '-') { return false }
+    }
+    true
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Invalid } {
+    let opts = Options {}
+    let i: u64 = 0
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !positional && arg == "--" { positional = true; continue }
+        if positional || !arg.starts_with("-") {
+            if opts.candidate.is_empty() { opts.candidate = arg.clone() }
+            else if opts.reference.is_empty() { opts.reference = arg.clone() }
+            else { fail Invalid { message: "unexpected argument $arg" } }
+            continue
+        }
+        if arg == "--help" || arg == "-h" { opts.help = true; return opts }
+        if arg == "--strict-release" { opts.strict = true; continue }
+        let at = arg.find("=") ?? arg.len()
+        let flag = arg[0..at].clone()
+        let value = if at < arg.len() {
+            arg[at + 1..arg.len()].clone()
+        } else {
+            if i >= args.len() || args[i].starts_with("--") { fail Invalid { message: "missing value for $flag" } }
+            i += 1
+            args[i - 1].clone()
+        }
+        match flag {
+            "--candidate-version" => opts.candidate_version = value,
+            "--reference-version" => opts.reference_version = value,
+            "--baseline" => opts.baseline = value,
+            "--record" => opts.record = value,
+            "--scratch" => opts.scratch = value,
+            "--only" => { let _ = opts.only.insert(value) },
+            _ => fail Invalid { message: "unknown argument $flag" },
+        }
+    }
+    if opts.candidate.is_empty() { fail Invalid { message: "candidate is required" } }
+    if !opts.record.is_empty() && (!opts.reference.is_empty() || opts.only.len() > 0) {
+        fail Invalid { message: "--record captures the full suite from one reference binary" }
+    }
+    if !valid_version(opts.candidate_version) || !valid_version(opts.reference_version) {
+        fail Invalid { message: "version labels must be valid single path components" }
+    }
+    opts
+}
+
+priv fn program(path: str, version: str, verify: bool) -> Program needs { std.sys.Fs } fails { std.sys.IoError } {
+    let binary = std.sys.Fs.resolve(path)?
+    let release = verify && version == RELEASE && sha256(std.sys.Fs.read(binary)?) == RELEASE_SHA256
+    Program { binary, version: version.clone(), release }
+}
+
+priv fn scratch_dir(scratch: str) -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if scratch.is_empty() { return std.r#test.TempDir.with_prefix("http-server-parity-")? }
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(scratch)?, "http-server-parity-")?
+}
+
+priv fn observe(program: Program, scratch: str, files: Map<str, str>, cases: Cases, selected: Set<str>, extended: bool) -> Results needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let temp = scratch_dir(scratch)?
+    let root = temp.path()
+    defer temp.close_quiet()
+    let fixture = fixture(root, files, extended && (selected.contains("cli") || selected.contains("safety")))?
+    let results = Results {}
+    if selected.contains("cli") {
+        cli_checks(program, root, cases.cli, mut results)
+        if extended { cli_checks(program, root, cases.extra_cli, mut results) }
+    }
+    let groups = cases.groups.clone()
+    if extended {
+        for name in cases.extra.keys_view() {
+            if cases.extra.lookup(name) is .Some(scenario) { groups.insert(name.clone(), scenario.clone()) }
+        }
+    }
+    for name in groups.keys_view() {
+        if !selected.contains(name) { continue }
+        let .Some(scenario) = groups.get_view(name) else { continue }
+        scenario_checks(program, fixture, name, scenario, extended && scenario.reject, mut results) catch {
+            Invalid { message } => results.data.insert("$name/startup", error(message)),
+            std.sys.IoError { kind, path } => results.data.insert("$name/startup", error("$path: $kind")),
+            std.Malformed {} => results.data.insert("$name/startup", error("invalid log encoding")),
+        }
+    }
+    results
+}
+
+priv fn load(path: str, selected: Set<str>) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = std.json.decode<Map<str, std.json.Value>>(std.sys.Fs.read_text(path)?)?
+    let output = Map.new<str, std.json.Value>()
+    for key in input.keys_view() {
+        if selected.contains(key.split("/")[0]) { output.insert(key.clone(), input.get(key) ?? .Null) }
+    }
+    output
+}
+
+priv fn verify(results: Results, prefix: str) needs { std.sys.Stdio } fails { Invalid } {
+    let errors = false
+    for name in results.data.keys_view() {
+        if (results.data.get(name) ?? .Null).get_view("error") is .Some(e) {
+            std.sys.Stdio.eprintln("$prefix$name: ${e.encode()}")
+            errors = true
+        }
+    }
+    if errors { fail Invalid { message: "failed to collect reference observations" } }
+}
+
+priv fn run(opts: Options, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid } {
+    let baseline = "$dir/../parity_baseline.json"
+    let recording = !opts.record.is_empty()
+    if recording && std.sys.Fs.exists(opts.record)? {
+        let target = std.sys.Fs.stat(std.sys.Fs.resolve(opts.record)?)?
+        let snapshot = std.sys.Fs.stat(baseline)?
+        if target.dev == snapshot.dev && target.inode == snapshot.inode {
+            fail Invalid { message: "the checked-in release snapshot is immutable, choose another --record path" }
+        }
+    }
+    let cases = std.json.decode<Cases>(std.sys.Fs.read_text("$dir/cases.json")?)?
+    let files = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$dir/files.json")?)?
+    let live = !opts.reference.is_empty()
+    let reference = if live { program(opts.reference, opts.reference_version, true)? }
+        else { Program { binary: "", version: "", release: false } }
+    let candidate = program(opts.candidate, opts.candidate_version, if live { reference.release } else { opts.strict || recording })?
+    let extended = !(opts.strict || recording || candidate.release)
+    let selected = opts.only.clone()
+    if selected.len() == 0 {
+        let _ = selected.insert("cli")
+        for group in cases.groups.keys_view() { let _ = selected.insert(group.clone()) }
+        if extended { for group in cases.extra.keys_view() { let _ = selected.insert(group.clone()) } }
+    }
+    for group in selected.items_view() {
+        if group == "cli" || cases.groups.contains(group) { continue }
+        if !cases.extra.contains(group) { fail Invalid { message: "unknown group $group" } }
+        if !extended { fail Invalid { message: "supplemental checks are unavailable for release comparisons" } }
+    }
+    let expected = Results {}
+    if live {
+        expected = observe(reference, opts.scratch, files, cases, selected, false)?
+        verify(expected, "Reference ")?
+    } else if !recording {
+        expected.data = load(if opts.baseline.is_empty() { baseline } else { opts.baseline }, selected)?
+    }
+    let corrections = Map.new<str, std.json.Value>()
+    if extended {
+        let release = load(baseline, selected)?
+        corrections = load("$dir/corrections.json", selected)?
+        for name in corrections.keys_view() {
+            if !expected.data.contains(name) || !same(expected.data.get(name) ?? .Null, release.get(name) ?? .Null) {
+                fail Invalid { message: "Reference $name differs from the release snapshot, cannot apply correction" }
+            }
+            expected.data.insert(name.clone(), corrections.get(name) ?? .Null)
+        }
+        let extra = load("$dir/supplemental.json", selected)?
+        for name in extra.keys_view() { expected.data.insert(name.clone(), extra.get(name) ?? .Null) }
+    }
+    let actual = observe(candidate, opts.scratch, files, cases, selected, extended)?
+    if recording {
+        verify(actual, "")?
+        let style = actual.data.get("default/style") ?? .Null
+        let html = std.text.from_utf8(actual.raw.get("default/html/body") ?? []) ?? ""
+        if (style.get("status") ?? .Null).as_u64() != .Some(200) || !html.contains("github.com/patrickdappollonio/http-server {build-version}\">") {
+            fail Invalid { message: "The reference's asset path or generator metadata uses a different version label" }
+        }
+        std.sys.Fs.write_atomic(opts.record, "${std.json.encode_pretty(actual.data)}\n")?
+        std.sys.Stdio.write_out("Recorded ${actual.data.len()} checks in ${opts.record}\n")?
+        return 0
+    }
+    compare(expected, actual, corrections)?
+}
+
+priv fn fixture_dir(executable: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(executable) ?? "."
+    if std.sys.Fs.exists("$dir/cases.json")? { return dir }
+    if std.sys.Fs.exists("tests/parity/cases.json")? { "tests/parity" } else { "." }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let opts = parse(args)?
+            if opts.help {
+                std.sys.Stdio.write_out("Check release behavior and intentional fixes.\nUsage: parity candidate [reference] [--candidate-version VERSION] [--reference-version VERSION] [--baseline PATH] [--record PATH] [--scratch DIR] [--strict-release] [--only GROUP]...\n")?
+                return 0
+            }
+            run(opts, fixture_dir(std.sys.Process.self_path() ?? "")?)?
+        } catch {
+            Invalid { message } => { std.sys.Stdio.eprintln(message); 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 2 },
+            std.Malformed {} => { std.sys.Stdio.eprintln("invalid UTF-8"); 2 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid parity JSON"); 2 },
+        }
+    }
+}
