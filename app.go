@@ -220,6 +220,9 @@ var bindingAliases = map[string][]string{
 // quotes the offending text after it, so only the first match is used.
 var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 
+// reYAMLRepeated finds the line of a name the parser met for the second time.
+var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
+
 // readSettingsFile loads the settings file from the working directory
 // into v and returns its absolute path and its contents, or an empty path if
 // there is no settings file. A file that exists but cannot be used is an
@@ -300,9 +303,17 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 	}
 }
 
-// invalidYAML describes a parse error of the settings file by its line alone.
+// invalidYAML describes a parse error of the settings file without quoting it.
 // The YAML library can give a line far from the mistake, before or after it.
 func invalidYAML(path string, err error) error {
+	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
+		return fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %s: keep only one", path, m[1])
+	}
+
+	if strings.HasPrefix(err.Error(), "yaml: unknown anchor ") {
+		return fmt.Errorf("unable to parse settings file %q: it uses a YAML alias that is not defined: a value that starts with \"*\" needs quotes around it", path)
+	}
+
 	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
 		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %s, which may not be the line with the mistake", path, m[1])
 	}
