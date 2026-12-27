@@ -19,12 +19,14 @@ import (
 )
 
 type workflow struct {
-	Jobs map[string]job `yaml:"jobs"`
+	Permissions any            `yaml:"permissions"`
+	Jobs        map[string]job `yaml:"jobs"`
 }
 
 type job struct {
-	If    string `yaml:"if"`
-	Steps []step `yaml:"steps"`
+	If          string `yaml:"if"`
+	Permissions any    `yaml:"permissions"`
+	Steps       []step `yaml:"steps"`
 }
 
 type step struct {
@@ -255,6 +257,26 @@ func TestOnlyTheOwnerReleases(t *testing.T) {
 					t.Errorf("job %q with actor %q and triggering actor %q runs = %t, want %t", name, tt.actor, tt.triggering, got, tt.want)
 				}
 			})
+		}
+	}
+}
+
+func TestTestJobsCannotPublish(t *testing.T) {
+	for _, path := range []string{".github/workflows/testing-commit.yaml", ".github/workflows/testing-pull-request.yaml"} {
+		var tested workflow
+		readYAML(t, path, &tested)
+
+		for name, j := range tested.Jobs {
+			// A job's own permissions replace the workflow's; with neither, the
+			// repository default applies, which may allow writing.
+			got := j.Permissions
+			if got == nil {
+				got = tested.Permissions
+			}
+
+			if want := map[string]any{"contents": "read"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("%s job %q has permissions %v, want %v", path, name, got, want)
+			}
 		}
 	}
 }
