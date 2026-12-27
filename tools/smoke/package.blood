@@ -1,0 +1,6 @@
+Package {
+    name: "smoke"
+    entry: "smoke.main"
+    toolchain: "0.0.23"
+    ffi: .Some { value: Ffi { symbols: ["LoadLibraryExA", "GetProcAddress", "FreeLibrary", "@indirect"] } }
+}

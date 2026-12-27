@@ -1,0 +1,54 @@
+namespace smoke
+
+test "Windows ARM runner rejects x64 PE" {
+    let binary = std.bytes.Bytes.new()
+    binary.push_str("MZ")
+    for _ in 0..58 { binary.push_byte(0) }
+    binary.push_u32_le(64)
+    binary.push_u32_le(0x4550)
+    binary.push_u16_le(0x8664)
+    assert executable(binary.view_of(), "windows_x86_64")
+    assert !executable(binary.view_of(), "windows_arm64")
+}
+
+test "wrong reported version" {
+    assert version_error("http-server version development\n", "2.10.4").contains("development")
+    assert version_error("http-server version 2.10.4\r\n", "2.10.4").is_empty()
+}
+
+test "Windows listing labels" {
+    assert label("Tokyo Standard Time", "+0900") == "JST"
+    assert label("Afghanistan Standard Time", "+0430") == "+0430"
+    assert label("Marquesas Standard Time", "-0930") == "-0930"
+    assert label("SA Pacific Standard Time", "-0500") == "-05"
+    assert label("Eastern Standard Time", "-0500") == "EST"
+    assert label("Eastern Standard Time", "-0400") == "EDT"
+    assert label("Cen. Australia Standard Time", "+1030") == "ACDT"
+    assert label("Azores Standard Time", "+0000") == "+00"
+    assert label("Tokyo", "+0900") == "+0900"
+    assert label("Custom Standard Time", "-0500") == "-0500"
+    assert label("", "+0000") == "UTC"
+}
+
+test "HTML rejects incorrect Windows listing labels" {
+    let date = std.time.utc(std.time.Timestamp { ns: 1704067200000000000 })
+    for (key, offset, wrong, expected) in [
+        ("Afghanistan Standard Time", "+0430", "BOGUS", "+0430"),
+        ("Tokyo Standard Time", "+0900", "BOGUS", "JST"),
+        ("Tokyo Standard Time", "+0900", "+09", "JST"),
+    ] {
+        let body = "<li data-name=\"probe.txt\"><span class=\"date\">Jan 1, 2024 12:00am $wrong</span></li>"
+        let error = date_error("html", body, "probe.txt", date, key, offset)
+        assert error.contains("12:00am $expected")
+    }
+}
+
+test "local dates include the clock change across midnight and fractional hour offsets" {
+    let instant = std.time.Timestamp { ns: 1704067200000000000 }
+    let date = std.time.at_offset(instant, -34200)
+    let offset = offset_text(-34200)
+    let json = r#"{"files":[{"name":"probe.txt","mod_time":"2023-12-31T14:30:00-09:30"}]}"#
+    assert date_error("json", json, "probe.txt", date, "Marquesas Standard Time", offset).is_empty()
+    let html = "<li data-name=\"probe.txt\"><span class=\"date\">Dec 31, 2023 2:30pm -0930</span></li>"
+    assert date_error("html", html, "probe.txt", date, "Marquesas Standard Time", offset).is_empty()
+}

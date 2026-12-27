@@ -1,0 +1,395 @@
+namespace smoke
+
+priv fn executable(bytes: [u8], target: str) -> bool {
+    let x64 = target.ends_with("_x86_64")
+    if target.starts_with("windows_") {
+        if bytes.len() < 64 || !std.bytes.starts_with(bytes, "MZ") { return false }
+        let pe = std.bytes.load_u32_le(bytes, 60).to_u64()
+        return pe + 6 <= bytes.len() && std.bytes.load_u32_le(bytes, pe) == 0x4550
+            && std.bytes.load_u16_le(bytes, pe + 4) == (if x64 { 0x8664 } else { 0xaa64 })
+    }
+    if target.starts_with("darwin_") {
+        return bytes.len() >= 8 && std.bytes.load_u32_le(bytes, 0) == 0xfeedfacf
+            && std.bytes.load_u32_le(bytes, 4) == (if x64 { 0x1000007 } else { 0x100000c })
+    }
+    bytes.len() >= 20 && std.bytes.load_u32_le(bytes, 0) == 0x464c457f
+        && std.bytes.load_u16_le(bytes, 4) == 0x0102
+        && std.bytes.load_u16_le(bytes, 18) == (if x64 { 62 } else { 183 })
+}
+
+priv fn version_error(output: str, version: str) -> str {
+    let end = output.len()
+    while end > 0 && (output.byte(end - 1) == '\r' || output.byte(end - 1) == '\n') { end -= 1 }
+    let expected = "http-server version $version"
+    if output[0..end] == expected { "" } else { "wanted '$expected', got '$output'" }
+}
+
+priv fn label(key: str, offset: str) -> str {
+    match key {
+        "AUS Central Standard Time" => "ACST",
+        "E. Australia Standard Time" => "AEST",
+        "W. Australia Standard Time" => "AWST",
+        "Namibia Standard Time" | "South Sudan Standard Time" | "Sudan Standard Time" => "CAT",
+        "Canada Central Standard Time" | "Central America Standard Time" | "Central Standard Time (Mexico)" | "China Standard Time" | "Taipei Standard Time" => "CST",
+        "E. Africa Standard Time" => "EAT",
+        "Kaliningrad Standard Time" | "Libya Standard Time" => "EET",
+        "Eastern Standard Time (Mexico)" => "EST",
+        "Greenwich Standard Time" | "Sao Tome Standard Time" => "GMT",
+        "Hawaiian Standard Time" => "HST",
+        "India Standard Time" => "IST",
+        "Tokyo Standard Time" => "JST",
+        "Korea Standard Time" | "North Korea Standard Time" => "KST",
+        "Russian Standard Time" | "Volgograd Standard Time" => "MSK",
+        "Mountain Standard Time (Mexico)" | "US Mountain Standard Time" | "Yukon Standard Time" => "MST",
+        "Pakistan Standard Time" => "PKT",
+        "South Africa Standard Time" => "SAST",
+        "UTC" => "UTC",
+        "W. Central Africa Standard Time" => "WAT",
+        "Cen. Australia Standard Time" => if offset == "+1030" { "ACDT" } else { "ACST" },
+        "AUS Eastern Standard Time" | "Tasmania Standard Time" => if offset == "+1100" { "AEDT" } else { "AEST" },
+        "Alaskan Standard Time" => if offset == "-0800" { "AKDT" } else { "AKST" },
+        "Atlantic Standard Time" => if offset == "-0300" { "ADT" } else { "AST" },
+        "Central Europe Standard Time" | "Central European Standard Time" | "Romance Standard Time" | "W. Europe Standard Time" => if offset == "+0200" { "CEST" } else { "CET" },
+        "Central Standard Time" => if offset == "-0500" { "CDT" } else { "CST" },
+        "Cuba Standard Time" => if offset == "-0400" { "CDT" } else { "CST" },
+        "E. Europe Standard Time" | "Egypt Standard Time" | "FLE Standard Time" | "GTB Standard Time" | "Middle East Standard Time" | "West Bank Standard Time" => if offset == "+0300" { "EEST" } else { "EET" },
+        "Eastern Standard Time" | "Haiti Standard Time" | "Turks And Caicos Standard Time" | "US Eastern Standard Time" => if offset == "-0400" { "EDT" } else { "EST" },
+        "GMT Standard Time" => if offset == "+0100" { "BST" } else { "GMT" },
+        "Aleutian Standard Time" => if offset == "-0900" { "HDT" } else { "HST" },
+        "Israel Standard Time" => if offset == "+0300" { "IDT" } else { "IST" },
+        "Mountain Standard Time" => if offset == "-0600" { "MDT" } else { "MST" },
+        "Newfoundland Standard Time" => if offset == "-0230" { "NDT" } else { "NST" },
+        "New Zealand Standard Time" => if offset == "+1300" { "NZDT" } else { "NZST" },
+        "Pacific Standard Time" | "Pacific Standard Time (Mexico)" => if offset == "-0700" { "PDT" } else { "PST" },
+        "Afghanistan Standard Time"
+        | "Altai Standard Time"
+        | "Arab Standard Time"
+        | "Arabian Standard Time"
+        | "Arabic Standard Time"
+        | "Argentina Standard Time"
+        | "Astrakhan Standard Time"
+        | "Aus Central W. Standard Time"
+        | "Azerbaijan Standard Time"
+        | "Azores Standard Time"
+        | "Bahia Standard Time"
+        | "Bangladesh Standard Time"
+        | "Belarus Standard Time"
+        | "Bougainville Standard Time"
+        | "Cape Verde Standard Time"
+        | "Caucasus Standard Time"
+        | "Central Asia Standard Time"
+        | "Central Brazilian Standard Time"
+        | "Central Pacific Standard Time"
+        | "Chatham Islands Standard Time"
+        | "Dateline Standard Time"
+        | "E. South America Standard Time"
+        | "Easter Island Standard Time"
+        | "Ekaterinburg Standard Time"
+        | "Fiji Standard Time"
+        | "Georgian Standard Time"
+        | "Greenland Standard Time"
+        | "Iran Standard Time"
+        | "Jordan Standard Time"
+        | "Line Islands Standard Time"
+        | "Lord Howe Standard Time"
+        | "Magadan Standard Time"
+        | "Magallanes Standard Time"
+        | "Marquesas Standard Time"
+        | "Mauritius Standard Time"
+        | "Montevideo Standard Time"
+        | "Morocco Standard Time"
+        | "Myanmar Standard Time"
+        | "N. Central Asia Standard Time"
+        | "Nepal Standard Time"
+        | "Norfolk Standard Time"
+        | "North Asia East Standard Time"
+        | "North Asia Standard Time"
+        | "Omsk Standard Time"
+        | "Pacific SA Standard Time"
+        | "Paraguay Standard Time"
+        | "Qyzylorda Standard Time"
+        | "Russia Time Zone 10"
+        | "Russia Time Zone 11"
+        | "Russia Time Zone 3"
+        | "SA Eastern Standard Time"
+        | "SA Pacific Standard Time"
+        | "SA Western Standard Time"
+        | "SE Asia Standard Time"
+        | "Saint Pierre Standard Time"
+        | "Sakhalin Standard Time"
+        | "Samoa Standard Time"
+        | "Saratov Standard Time"
+        | "Singapore Standard Time"
+        | "Sri Lanka Standard Time"
+        | "Syria Standard Time"
+        | "Tocantins Standard Time"
+        | "Tomsk Standard Time"
+        | "Tonga Standard Time"
+        | "Transbaikal Standard Time"
+        | "Turkey Standard Time"
+        | "UTC+12"
+        | "UTC+13"
+        | "UTC-02"
+        | "UTC-08"
+        | "UTC-09"
+        | "UTC-11"
+        | "Ulaanbaatar Standard Time"
+        | "Venezuela Standard Time"
+        | "Vladivostok Standard Time"
+        | "W. Mongolia Standard Time"
+        | "West Asia Standard Time"
+        | "West Pacific Standard Time"
+        | "Yakutsk Standard Time" => {
+            if offset.ends_with("00") { offset[0..3].clone() } else { offset.clone() }
+        },
+        _ => if offset == "+0000" { "UTC" } else { offset.clone() },
+    }
+}
+
+priv fn listing_date(output: str, body: str, name: str) -> str {
+    if output == "json" {
+        let cursor = std.json.Cursor.new(body)
+        cursor.skip_value() ?? return ""
+        if !cursor.at_end() { return "" }
+        let files = std.json.Cursor.new(body).field("files") ?? return ""
+        loop {
+            let .Some(file) = files.next_elem() ?? return "" else { break }
+            if (file.str_or("name", "") ?? "") == name {
+                return file.str_or("mod_time", "") ?? ""
+            }
+        }
+    } else if output == "terminal" {
+        for line in body.lines() {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() == 4 && fields[0] == "FILE" && fields[1] == name { return fields[3].clone() }
+        }
+    } else {
+        for row in body.split("</li>") {
+            if !row.contains("data-name=\"$name\"") { continue }
+            let marker = "<span class=\"date\">"
+            let start = (row.find(marker) ?? return "") + marker.len()
+            let end = row.find_from("</span>", start) ?? return ""
+            return row[start..end].clone()
+        }
+    }
+    ""
+}
+
+priv fn date_error(output: str, body: str, name: str, date: std.time.DateTime, key: str, offset: str) -> str {
+    let expected = if output == "html" {
+        let hour = (date.time.hour + 11) % 12 + 1
+        let am = if date.time.hour < 12 { "am" } else { "pm" }
+        let local = std.time.format_civil(date, "%b ${date.date.day.to_u64()}, %Y $hour:%M$am")
+        "$local ${label(key, offset)}"
+    } else {
+        let suffix = if offset == "+0000" { "Z" } else { "${offset[0..3]}:${offset[3..5]}" }
+        std.time.format_civil(date, "%FT%T$suffix")
+    }
+    let actual = listing_date(output, body, name)
+    if actual == expected { "" } else { "$output $name expected '$expected', got '$actual'" }
+}
+
+priv const PAYLOAD: str = "http-server archive smoke test\n"
+priv const TIMEOUT: u64 = 10_000_000_000
+
+@target(os: "windows")
+priv shareable extern service Windows {
+    fn load(name: std.ffi.CStr, file: u64, flags: u32) -> u64 = "LoadLibraryExA";
+    fn lookup(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn release(module: u64) -> i32 = "FreeLibrary";
+    @indirect fn read_key(address: u64, root: u64, @ptr path: [u16], @ptr name: [u16], flags: u32,
+        kind: u64, @ptr mut result: [u16], @ptr mut size: [u32]) -> i32;
+}
+
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800
+priv const HKEY_LOCAL_MACHINE: u64 = 0xffffffff80000002
+priv const RRF_RT_REG_SZ: u32 = 2
+
+priv fn zone_key() -> str needs { Windows } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return "UTC" }
+    let module = Windows.load(c"advapi32.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if module == 0 { fail std.sys.io(.NotFound, "advapi32.dll") }
+    defer { let _ = Windows.release(module) }
+    let address = Windows.lookup(module, c"RegGetValueW")
+    if address == 0 { fail std.sys.io(.NotFound, "RegGetValueW") }
+    let path = std.sys.utf8_to_utf16_nul(r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation")
+    let name = std.sys.utf8_to_utf16_nul("TimeZoneKeyName")
+    let key: [u16; 128] = [0; 128]
+    let size: [u32; 1] = [256]
+    let code = Windows.read_key(address, HKEY_LOCAL_MACHINE, path, name, RRF_RT_REG_SZ, 0, mut key, mut size)
+    if code != 0 { fail std.sys.io(.Invalid, "TimeZoneKeyName registry error $code") }
+    let end: u64 = 0
+    while end < key.len() && key[end] != 0 { end += 1 }
+    std.sys.utf16_slice_to_utf8(key[0..end]) ?? fail std.sys.io(.Invalid, "Windows time zone key")
+}
+
+priv fn offset_text(seconds: i64) -> str {
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let magnitude = if seconds < 0 { -seconds } else { seconds }
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: magnitude * 1000000000 }), "$sign%H%M")
+}
+
+priv fn host_target() -> str {
+    let system = match std.os.target() {
+        .Windows => "windows",
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Wasm => return "unsupported",
+    }
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "${system}_arm64",
+        .Some(.X86_64) => "${system}_x86_64",
+        .None => "unsupported",
+    }
+}
+
+priv fn port_for(address: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.socket(address.family(), .Stream)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.bind(socket, address)?
+    std.sys.Net.local_port(socket)?
+}
+
+priv fn has_ipv6() -> bool needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    match (try port_for(std.sys.SocketAddr.localhost_v6(0))) {
+        .Ok(_) => true,
+        .Err(error) => {
+            if error.kind is .Other(code) {
+                if code == std.os.EAFNOSUPPORT || code == std.os.EADDRNOTAVAIL || code == std.os.EPROTONOSUPPORT {
+                    std.sys.Stdio.eprintln("IPv6 loopback unavailable: $error")
+                    return false
+                }
+            }
+            fail error
+        },
+    }
+}
+
+priv fn request(address: std.sys.SocketAddr, path: str, seconds: i64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: seconds, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, "GET $path HTTP/1.1\r\nHost: ${address.text()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.set_nonblocking(socket, true)?
+    let bytes = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    loop {
+        if timer.elapsed_ms() >= seconds.to_u64() * 1000 { fail std.sys.io(.TimedOut, path) }
+        match (try std.sys.Net.recv(socket, mut bytes)) {
+            .Ok(n) => if n == 0 { break },
+            .Err(error) => {
+                if !(error.kind is .WouldBlock) { fail error }
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+    }
+    let response = bytes.to_str() ?? fail std.sys.io(.Invalid, path)
+    let end = response.find("\r\n\r\n") ?? fail std.sys.io(.UnexpectedEof, path)
+    if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
+        fail std.sys.io(.Invalid, "${address.text()} $path returned $response")
+    }
+    let body = response[end + 4..response.len()].clone()
+    for line in response[0..end].lines() {
+        if std.text.lower(line).starts_with("content-length:") {
+            let length = std.num.parse_u64(line[15..line.len()].trim()) ?? fail std.sys.io(.Invalid, line)
+            if length != body.len() { fail std.sys.io(.UnexpectedEof, path) }
+        }
+    }
+    body
+}
+
+priv fn probe(mut child: std.sys.IoChild, address: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if child.try_wait()?.is_some() { fail std.sys.io(.UnexpectedEof, "server exited before responding on ${address.text()}") }
+        match (try request(address, "/probe.txt", 1)) {
+            .Ok(body) => {
+                if body != PAYLOAD { fail std.sys.io(.Invalid, "${address.text()} returned '$body'") }
+                std.sys.Stdio.eprintln("HTTP loopback smoke check passed on ${address.text()}")
+                return
+            },
+            .Err(error) => {
+                if error.kind is .Invalid || timer.elapsed_ns() >= TIMEOUT { fail error }
+                std.time.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+priv fn serve(binary: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, Windows }
+    fails { std.sys.IoError } {
+    let root = std.r#test.TempDir.with_prefix("http-server-archive-")?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let site = root.join("site")?
+    std.sys.Fs.make_dir_all(site)?
+    let stamps: Vec<(str, i64)> = [("probe.txt", 1704067200), ("summer.txt", 1719792000), ("historic.txt", 1514808000)]
+    for (name, stamp) in stamps {
+        let path = std.path.join(site, name)
+        std.sys.write_text(path, PAYLOAD)?
+        let time = std.sys.FileTime.At(std.time.Timestamp { ns: stamp * 1000000000 })
+        std.sys.Fs.set_times(path, time, time)?
+    }
+    let port = port_for(std.sys.SocketAddr.localhost(0))?
+    let command = std.sys.command(binary)
+    command.cwd = root.path()
+    command.args = ["-d", "site", "-p", "$port"]
+    let env: Vec<str> = []
+    for key in ["SYSTEMROOT", "WINDIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    if !(std.os.target() is .Windows) { env.push("TZ=UTC") }
+    command.env = .Some(move env)
+    let log = root.join("server.log")?
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    errdefer std.sys.Stdio.eprintln(std.sys.Fs.read_text(log) ?? "could not read server log")
+    let address = std.sys.SocketAddr.localhost(port)
+    probe(mut child, address)?
+    if has_ipv6()? { probe(mut child, std.sys.SocketAddr.localhost_v6(port))? }
+    let key = zone_key()?
+    for output in ["html", "json", "terminal"] {
+        let body = request(address, "/?output=$output", 10)?
+        for (name, stamp) in stamps {
+            let instant = std.time.Timestamp { ns: stamp * 1000000000 }
+            let offset = if std.os.target() is .Windows { std.sys.win_zone_offset(instant)? } else { 0 }
+            let error = date_error(output, body, name, std.time.at_offset(instant, offset), key, offset_text(offset))
+            if !error.is_empty() { fail std.sys.io(.Invalid, error) }
+        }
+    }
+}
+
+priv fn verify(args: Vec<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, Windows }
+    fails { std.sys.IoError } {
+    if args.len() != 3 { fail std.sys.io(.Invalid, "usage: smoke EXECUTABLE TARGET VERSION") }
+    let binary = std.sys.Fs.resolve(args[0])?
+    let target = args[1].clone()
+    let native = host_target()
+    if native == "unsupported" || target != native { fail std.sys.io(.Invalid, "$target archive requires a native runner, found $native") }
+    if !executable(std.sys.Fs.read(binary)?, target) { fail std.sys.io(.Invalid, "$binary does not contain a $target executable") }
+    let command = std.sys.command(binary)
+    command.args = ["--version"]
+    command.timeout_ns = TIMEOUT
+    let result = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => fail std.sys.io(.Invalid, "$binary --version failed: ${output.stderr}"),
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+    let error = version_error(result.stdout, args[2])
+    if !error.is_empty() { fail std.sys.io(.Invalid, error) }
+    serve(binary)?
+    std.sys.Stdio.eprintln("$target archive verified at version ${args[2]}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Windows } {
+            if (try verify(std.os.args())) is .Err(error) {
+                std.sys.Stdio.eprintln("$error")
+                return 1
+            }
+            0
+        }
+    }
+}
