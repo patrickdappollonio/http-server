@@ -1779,7 +1779,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 	}{
 		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
 		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
-		{"an empty second document", "username: bobfake\npassword: hunter2-fake\n---\n"},
+		{"a third document after an empty one", "title: fake\n---\n---\njwt-key: " + settingsJWTKey + "\n"},
 	}
 
 	for _, tt := range documents {
@@ -1918,6 +1918,12 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		}},
 		{"a file with its document marked", settingsRun{Files: map[string]string{
 			file: "# the login\n---\nusername: bobfake\npassword: hunter2-fake\n...\n",
+		}}},
+		{"a file that ends with a document marker", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\n---\n",
+		}}},
+		{"a file followed by several empty documents", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\n---\n# nothing here\n---\n...\n",
 		}}},
 		{"a file with names in capitals", settingsRun{Files: map[string]string{
 			file: "Username: bobfake\nPASSWORD: hunter2-fake\n",
