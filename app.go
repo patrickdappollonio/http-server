@@ -982,15 +982,27 @@ type settingValue struct {
 	found         bool
 }
 
-// lookupSetting finds the value of a flag that was not given in the command
-// line, from the environment first and the settings file after. A blank value counts
-// as not set, except for a secret setting. Errors never include the value.
+// lookupSetting finds the value of a flag not given in the command line: in the
+// environment first and the settings file after. A blank value counts as not set, but
+// for a secret setting when no variable has a value. Errors never include the value.
 func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
+	var blank settingValue
+
 	for _, name := range settingEnvNames(f) {
 		value, present := os.LookupEnv(name)
-		if value != "" || present && slices.Contains(secretSettings, f.Name) {
-			return settingValue{value, "the environment variable " + name, true}, nil
+		setting := settingValue{value, "the environment variable " + name, true}
+
+		if value != "" {
+			return setting, nil
 		}
+
+		if present && !blank.found && slices.Contains(secretSettings, f.Name) {
+			blank = setting
+		}
+	}
+
+	if blank.found {
+		return blank, nil
 	}
 
 	return fileSetting(v, f, contents, settingsFile)
