@@ -970,6 +970,24 @@ func TestRequestLogHidesToken(t *testing.T) {
 			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED-REDACTEDu" -- HTTP/1.1 200 OK`,
 		},
 		{
+			name:        "path that starts with a token but not with a longer one that starts the same",
+			target:      "/" + header + ".pp.ssb/x?token=" + header + ".pp.ss&token=" + header + ".pp.ssa",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDb/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "path that starts with a longer token that starts with a shorter one",
+			target:      "/" + header + ".pp.ssab/x?token=" + header + ".pp.ss&token=" + header + ".pp.ssa",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDb/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token that begins inside another one and ends after it",
+			target:      "/" + paddedHeader + ".pp.ssssu/x?token=" + paddedHeader + ".pp.ss&token=" + header + ".pp.ssss",
+			noJWT:       true,
+			wantRequest: `GET "/REDACTEDu/x?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
 			name:        "two tokens that overlap",
 			target:      "/a.txt?token=" + header + ".pp." + header + "&token=" + header + ".qq.ss&x=1" + header + ".pp." + header + ".qq.ss2",
 			noJWT:       true,
