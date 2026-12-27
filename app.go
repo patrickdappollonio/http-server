@@ -569,6 +569,11 @@ func printableName(name string, known []string) bool {
 		return false
 	}
 
+	// "pass" and "jwt" are what people shorten the secret settings to
+	if len(name) > len("pass") && server.MayHoldSecret(name) && closestSetting(name, known) == "" {
+		return false
+	}
+
 	// Digits mostly come from a value, unless the name is close to a setting that has them
 	const digits = "0123456789"
 	if strings.ContainsAny(name, digits) && !strings.ContainsAny(closestSetting(name, known), digits) {
