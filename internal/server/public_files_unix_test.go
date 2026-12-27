@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -129,4 +130,50 @@ func TestFolderWithoutItsSlashRedirectsOnThisSite(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTextListingsEscapeControlCharacters(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"new\nline.txt":            "page",
+		"\x1b[2Jcolor.txt":         "page",
+		"tab\tdelete\x7f.txt":      "page",
+		"next\u0085line\u009b.txt": "page",
+		"party 🎉.txt":              "page",
+		`back\slash.txt`:           "page",
+		"fol\nder/sub/page.txt":    "page",
+	})
+	names := []string{`new\nline.txt`, `\x1b[2Jcolor.txt`, `tab\tdelete\x7f.txt`, `next\u0085line\u009b.txt`, "party 🎉.txt", `back\slash.txt`}
+
+	// Not every file system takes names that are not valid UTF-8.
+	if err := os.WriteFile(filepath.Join(served, "caf\xe9\x9b.txt"), []byte("latin"), 0o644); err == nil {
+		names = append(names, "caf\xe9\x9b.txt")
+	}
+	addr := startSite(t, &Server{Path: served})
+
+	t.Run("plain list", func(t *testing.T) {
+		lines := strings.Split(get(t, addr, "/?output=plain-list").body, "\n")
+		for _, name := range append(names, `fol\nder/`) {
+			if !slices.Contains(lines, name) {
+				t.Errorf("GET / lists %q, want a line with %q", lines, name)
+			}
+		}
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		body := get(t, addr, "/?output=terminal").body
+		for _, name := range append(names, `fol\nder`) {
+			if !strings.Contains(body, "  "+name+"  ") {
+				t.Errorf("GET / lists %q, want %q in it", body, name)
+			}
+		}
+	})
+
+	t.Run("folder lines of the terminal", func(t *testing.T) {
+		body := get(t, addr, "/fol%0Ader/sub/?output=terminal").body
+		for _, line := range []string{"Current directory: /fol\\nder/sub/\n", "Parent directory: /fol\\nder/\n"} {
+			if !strings.Contains(body, line) {
+				t.Errorf("GET /fol%%0Ader/sub/ lists %q, want the line %q", body, line)
+			}
+		}
+	})
 }
