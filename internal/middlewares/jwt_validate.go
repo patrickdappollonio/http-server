@@ -28,8 +28,13 @@ func signMethod(signingKey []byte) func(*jwt.Token) (interface{}, error) {
 // TokenParam is the query parameter a request can carry its JWT token in.
 const TokenParam = "token"
 
+// lineBreaks removes the characters that base64 decoding skips: a token can be
+// accepted with some of them in its signature.
+var lineBreaks = strings.NewReplacer("\r", "", "\n", "")
+
 // RequestTokens returns every JWT token r carries: the values with the shape
-// of a signed token in its Authorization header and in its token parameters.
+// of a signed token in its Authorization header and in its token parameters,
+// each as it was sent and without line breaks.
 func RequestTokens(r *http.Request) *Tokens {
 	candidates := []string{authorizationToken(r)}
 
@@ -47,8 +52,13 @@ func RequestTokens(r *http.Request) *Tokens {
 
 	tokens := &Tokens{}
 	for _, token := range candidates {
-		if token = strings.TrimSpace(token); hasTokenShape(token) {
-			tokens.values = append(tokens.values, token)
+		if token = strings.TrimSpace(token); !hasTokenShape(token) {
+			continue
+		}
+
+		tokens.values = append(tokens.values, token)
+		if whole := lineBreaks.Replace(token); whole != token {
+			tokens.values = append(tokens.values, whole)
 		}
 	}
 
