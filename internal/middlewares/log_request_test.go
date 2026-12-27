@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,45 @@ func TestLogRequestLine(t *testing.T) {
 
 			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.want {
 				t.Errorf("request line = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoggingLongTokensUsesLittleMemory(t *testing.T) {
+	// The URLs are about as long as the server takes them, so a few visitors
+	// at once can ask for this memory many times over.
+	const signedStart = "eyJhbGciOiJIUzI1NiJ9.e30." // {"alg":"HS256"} and {}
+	long, half := signedStart+strings.Repeat("abcd", 1<<18), signedStart+strings.Repeat("abcd", 1<<17)
+
+	tests := []struct {
+		name       string
+		target     string
+		want       string
+		wantAtMost uint64 // MiB
+	}{
+		{name: "token in the token parameter", target: "/a?token=" + long, want: `GET "/a?token=REDACTED" -- 200`, wantAtMost: 50},
+		{name: "token in the token parameter and in the path", target: "/" + half + "/a?token=" + half, want: `GET "/REDACTED/a?token=REDACTED" -- 200`, wantAtMost: 35},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			handler := LogRequest(&out, `{http_method} "{url}" -- {status_code}`, "token")(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}),
+			)
+			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			runtime.ReadMemStats(&after)
+
+			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.want {
+				t.Errorf("request line = %.200q, want %q", got, tt.want)
+			}
+			if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > tt.wantAtMost {
+				t.Errorf("logging a URL of %d bytes allocated %d MiB, want at most %d MiB", len(tt.target), got, tt.wantAtMost)
 			}
 		})
 	}
