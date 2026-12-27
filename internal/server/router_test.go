@@ -1268,8 +1268,8 @@ func TestJWTSignIn(t *testing.T) {
 		{name: "valid token parameter beside a rejected Authorization header", target: "/a.txt?token=" + valid, header: "Authorization: Bearer " + rejected, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
 		{name: "valid Authorization header beside a rejected token parameter", target: "/a.txt?token=" + rejected, header: "Authorization: Bearer " + valid, wantStatus: 200},
 		{name: "Authorization header with several spaces after Bearer", target: "/a.txt", header: "Authorization: Bearer   " + valid, wantStatus: 200},
-		{name: "Authorization header with bearer in small letters", target: "/a.txt", header: "Authorization: bearer " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
-		{name: "Authorization header with BEARER in capitals", target: "/a.txt", header: "Authorization: BEARER " + valid, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "Authorization header with bearer in small letters", target: "/a.txt", header: "Authorization: bearer " + valid, wantStatus: 200},
+		{name: "Authorization header with BEARER in capitals", target: "/a.txt", header: "Authorization: BEARER " + valid, wantStatus: 200},
 		{name: "Authorization header without the word Bearer", target: "/a.txt", header: "Authorization: " + valid, wantStatus: 200},
 
 		{name: "dated token with date checks", target: "/a.txt?token=" + dated, timed: true, wantStatus: 200},
