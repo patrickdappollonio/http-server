@@ -1,0 +1,252 @@
+namespace release
+
+test "versions compare numerically and follow SemVer precedence" {
+    let ordered = ["2.9.1", "2.10.0-rc.2", "2.10.0-rc.10", "2.10.0", "3.0.0"]
+    for i in 0..ordered.len() {
+        for j in 0..i {
+            assert compare_versions(version(ordered[i])?, version(ordered[j])?) == .Greater
+        }
+    }
+    assert compare_versions(version("2.10.0+build.1")?, version("2.10.0")?) == .Equal
+    assert compare_versions(version("2.18446744073709551616.0")?, version("2.18446744073709551615.0")?) == .Greater
+    for bad in ["2.1", "02.1.0", "2.1.0-01", "2.1.0+", "2.1.0-rc..2"] {
+        assert (try version(bad)).is_err()
+    }
+}
+
+test "release verification detects a missing or changed archive" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let names: Vec<str> = ["http-server_example.zip"]
+        let line = "0eb3e36bfb24dcd9bb1d1bece1531216b59539a8fde17ee80224af0653c92aa3  http-server_example.zip\n"
+        std.sys.write_text("$root/checksums.txt", line)?
+        let result: Option<()> = try verify_archives(root, names)
+        assert result.is_none()
+        std.sys.write_text("$root/http-server_example.zip", "wrong")?
+        let err = try {
+            verify_archives(root, names)?
+            ""
+        } catch { Invalid { message } => message, e => fail e }
+        assert err.contains("checksum")
+        std.sys.write_text("$root/http-server_example.zip", "archive")?
+        verify_archives(root, names)?
+        for invalid in ["", "$line$line", line.replace("  ", " "), line.replace("example", "other")] {
+            std.sys.write_text("$root/checksums.txt", invalid)?
+            let result: Option<()> = try verify_archives(root, names)
+            assert result.is_none()
+        }
+    }
+}
+
+priv fn fixture(root: str) -> Release needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Invalid } {
+    let helper = std.sys.Env.var("HTTP_SERVER_ARCHIVE") ?? "http-server-archive"
+    std.sys.Fs.make_dir_all("$root/artifacts")?
+    std.sys.Fs.make_dir_all("$root/dist")?
+    std.sys.Fs.make_dir_all("$root/licenses/blood")?
+    for name in ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "licenses/blood/LICENSE",
+                 "licenses/blood/THIRD-PARTY-NOTICES.md", "licenses/blood/UNICODE-LICENSE.txt", "licenses/musl.txt"] {
+        let _ = std.sys.Fs.copy_file("../../$name", "$root/$name")?
+    }
+    for target in targets() {
+        let name = archive_name(target)
+        archive(helper, ["pack", "/bin/true", "$root/artifacts/$name", target.clone(), root.clone()])?
+        let _ = std.sys.Fs.copy_file("$root/artifacts/$name", "$root/dist/$name")?
+    }
+    Release { image: "image", version: "2.10.4", tag: "v2.10.4", staging: "stage", revision: "commit",
+              artifacts: "$root/artifacts", helper, source: "../.." }
+}
+
+priv fn log(root: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$root/log") ?? ""
+}
+
+priv layer Registry(root: str, mode: str): Remote needs { std.sys.Fs } {
+    fn run(args: Vec<str>) -> Reply fails { std.sys.IoError, Invalid } {
+        let previous = log(root)
+        let output = Reply { ok: true, out: "", err: "" }
+        if args[0] == "gh" {
+            assert args.slice(0, 4) == ["gh", "release", args[2].clone(), "v2.10.4"]
+            let action = args[2]
+            if action == "view" {
+                if mode == "new" && !previous.contains("create ") {
+                    return Reply { ok: false, out: "", err: "release not found" }
+                }
+                output.out = if mode == "published" || previous.contains("edit ") { r#"{"isDraft":false}"# } else { r#"{"isDraft":true}"# }
+                return output
+            }
+            std.sys.write_text("$root/log", "$previous$action ")?
+            if action == "download" {
+                assert args[4] == "--dir"
+                let dest = args[5]
+                let src = if mode == "published" { "$root/dist" } else { "$root/artifacts" }
+                for name in names() {
+                    assert args.contains(name)
+                    let _ = std.sys.Fs.copy_file("$src/$name", "$dest/$name")?
+                }
+                if mode == "published" { write_checksums(dest)? }
+                else {
+                    let _ = std.sys.Fs.copy_file("$src/checksums.txt", "$dest/checksums.txt")?
+                    if mode == "broken" { std.sys.write_text("$dest/${names()[0]}", "wrong")? }
+                }
+            }
+            return output
+        }
+        assert args[0] == "docker"
+        if args[1] != "buildx" {
+            let arch = if args[args.len() - 1].contains("amd64") { "amd64" } else { "arm64" }
+            match args[1] {
+                "load" => assert args == ["docker", "load", "-i", "$root/artifacts/image-$arch.tar"],
+                "tag" => assert args == ["docker", "tag", "image:v2.10.4-$arch", "image:stage-$arch"],
+                "push" => assert args == ["docker", "push", "image:stage-$arch"],
+                _ => assert false,
+            }
+            return output
+        }
+        assert args[2] == "imagetools"
+        if args[3] == "create" {
+            if args[6] == "image:stage" { assert args.slice(7, args.len()) == ["image:stage-amd64", "image:stage-arm64"] }
+            assert args[4] == "--prefer-index=false" && args[5] == "-t"
+            let event = if args[6] == "image:stage" { "stage" } else { "${args[6]}=${args[7]}" }
+            std.sys.write_text("$root/log", "$previous$event ")?
+            return output
+        }
+        assert args[3] == "inspect"
+        let reference = args[6]
+        if args[5] == "{{json .Image}}" {
+            let v = if reference.contains(":v2-") { "2.9.0" } else if reference.contains(":latest-") { "3.0.0" } else { "2.10.4" }
+            let rev = if mode == "wrong" && reference.ends_with("arm64") { "old" } else { "commit" }
+            output.out = r#"{"config":{"Labels":{"org.opencontainers.image.version":"VERSION","org.opencontainers.image.revision":"REV"}}}"#.replace("VERSION", v).replace("REV", rev)
+        } else if mode == "conflict" && reference.ends_with("-amd64") {
+            output.out = r#"{"digest":"other"}"#
+        } else if reference.ends_with("-amd64") || reference.ends_with("-arm64")
+            || (mode == "new" && reference == "image:v2.10.4" && !previous.contains("image:v2.10.4=image:stage")) {
+            output = Reply { ok: false, out: "", err: "ERROR: $reference: not found" }
+        } else {
+            output.out = r#"{"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"REF-amd64"},{"platform":{"os":"linux","architecture":"arm64"},"digest":"REF-arm64"}]}"#.replace("REF", reference)
+        }
+        output
+    }
+}
+
+test "each image alias compares against its own current version" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Registry(temp.path(), "alias") } {
+            promote_aliases("image", version("2.10.0")?, "image@sha256:test")?
+            assert log(temp.path()) == "image:v2=image@sha256:test "
+        }
+    }
+}
+
+test "verify draft assets before publishing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let job = fixture(root)?
+        provide { Registry(root, "broken") } {
+            let failure = try {
+                publish_release(job)?
+                ""
+            } catch { Invalid { message } => message, e => fail e }
+            assert failure.contains("checksum")
+            assert log(root) == "upload download "
+        }
+        std.sys.write_text("$root/log", "")?
+        provide { Registry(root, "draft") } {
+            publish_release(job)?
+            assert log(root) == "upload download edit "
+        }
+    }
+}
+
+test "release failure stops promotion and a rerun can finish" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let job = fixture(root)?
+        provide { Registry(root, "wrong") } {
+            assert rejection(job)?.contains("does not match")
+            assert log(root) == "stage "
+        }
+        std.sys.write_text("$root/log", "")?
+        provide { Registry(root, "broken") } {
+            let err = rejection(job)?
+            assert err.contains("checksum")
+            assert log(root) == "stage upload download "
+        }
+        provide { Registry(root, "draft") } {
+            publish(job)?
+            assert log(root) == "stage upload download stage upload download edit image:v2.10.4-amd64=image@image:v2.10.4-amd64 image:v2.10.4-arm64=image@image:v2.10.4-arm64 image:v2=image:v2.10.4 "
+        }
+        std.sys.write_text("$root/log", "")?
+        provide { Registry(root, "new") } {
+            publish(job)?
+            assert log(root).starts_with("stage create upload download edit image:v2.10.4=image:stage ")
+        }
+        std.sys.write_text("$root/log", "")?
+        provide { Registry(root, "conflict") } {
+            assert rejection(job)?.contains("different published image")
+            assert log(root) == "stage upload download edit "
+        }
+    }
+}
+
+test "retry promotes only tested payloads, allowing different archive metadata" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let job = fixture(root)?
+        let cases = ["linux_arm64", "windows_arm64"]
+        for target in cases {
+            let name = archive_name(target)
+            let data = std.sys.Fs.read("$root/dist/$name")?
+            // ZIP creator version and gzip modification time leave member contents unchanged.
+            let offset: u64 = if target.starts_with("windows") {
+                let directory = std.bytes.load_u32_le(data, data.len() - 6).to_u64()
+                directory + 4
+            } else { 4 }
+            data[offset] = data[offset] ^ 1
+            std.sys.Fs.write("$root/dist/$name", data)?
+            assert data != std.sys.Fs.read("$root/artifacts/$name")?
+        }
+        provide { Registry(root, "published") } {
+            publish(job)?
+            assert log(root).starts_with("stage download image:v2.10.4-amd64=")
+            for target in cases {
+                let name = archive_name(target)
+                let path = "$root/dist/$name"
+                for fault in ["executable", "LICENSE", "Invalid archive"] {
+                    std.sys.write_text("$root/log", "")?
+                    if fault == "Invalid archive" { std.sys.write_text(path, "invalid")? }
+                    else {
+                        if fault == "LICENSE" { std.sys.write_text("$root/LICENSE", "changed")? }
+                        let binary = if fault == "executable" { "/bin/false" } else { "/bin/true" }
+                        archive(job.helper, ["pack", binary, path.clone(), target.clone(), root.clone()])?
+                        let _ = std.sys.Fs.copy_file("../../LICENSE", "$root/LICENSE")?
+                    }
+                    let err = rejection(job)?
+                    assert err.contains(fault)
+                    assert log(root) == "stage download "
+                    let _ = std.sys.Fs.copy_file("$root/artifacts/$name", path)?
+                }
+            }
+        }
+    }
+}
+
+priv fn rejection(job: Release) -> str needs { Remote, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    try {
+        publish(job)?
+        ""
+    } catch {
+        Invalid { message } => message,
+        e => fail e,
+    }
+}
