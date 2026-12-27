@@ -9,9 +9,10 @@ GitHub CLI (`gh`) to fetch the pinned Blood mirror unless you have set
 `BLOOD_PKG_OFFICIAL_REPO` to the absolute local path of a trusted mirror.
 
 ```sh
-mirror="$(blood run tools/build/main.blood -- repo)" &&
+BLOOD_PKG_OFFICIAL_REPO="$(blood run tools/build/main.blood -- repo)" &&
+export BLOOD_PKG_OFFICIAL_REPO &&
 cd tests/benchmark &&
-BLOOD_PKG_OFFICIAL_REPO="$mirror" blood pkg fetch
+blood pkg fetch
 blood run --release -- /path/to/candidate /path/to/release/http-server
 blood run --release -- /path/to/release/http-server /path/to/release/http-server
 ```
