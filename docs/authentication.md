@@ -12,19 +12,23 @@ This is the simplest form of authentication. The username and password are sent 
 
 ### JWT authentication
 
-This is a more secure form of authentication. It uses [JSON Web Tokens](https://jwt.io/) to authenticate requests. The JWT token must be provided in the `Authorization` header or via the `token` querystring parameter. If passed via the header, it must be prefixed with `Bearer` followed by a space.
+This is a more secure form of authentication. It uses [JSON Web Tokens](https://jwt.io/) to authenticate requests. The JWT token must be provided in the `Authorization` header or via the `token` querystring parameter. If passed via the header, it must be prefixed with the word `Bearer`, in any letter case, followed by a space.
 
 The way JWT tokens authenticate is, provided you pass the signing key to `http-server`, the server will validate the token's signature and, if the token is signed with the provided key, it will be considered valid. It will be invalid and rejected instead. As long as the signing key is not compromised, the token should be safe.
 
-Additionally, you can require dated tokens by using the `--ensure-unexpired-jwt` flag. A token is then rejected unless it carries the claims `exp` and `iat`, neither of them zero, with `exp` not yet passed and `iat` not in the future. Without the flag, `exp` and `nbf` are checked only when a token carries them. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
+Additionally, you can require dated tokens by using the `--ensure-unexpired-jwt` flag. A token is then rejected unless it carries the claims `exp` and `iat`, neither of them zero, with `exp` not yet passed and `iat` not in the future. Without the flag, `exp` and `nbf` are checked only when a token carries them, and a date of zero counts as no date. Use this to your advantage to create short-lived tokens that expire after a certain amount of time, so if they were to be compromised, they would be useless after they expire.
 
 Finally, if the JWT token contains the claims `iss` (issuer, the issuing entity) and `sub` (subject, the entity the token is about, commonly used to provide a username), they will be printed to the application logs for auditing capabilities. That way, you can track users of your application and who accessed what.
 
 In the request, sign-in and redirection lines of the logs, the value of every `token` querystring parameter is written as `REDACTED`, whatever it holds. A token sent in the `Authorization` header or in a `token` parameter is also written as `REDACTED` wherever else the URL of the request holds a copy of it, including its path and other parameters.
 
-Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token.
+Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token. A value with that shape is also hidden after `token=` in the path of a URL, as in a link whose question mark was sent encoded.
 
 If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
+
+### Authentication and CORS
+
+With `--cors`, a website that has a visitor's token can read the answers of `http-server` by sending the token in the `token` querystring parameter.
 
 ### Caching
 
