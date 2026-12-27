@@ -287,7 +287,7 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 
 	// An empty file has no document to read
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, invalidYAML(path, err)
+		return "", nil, invalidYAML(path, &contents, err)
 	}
 
 	// Only the first document is loaded, so settings in the rest would be ignored
@@ -300,7 +300,7 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 		}
 
 		if err != nil {
-			return "", nil, invalidYAML(path, err)
+			return "", nil, invalidYAML(path, &contents, err)
 		}
 
 		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
@@ -311,9 +311,13 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 
 // invalidYAML describes a parse error of the settings file without quoting it.
 // The YAML library can give a line far from the mistake, before or after it.
-func invalidYAML(path string, err error) error {
+func invalidYAML(path string, contents *yaml.Node, err error) error {
 	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
-		return fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %s: keep only one", path, m[1])
+		if line := repeatedSettingLine(contents); line != "" {
+			return fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %s: keep only one", path, line)
+		}
+
+		return fmt.Errorf("unable to parse settings file %q: a value repeats a name, again on line %s: a setting takes a single value or a list of them, not a mapping", path, m[1])
 	}
 
 	if strings.HasPrefix(err.Error(), "yaml: unknown anchor ") {
@@ -325,6 +329,24 @@ func invalidYAML(path string, err error) error {
 	}
 
 	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+}
+
+// repeatedSettingLine returns the line where the settings file repeats the name of
+// a setting, or an empty string if only the values inside it repeat names.
+func repeatedSettingLine(contents *yaml.Node) string {
+	// Values that stay as nodes are not checked for repeated names
+	var settings map[string]yaml.Node
+
+	err := contents.Decode(&settings)
+	if err == nil {
+		return ""
+	}
+
+	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
+		return m[1]
+	}
+
+	return ""
 }
 
 // withoutPath drops the operation and path a file system error carries,
