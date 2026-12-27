@@ -248,8 +248,8 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 	return location, nil
 }
 
-// openNotFoundPage opens the custom 404 page, with the second look that
-// usePublic gives other files.
+// openNotFoundPage opens the custom 404 page. Any failure gets a second look: a
+// link that changes during the first one can make it fail in several ways.
 func (s *Server) openNotFoundPage() (*os.File, error) {
 	open := func() (*os.File, error) {
 		location, err := s.resolveNotFoundPage()
@@ -260,7 +260,7 @@ func (s *Server) openNotFoundPage() (*os.File, error) {
 	}
 
 	f, err := open()
-	if isMissing(err) {
+	if err != nil {
 		return open()
 	}
 	return f, err
