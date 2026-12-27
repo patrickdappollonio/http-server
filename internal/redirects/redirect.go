@@ -165,16 +165,24 @@ func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
-		if middlewares.IsTokenParam(pair) || tokens.In(pair) {
-			continue
-		}
-		if decoded, err := url.QueryUnescape(pair); err == nil && tokens.In(droppedByBrowsers.Replace(decoded)) {
+		if middlewares.IsTokenParam(pair) || tokens.In(pair) || tokens.In(droppedByBrowsers.Replace(asSent(pair))) {
 			continue
 		}
 		kept = append(kept, pair)
 	}
 
 	return strings.Join(kept, "&")
+}
+
+// asSent returns pair, a part of a raw query, with the text of its key and value
+// that a redirect sends: what does not decode is sent as it is written.
+func asSent(pair string) string {
+	var text strings.Builder
+	for _, param := range parseQueryParamsPreserveOrder(pair) {
+		text.WriteString(param.Key + "=" + param.Value)
+	}
+
+	return text.String()
 }
 
 // parseRedirectRules parses the redirect file content into a slice of RedirectRule structs.
