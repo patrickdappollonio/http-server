@@ -1,11 +1,16 @@
 package scripts_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"text/template"
@@ -18,6 +23,7 @@ type workflow struct {
 }
 
 type job struct {
+	If    string `yaml:"if"`
 	Steps []step `yaml:"steps"`
 }
 
@@ -173,5 +179,82 @@ func TestPublishedImageName(t *testing.T) {
 				t.Errorf("shared tags of %s are copied from %q, want %q", tt.tag, copied, tt.want)
 			}
 		})
+	}
+}
+
+// jobRuns evaluates a job's "if" condition against the github context. GitHub
+// cannot run here; its comparisons and boolean operators parse as Go ones.
+func jobRuns(t *testing.T, condition string, github map[string]string) bool {
+	t.Helper()
+
+	if condition == "" {
+		return true
+	}
+	expr, err := parser.ParseExpr(strings.ReplaceAll(condition, "'", `"`))
+	if err != nil {
+		t.Fatalf("failed to parse condition %q: %v", condition, err)
+	}
+
+	var eval func(ast.Expr) any
+	eval = func(expr ast.Expr) any {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			return eval(e.X)
+		case *ast.BasicLit:
+			if value, err := strconv.Unquote(e.Value); err == nil {
+				return value
+			}
+		case *ast.SelectorExpr:
+			if value, ok := github[types.ExprString(e)]; ok {
+				return value
+			}
+		case *ast.BinaryExpr:
+			switch e.Op {
+			case token.LAND:
+				return eval(e.X) == true && eval(e.Y) == true
+			case token.LOR:
+				return eval(e.X) == true || eval(e.Y) == true
+			case token.EQL:
+				return eval(e.X) == eval(e.Y)
+			case token.NEQ:
+				return eval(e.X) != eval(e.Y)
+			}
+		}
+		t.Fatalf("condition %q holds something this test cannot evaluate: %s", condition, types.ExprString(expr))
+		return nil
+	}
+	return eval(expr) == true
+}
+
+func TestOnlyTheOwnerReleases(t *testing.T) {
+	var release workflow
+	readYAML(t, ".github/workflows/releasing.yaml", &release)
+
+	const owner, other = "patrickdappollonio", "someone-else"
+	tests := []struct {
+		name       string
+		actor      string
+		triggering string
+		want       bool
+	}{
+		{"the owner pushes a tag", owner, owner, true},
+		{"someone else pushes a tag", other, other, false},
+		{"someone else re-runs the owner's release", owner, other, false},
+		{"the owner re-runs someone else's release", other, owner, false},
+	}
+
+	for _, tt := range tests {
+		for name, j := range release.Jobs {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				got := jobRuns(t, j.If, map[string]string{
+					"github.actor":            tt.actor,
+					"github.triggering_actor": tt.triggering,
+				})
+
+				if got != tt.want {
+					t.Errorf("job %q with actor %q and triggering actor %q runs = %t, want %t", name, tt.actor, tt.triggering, got, tt.want)
+				}
+			})
+		}
 	}
 }
