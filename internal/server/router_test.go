@@ -90,6 +90,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
 	first, second := token[:len(token)/2], token[len(token)/2:]
+	broken := first + "%0A" + second
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 
 	// A header that decodes to {"alg":"HS256"}, with a signature no key made.
@@ -546,6 +547,18 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			target:       "/go?next=account&key=" + token + "&token=" + token,
 			wantLocation: "/account?key=",
 		},
+		{
+			name:         "token parameter with a new line, sent again without it under another name, is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?a=1&token=" + broken + "&x=" + token + "&y=" + broken + "&b=2",
+			wantLocation: "https://example.test/x?a=1&b=2",
+		},
+		{
+			name:         "token parameter with a carriage return, captured without it from the path, is dropped",
+			rule:         "/go/:splat https://example.test/:splat temporary",
+			target:       "/go/" + token + "?token=" + first + "%0D" + second,
+			wantLocation: "https://example.test/",
+		},
 	}
 
 	for _, tt := range tests {
@@ -715,6 +728,7 @@ func TestRuleSendingTokenOffSiteStopsStartup(t *testing.T) {
 func TestRedirectLogHidesToken(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
+	broken := token[:len(token)-5] + "%0A" + token[len(token)-5:]
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 	const temporary = " (status: 302)\n"
 
@@ -833,6 +847,12 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			target: "/s/a%3Ftoken=/eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
 			want:   `REDIR "/s/a%3Ftoken=/REDACTED" -> "/files/REDACTED"` + temporary,
 		},
+		{
+			name:   "with a new line, sent again without it under another name",
+			rule:   "/old?! /new temporary",
+			target: "/old?token=" + broken + "&x=" + token + "&y=" + broken,
+			want:   `REDIR "/old?token=REDACTED&x=REDACTED&y=REDACTED" -> "/new?token=REDACTED&x=REDACTED&y=REDACTED"` + temporary,
+		},
 	}
 
 	for _, tt := range tests {
@@ -862,6 +882,7 @@ func TestRequestLogHidesToken(t *testing.T) {
 	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	encoded := percentEncode(token)
 	partlyEncoded := percentEncode(token[:20]) + token[20:]
+	broken := token[:len(token)-5] + "%0A" + token[len(token)-5:]
 	other := logEscapeToken(t, jwt.MapClaims{"sub": "bob"})
 	const passed = `: user: "alice"`
 
@@ -1313,6 +1334,17 @@ func TestRequestLogHidesToken(t *testing.T) {
 			target:      "/a%3Ftoken=" + unsigned + "?x=" + percentEncode(unsigned),
 			noJWT:       true,
 			wantRequest: `GET "/a?token=REDACTED?x=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token parameter with a new line in its signature, copied with and without it",
+			target:      "/docs/" + token + "/a.txt?token=" + broken + "&x=" + token + "&y=" + broken,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?token=REDACTED&x=REDACTED&y=REDACTED" -- HTTP/1.1 200 OK`,
+		},
+		{
+			name:        "token parameter this server refuses with line breaks in every part, copied with and without them",
+			target:      "/a.txt?token=eyJ%0AhbGciOiJIUzI1NiJ9.e%0D30.c2%0D%0Aln&x=" + unsigned + "&y=eyJ%0AhbGciOiJIUzI1NiJ9.e%0D30.c2%0D%0Aln",
+			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED&y=REDACTED" -- HTTP/1.1 401 Unauthorized`,
 		},
 	}
 
