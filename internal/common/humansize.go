@@ -41,7 +41,7 @@ func Humansize(s int64) string {
 
 var (
 	errInvalidSize  = errors.New("must be a whole number, alone or followed by B, K, M or G")
-	errSizeTooLarge = errors.New("too large: the largest size is 8589934591G, or the same in smaller units")
+	errSizeTooLarge = errors.New("too large: the largest size in G that fits is 8589934591G")
 )
 
 // ParseSize converts a size string (e.g., "2M") to its equivalent in bytes.
