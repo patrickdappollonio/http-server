@@ -1721,11 +1721,6 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		line    string
 	}{
 		{
-			name:    "a repeated setting",
-			content: "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
-			line:    "reported line 3",
-		},
-		{
 			name:    "text instead of settings",
 			content: "password hunter2-fake\n",
 			line:    "reported line 1",
@@ -1765,13 +1760,34 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	t.Run("a parse error without a line number quotes nothing", func(t *testing.T) {
-		s := settingsRun{Files: map[string]string{file: "username: bobfake\npassword: *hunter2-fake\n"}}.start(t, bin)
-		out := s.refused(t)
+	// Mistakes the parser describes with text from the file
+	explained := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			"a setting written twice", "username: bobfake\npassword: hunter2-fake\npassword: again-fake\n",
+			[]string{"written more than once", "line 3"},
+		},
+		{
+			"an unknown name written twice", "title: fake\nhunter2-fake: 1\nhunter2-fake: 2\n",
+			[]string{"written more than once", "line 3"},
+		},
+		{
+			"an alias that is not defined", "username: bobfake\npassword: *hunter2-fake\n",
+			[]string{"YAML alias", "not defined", "quotes"},
+		},
+	}
 
-		settingsExpectContains(t, out, file, "YAML")
-		settingsExpectAbsent(t, out, "hunter2-fake", "bobfake")
-	})
+	for _, tt := range explained {
+		t.Run("a file with "+tt.name+" stops startup saying so without quoting it", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, append([]string{file}, tt.want...)...)
+			settingsExpectAbsent(t, out, "hunter2-fake", "bobfake", "again-fake", "may not be the line")
+		})
+	}
 
 	documents := []struct {
 		name    string
