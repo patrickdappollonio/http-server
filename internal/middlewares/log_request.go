@@ -141,7 +141,7 @@ func (t *Tokens) spans(text string) []span {
 	spans := t.find(text)
 	if decoded, positions := decodeFully(text); decoded != text {
 		for _, found := range t.find(decoded) {
-			spans = append(spans, span{positions[found.start], positions[found.end]})
+			spans = append(spans, span{int(positions[found.start]), int(positions[found.end])})
 		}
 	}
 
@@ -185,7 +185,13 @@ func (t *Tokens) childOf(at int32, char byte) int32 {
 }
 
 func (t *Tokens) build() {
-	t.nodes = make([]tokenNode, 1)
+	// Each byte of the tokens adds at most one node to the root.
+	size := 1
+	for _, token := range t.values {
+		size += len(token)
+	}
+
+	t.nodes = make([]tokenNode, 1, size)
 	for _, token := range t.values {
 		at := int32(0)
 		for i := range len(token) {
@@ -255,7 +261,7 @@ func namedTokenSpans(path string) []span {
 		value := tokenCharacters.FindString(decoded[start:])
 		end = start + len(value)
 		if hasTokenShape(value) {
-			spans = append(spans, span{positions[start], positions[end]})
+			spans = append(spans, span{int(positions[start]), int(positions[end])})
 		}
 	}
 }
@@ -266,9 +272,9 @@ type span struct{ start, end int }
 // decodeFully undoes the query encoding of text however many times it was
 // applied. It also returns where in text each decoded byte starts, followed by
 // the length of text.
-func decodeFully(text string) (string, []int) {
+func decodeFully(text string) (string, []int32) {
 	decoded := make([]byte, 0, len(text))
-	positions := make([]int, 0, len(text)+1)
+	positions := make([]int32, 0, len(text)+1)
 
 	for i := range len(text) {
 		c := text[i]
@@ -276,7 +282,7 @@ func decodeFully(text string) (string, []int) {
 			c = ' '
 		}
 		decoded = append(decoded, c)
-		positions = append(positions, i)
+		positions = append(positions, int32(i)) //nolint:gosec // URLs fit in the 1 MiB request header limit
 
 		// A decoded byte can complete another escape sequence.
 		for n := len(decoded) - 3; n >= 0 && decoded[n] == '%'; n = len(decoded) - 3 {
@@ -290,7 +296,7 @@ func decodeFully(text string) (string, []int) {
 		}
 	}
 
-	return string(decoded), append(positions, len(text))
+	return string(decoded), append(positions, int32(len(text))) //nolint:gosec // URLs fit in the 1 MiB request header limit
 }
 
 // LogRequest middleware
