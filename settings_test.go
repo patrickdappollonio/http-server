@@ -89,7 +89,14 @@ func settingsFreePort(t *testing.T) int {
 func (r settingsRun) start(t *testing.T, bin string) *settingsServer {
 	t.Helper()
 
-	dir := t.TempDir()
+	// Messages name this folder, and t.TempDir would put the words of the
+	// test's name in them, such as the setting the test looks for
+	dir, err := os.MkdirTemp("", "run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
 	files := map[string]string{"hello.txt": "hello from the fake site"}
 	for name, content := range r.Files {
 		files[name] = content
