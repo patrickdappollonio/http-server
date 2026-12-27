@@ -1048,6 +1048,39 @@ func TestFileExchangedWhileItOpensIsNotServed(t *testing.T) {
 	}
 }
 
+// The file is exchanged after the server found out where it is and before it
+// opens it, each time the server looks.
+func TestFileExchangedForALinkLeadingOutsideIsLoggedAsSuch(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	page := filepath.Join(served, "page.txt")
+	var logged serverLog
+	s := &Server{Path: served, LogOutput: &logged}
+
+	f, err := usePublic(s, "page.txt", func(root *os.Root, inside string) (*os.File, error) {
+		relink(t, "../outside.txt", served, "page.txt")
+		f, err := root.Open(inside)
+
+		if err := os.Remove(page); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, served, map[string]string{"page.txt": "page"})
+		return f, err
+	})
+	if err == nil {
+		f.Close()
+		t.Fatal("a file exchanged for a link leading outside was opened")
+	}
+	answer := httptest.NewRecorder()
+	s.serveOpenError(err, page, answer, httptest.NewRequest(http.MethodGet, "/page.txt", nil))
+
+	if answer.Code != http.StatusNotFound {
+		t.Errorf("GET /page.txt = %d, want 404", answer.Code)
+	}
+	if warnings := logged.warningsSince(0); len(warnings) != 1 || !strings.Contains(warnings[0], "refused to serve") || !strings.Contains(warnings[0], "outside the served folder") {
+		t.Errorf("GET /page.txt logged the warnings %q, want one that it was refused for leading outside the served folder", warnings)
+	}
+}
+
 func TestLinksLeadingToThemselvesAreNotFound(t *testing.T) {
 	served := newSite(t, map[string]string{"page.txt": "page"})
 	addr := startSite(t, &Server{Path: served})
@@ -1349,6 +1382,7 @@ func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 			"Content-Type":           wantType,
 			"Content-Length":         wantLength,
 			"Content-Range":          "",
+			"Last-Modified":          "Wed, 01 Jan 2025 10:00:00 GMT",
 			"X-Content-Type-Options": "nosniff",
 		} {
 			if value := got.header.Get(name); value != want {
@@ -1363,6 +1397,10 @@ func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 				t.Run(fmt.Sprintf("%s with status %d and etagDisabled=%v", p.name, status.configured, etagDisabled), func(t *testing.T) {
 					served := newSite(t, map[string]string{"page.txt": "page"})
 					writeFiles(t, filepath.Dir(served), map[string]string{p.file: p.content})
+					modified := time.Date(2025, time.January, 1, 10, 0, 0, 0, time.UTC)
+					if err := os.Chtimes(filepath.Join(filepath.Dir(served), p.file), modified, modified); err != nil {
+						t.Fatal(err)
+					}
 					addr := startSite(t, &Server{
 						Path:                     served,
 						CustomNotFoundPage:       filepath.Join(filepath.Dir(served), p.file),

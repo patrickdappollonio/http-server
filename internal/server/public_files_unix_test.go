@@ -64,7 +64,11 @@ func TestNamedPipesAnswerPromptly(t *testing.T) {
 		}
 	})
 
+	earlier := len(logged.String())
 	wantBody(t, addr, "/?output=plain-list", "doc/\nindex/\nreadme/\npage.txt\n")
+	if warnings := logged.warningsSince(earlier); len(warnings) > 0 {
+		t.Errorf("GET / logged the warnings %q, want none about the pipes it leaves out", warnings)
+	}
 }
 
 func TestRulesPipeStopsStartup(t *testing.T) {
