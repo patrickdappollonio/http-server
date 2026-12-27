@@ -17,9 +17,12 @@ test "tar and zip include the exact executable and notice texts" {
         let root = temp.path()
         fixture(root)?
         for target in ["linux_x86_64", "darwin_x86_64", "windows_arm64"] {
-            let dest = "$root/$target"
-            pack("$root/binary", "$root/archive", Source { target: target.clone(), root: root.clone() })?
-            extract("$root/archive", dest, Source { target: target.clone(), root: root.clone() })?
+            let dest = "$root/output/nested/$target"
+            let source = Source { target: target.clone(), root: root.clone() }
+            pack("$root/binary", "$root/archive", source)?
+            extract("$root/archive", dest, source)?
+            let reused: Option<()> = try extract("$root/archive", dest, source)
+            assert reused.is_none()
             let exe = if target.starts_with("windows_") { "http-server.exe" } else { "http-server" }
             assert std.sys.Fs.read_text("$dest/$exe")? == "compiled binary"
             for name in ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/blood/LICENSE",

@@ -36,7 +36,9 @@ priv fn pack(binary: str, output: str, source: Source)
         } else {
             let header = tar.Header.file(name, data.len())
             if name == names[0] {
-                if std.sys.Fs.stat(binary)?.mode & 0o111 == 0 { fail Invalid { message: "$binary is not executable" } }
+                if !(std.os.target() is .Windows) && std.sys.Fs.stat(binary)?.mode & 0o111 == 0 {
+                    fail Invalid { message: "$binary is not executable" }
+                }
                 header.mode = 0o755
             }
             writer.write_entry(header, data, mut out)?
@@ -114,6 +116,8 @@ priv fn extract(archive: str, dest: str, source: Source)
             fail Invalid { message: "contents of ${item.name} differ from the source" }
         }
     }
+    let parent = std.path.parent_in(std.path.host_flavor(), dest) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
     std.sys.Fs.create_dir(dest)?
     std.sys.Fs.make_dir_all("$dest/licenses/blood")?
     for item in members {

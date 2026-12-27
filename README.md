@@ -119,7 +119,7 @@ Flags:
 ### Build and test from source
 
 Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23),
-including its bundled standard library, along with Make, Python 3.9+, and Git.
+including its bundled standard library, along with Make and Git.
 `make build` uses the GitHub CLI (`gh`) to clone the pinned package source when
 `BLOOD_PKG_OFFICIAL_REPO` is unset. To use an existing mirror of the 0.0.23 tag,
 set `BLOOD_PKG_OFFICIAL_REPO` to its path.
@@ -132,7 +132,8 @@ make ci
 
 `make build` fetches packages, generates embedded assets, and writes the
 `http-server` binary. `make test` runs Blood unit tests. `make ci` also checks
-and lints the code, builds the binary, and runs the HTTP and CLI suite.
+and lints the code, tests the build and release tools, builds the binary,
+and runs HTTP and CLI integration checks on Linux.
 Run `./http-server --path /path/to/files` to serve a directory.
 See the [parity test guide](tests/README.md) and the
 [HTTP benchmark guide](tests/BENCHMARK.md).

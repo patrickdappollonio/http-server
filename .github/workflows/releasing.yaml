@@ -43,8 +43,6 @@ jobs:
         run: bash tools/setup-blood.sh
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Test packaging and release checks
-        run: python3 -B -m unittest discover -s tests -p test_packaging.py
       - run: make ci
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,9 +57,9 @@ jobs:
           - { runner: ubuntu-24.04, target: linux_x86_64, arch: amd64 }
           - { runner: ubuntu-24.04-arm, target: linux_arm64, arch: arm64 }
           - { runner: macos-15, target: darwin_arm64 }
-          - { runner: macos-15, target: darwin_x86_64, cross: true }
+          - { runner: macos-15, target: darwin_x86_64, cross: macos-x64 }
           - { runner: windows-2025, target: windows_x86_64 }
-          - { runner: windows-2025, target: windows_arm64, cross: true }
+          - { runner: windows-2025, target: windows_arm64, cross: windows-arm64 }
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.test-app.outputs.version }}
@@ -82,23 +80,47 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-dev
       - name: Build archive
         shell: bash
-        run: |
-          if [[ $RUNNER_OS == Windows ]]; then
-            python -B tools/build.py archive "$TARGET" "$VERSION"
-          else
-            python3 -B tools/build.py archive "$TARGET" "$VERSION"
-          fi
+        run: blood run tools/build/main.blood -- archive "$TARGET" "$VERSION"
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Build archive verification tools
+        shell: bash
+        env:
+          CROSS: ${{ matrix.cross }}
+          BLOOD_CPU: generic
+          MACOSX_DEPLOYMENT_TARGET: '14.4'
+        run: |
+          BLOOD_PKG_OFFICIAL_REPO=$(blood run tools/build/main.blood -- repo)
+          export BLOOD_PKG_OFFICIAL_REPO
+          flags=()
+          if [[ -n $CROSS ]]; then flags+=(--target "$CROSS" --lto full); fi
+          suffix=
+          if [[ $RUNNER_OS == Windows ]]; then suffix=.exe; fi
+          out="$PWD/verification"
+          mkdir "$out"
+          for pkg in tools/build/archive tools/smoke; do
+            (
+              cd "$pkg"
+              if [[ -f package.lock ]]; then blood pkg fetch; fi
+              blood build "${flags[@]}" -o "$out/${pkg##*/}$suffix"
+            )
+          done
+      - uses: actions/upload-artifact@v4
+        if: matrix.cross
+        with:
+          name: verification-${{ matrix.target }}
+          path: verification/
+          if-no-files-found: error
       - name: Smoke-test native archive
         if: ${{ !matrix.cross }}
         shell: bash
-        run: |
-          if [[ $RUNNER_OS == Windows ]]; then
-            python -B -m tools.smoke_archive "dist/http-server_$TARGET.zip" "$TARGET" "$VERSION"
-          else
-            python3 -B -m tools.smoke_archive "dist/http-server_$TARGET.tar.gz" "$TARGET" "$VERSION"
-          fi
+        run: &verify-archive |
+          format=tar.gz
+          suffix=
+          if [[ $RUNNER_OS == Windows ]]; then format=zip; suffix=.exe; fi
+          chmod +x verification/*
+          verification/archive"$suffix" extract "dist/http-server_$TARGET.$format" verified "$TARGET"
+          verification/smoke"$suffix" "verified/http-server$suffix" "$TARGET" "$VERSION"
       - name: Build and smoke-test scratch image
         if: runner.os == 'Linux'
         env:
@@ -106,7 +128,8 @@ jobs:
         run: |
           tar -xzf "dist/http-server_$TARGET.tar.gz" http-server
           file http-server | grep 'statically linked'
-          python3 -B tests/parity.py ./http-server --candidate-version "$VERSION"
+          make parity
+          .build/parity ./http-server --candidate-version "$VERSION"
           repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           docker build --platform "linux/$ARCH" -t "$IMAGE:$TAG-$ARCH" \
             --label "org.opencontainers.image.title=http-server" \
@@ -140,12 +163,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15-intel, target: darwin_x86_64, format: tar.gz }
-          - { runner: windows-11-arm, target: windows_arm64, format: zip }
+          - { runner: macos-15-intel, target: darwin_x86_64 }
+          - { runner: windows-11-arm, target: windows_arm64 }
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
-      FORMAT: ${{ matrix.format }}
       VERSION: ${{ needs.test-app.outputs.version }}
       GIT_CONFIG_COUNT: 1
       GIT_CONFIG_KEY_0: core.autocrlf
@@ -156,14 +178,13 @@ jobs:
         with:
           name: archive-${{ matrix.target }}
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: verification-${{ matrix.target }}
+          path: verification
       - name: Smoke-test native archive
         shell: bash
-        run: |
-          if [[ $RUNNER_OS == Windows ]]; then
-            python -B -m tools.smoke_archive "dist/http-server_$TARGET.$FORMAT" "$TARGET" "$VERSION"
-          else
-            python3 -B -m tools.smoke_archive "dist/http-server_$TARGET.$FORMAT" "$TARGET" "$VERSION"
-          fi
+        run: *verify-archive
 
   release:
     needs: [test-app, archive, cross-archive-smoke]
@@ -185,6 +206,14 @@ jobs:
           pattern: archive-*
           merge-multiple: true
           path: dist
+      - name: Install Blood
+        run: bash tools/setup-blood.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build release tools
+        run: make release-tools
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -192,7 +221,7 @@ jobs:
           password: ${{ github.token }}
       - name: Stage images, verify release assets, and promote image tags
         run: |
-          python3 -B -m tools.release "$IMAGE" "$VERSION" "$TAG" \
+          HTTP_SERVER_ARCHIVE="$PWD/.build/archive" .build/release "$IMAGE" "$VERSION" "$TAG" \
             "staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" dist
         env:
           GH_TOKEN: ${{ github.token }}
