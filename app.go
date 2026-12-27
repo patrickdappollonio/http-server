@@ -345,7 +345,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 		if f.Name == usernameSetting && !usernameVariableSet(f) {
 			// The system can set USERNAME, so it doesn't make up for a mistake in the file
-			if _, _, _, err := fileSetting(v, f, settingsFile); err != nil {
+			if _, err := fileSetting(v, f, settingsFile); err != nil {
 				problems = append(problems, err)
 				return
 			}
@@ -355,18 +355,18 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			}
 		}
 
-		value, source, found, err := lookupSetting(v, f, settingsFile)
+		setting, err := lookupSetting(v, f, settingsFile)
 		if err != nil {
 			problems = append(problems, err)
 			return
 		}
 
-		if !found {
+		if !setting.found {
 			return
 		}
 
-		if err := applySetting(flags, f, value); err != nil {
-			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", value, f.Name, source, err))
+		if err := applySetting(flags, f, setting.value); err != nil {
+			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", setting.value, f.Name, setting.source, err))
 		}
 	})
 
@@ -438,9 +438,9 @@ func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	return problems
 }
 
-// splitFlag returns the flag that arg starts with, written as "--name" or
-// "-n", and the value joined to it in the same argument, if any.
-func splitFlag(flags *pflag.FlagSet, arg string) (f *pflag.Flag, value string, joined bool) {
+// splitFlag returns the flag that arg starts with, written as "--name" or "-n",
+// the value joined to it in the same argument, and whether there is one.
+func splitFlag(flags *pflag.FlagSet, arg string) (*pflag.Flag, string, bool) {
 	switch {
 	case strings.HasPrefix(arg, "--"):
 		name, after, found := strings.Cut(arg[2:], "=")
@@ -589,7 +589,7 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 		return nil
 	}
 
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
+	if info, err := os.Stat(path); err == nil && info.IsDir() { //nolint:gosec // the path comes from whoever starts the server
 		return nil
 	}
 
@@ -675,9 +675,9 @@ func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) 
 		return password.Value.String() == ""
 	}
 
-	value, _, _, _ := lookupSetting(v, password, settingsFile)
+	setting, _ := lookupSetting(v, password, settingsFile)
 
-	return value == ""
+	return setting.value == ""
 }
 
 // unknownSettings reports the settings in the settings file that do not
@@ -764,6 +764,9 @@ func topLevelEntries(n *yaml.Node) []settingsEntry {
 	case yaml.AliasNode:
 		return topLevelEntries(n.Alias)
 
+	case yaml.ScalarNode:
+		return nil
+
 	case yaml.MappingNode:
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			key, value := n.Content[i], n.Content[i+1]
@@ -839,15 +842,20 @@ func editDistance(a, b string) int {
 	return prev[len(b)]
 }
 
+// settingValue is what was found for a setting. The source says where the value
+// was read from, for error messages.
+type settingValue struct {
+	value, source string
+	found         bool
+}
+
 // lookupSetting finds the value of a flag that was not given in the command
-// line, from the environment first and the settings file after. The source
-// describes where the value was read from, for error messages. Empty
-// environment variables count as not set. The error never includes the
-// value, since the setting can be a secret.
-func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool, err error) {
+// line, from the environment first and the settings file after. Empty environment
+// variables count as not set, and errors never include the value: it can be secret.
+func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
 	for _, name := range settingEnvNames(f) {
 		if value := os.Getenv(name); value != "" {
-			return value, "the environment variable " + name, true, nil
+			return settingValue{value, "the environment variable " + name, true}, nil
 		}
 	}
 
@@ -856,17 +864,17 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, s
 
 // fileSetting finds the value of a flag in the settings file, and returns the
 // same as lookupSetting.
-func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, source string, found bool, err error) {
+func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
 	if !v.IsSet(f.Name) {
-		return "", "", false, nil
+		return settingValue{}, nil
 	}
 
-	source = fmt.Sprintf("the settings file %q", settingsFile)
+	source := fmt.Sprintf("the settings file %q", settingsFile)
 
 	switch raw := v.Get(f.Name).(type) {
 	case []any:
 		if f.Value.Type() != "stringSlice" {
-			return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)
+			return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)
 		}
 
 		// Hand the items over in the comma separated form the flag reads
@@ -874,12 +882,12 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, sou
 		for _, item := range raw {
 			switch item.(type) {
 			case []any, map[string]any:
-				return "", source, true, fmt.Errorf("the %q setting in %s must be a list of single values", f.Name, source)
+				return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a list of single values", f.Name, source)
 			}
 
 			text := fmt.Sprint(item)
 			if item == nil || strings.TrimSpace(text) == "" {
-				return "", source, true, fmt.Errorf("the %q setting in %s has an empty item", f.Name, source)
+				return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s has an empty item", f.Name, source)
 			}
 
 			items = append(items, text)
@@ -891,13 +899,13 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (value, sou
 		_ = w.Write(items) // a strings.Builder never fails
 		w.Flush()
 
-		return strings.TrimSuffix(csvLine.String(), "\n"), source, true, nil
+		return settingValue{strings.TrimSuffix(csvLine.String(), "\n"), source, true}, nil
 
 	case map[string]any:
-		return "", source, true, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
+		return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
 	}
 
-	return v.GetString(f.Name), source, true, nil
+	return settingValue{v.GetString(f.Name), source, true}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
