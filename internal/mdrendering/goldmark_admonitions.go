@@ -3,6 +3,8 @@ package mdrendering
 import (
 	"bytes"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
@@ -188,7 +190,9 @@ func uppercaseFirstCharacter(s string) string {
 		return s
 	}
 
-	return strings.ToUpper(string(s[0])) + s[1:]
+	first, size := utf8.DecodeRuneInString(s)
+
+	return string(unicode.ToTitle(first)) + s[size:]
 }
 
 // ────────────────────────────────────────────────────────────────────────────────
