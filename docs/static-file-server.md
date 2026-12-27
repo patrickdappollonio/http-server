@@ -6,7 +6,7 @@ The core nature of `http-server` is to be a static file server. You can serve an
 * **Links leading outside the served folder.** They are not listed and answer `404 Not Found`. This can't be turned off: to serve such files, copy them into the served folder or mount them there. Links between files in the served folder work, and the served folder itself can be a link.
 * **Named pipes, devices and broken links.** They are not listed and answer `404 Not Found`.
 * **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
-* **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission.
+* **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission. If the served folder itself can't be read, the server stops at startup.
 
 The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file.
 

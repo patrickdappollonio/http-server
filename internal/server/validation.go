@@ -3,6 +3,8 @@ package server
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -134,7 +136,29 @@ func (s *Server) Validate() error {
 		return fmt.Errorf("unable to validate configuration: %w", err)
 	}
 
-	return nil
+	return s.validateServedFolder()
+}
+
+// validateServedFolder checks that the server can read the served folder,
+// which takes more permissions than entering it.
+func (s *Server) validateServedFolder() error {
+	folder, err := os.Open(s.Path)
+	if err == nil {
+		defer folder.Close()
+		_, err = folder.Readdirnames(1)
+	}
+
+	// An empty folder has no first name to read
+	if err == nil || errors.Is(err, io.EOF) {
+		return nil
+	}
+
+	// The error repeats the path, which may hold a secret
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+		err = pathErr.Err
+	}
+
+	return fmt.Errorf("unable to read the served folder %s: %w", shown("path", s.Path), err)
 }
 
 var reIsPathPrefix = regexp.MustCompile(`^/[\w\-\_]+(/[\w\-\_]+)*/$`)
