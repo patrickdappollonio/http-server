@@ -26,7 +26,7 @@ func TestMarkdownHTMLNeedsItsSetting(t *testing.T) {
 		{name: "nothing set"},
 		{name: "the flag", args: []string{"--markdown-allow-html"}, allowed: true},
 		{name: "the environment", env: []string{"MARKDOWN_ALLOW_HTML=true"}, allowed: true},
-		{name: "the prefixed environment", env: []string{"FILE_SERVER_MARKDOWN_ALLOW_HTML=yes"}, allowed: true},
+		{name: "the prefixed environment", env: []string{"FILE_SERVER_MARKDOWN_ALLOW_HTML=1"}, allowed: true},
 		{name: "the settings file", file: "markdown-allow-html: true\n", allowed: true},
 		{name: "the flag turning off the settings file", file: "markdown-allow-html: true\n", args: []string{"--markdown-allow-html=false"}},
 	}
