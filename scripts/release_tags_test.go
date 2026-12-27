@@ -63,6 +63,7 @@ func TestReleaseTags(t *testing.T) {
 		{"maintenance release of an old major", "v1.4.2", []string{"v1.4.1", "v2.0.0"}, []string{"v1"}},
 		{"old release of an old major", "v1.3.0", []string{"v1.4.0", "v2.0.0"}, nil},
 		{"re-run of the newest release", "v2.0.0", []string{"v1.9.0"}, []string{"latest", "v2"}},
+		{"v1 release beside v10", "v1.2.0", []string{"v10.0.0"}, []string{"v1"}},
 		{"pre-release alone", "v3.0.0-rc.1", []string{"v2.0.0"}, nil},
 		{"pre-release of an old major", "v1.5.0-rc.1", []string{"v1.4.0", "v2.0.0"}, nil},
 		{"pre-release tags do not block stable ones", "v2.0.1", []string{"v2.0.0", "v3.0.0-rc.1"}, []string{"latest", "v2"}},
