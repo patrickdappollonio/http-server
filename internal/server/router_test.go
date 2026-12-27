@@ -429,6 +429,36 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			target:       "/go?next=/account&a=1&token=" + token,
 			wantLocation: "/account?a=1&token=" + token,
 		},
+		{
+			name:         "captured value with a backslash after its slash drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/%5Cother.example&key=" + token + "&token=" + token,
+			wantLocation: `/\other.example?key=`,
+		},
+		{
+			name:         "captured value with a tab between two slashes drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/%09/other.example&key=" + token + "&token=" + token,
+			wantLocation: "/\t/other.example?key=",
+		},
+		{
+			name:         "captured value with two slashes drops the token",
+			rule:         "/go?next=:next?! :next temporary",
+			target:       "/go?next=//other.example/x&a=1&token=" + token,
+			wantLocation: "//other.example/x?a=1",
+		},
+		{
+			name:         "two captured values that make two slashes together drop the token",
+			rule:         "/go?a=:a&b=:b&key=:key :a/:b?key=:key temporary",
+			target:       "/go?a=&b=/other.example&key=" + token + "&token=" + token,
+			wantLocation: "//other.example?key=",
+		},
+		{
+			name:         "captured value without a leading slash drops the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=account&key=" + token + "&token=" + token,
+			wantLocation: "/account?key=",
+		},
 	}
 
 	for _, tt := range tests {
