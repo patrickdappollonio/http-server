@@ -398,42 +398,66 @@ func loggingDrain(t *testing.T, pr, pw *os.File) string {
 }
 
 func TestLoggingStopKeepsLinesOfAnsweredRequests(t *testing.T) {
-	pr, pw, fill := loggingFullPipe(t)
-	p := loggingStart(t, pw)
+	bin := loggingBuild(t)
 
-	// Let the program finish logging the readiness checks.
-	time.Sleep(200 * time.Millisecond)
-	fill()
-
-	answered := make(chan int, 1)
-	go func() {
-		status, _ := loggingGet(p.addr, "/_/health?audited=yes", 10*time.Second)
-		answered <- status
-	}()
-
-	// The output is read only after the stop signal, as by a slow collector.
-	time.Sleep(300 * time.Millisecond)
-	p.cmd.Process.Signal(syscall.SIGTERM)
-	time.Sleep(300 * time.Millisecond)
-	output := loggingDrain(t, pr, pw)
-
-	if status := <-answered; status != 200 {
-		t.Fatalf("the request got status %d, want 200", status)
+	// With no request left to wait for, only the last log lines can keep the
+	// program running.
+	tests := []struct {
+		name    string
+		request string
+	}{
+		{name: "with a request waiting for its log line", request: "/_/health?audited=yes"},
+		{name: "with nothing left to answer"},
 	}
 
-	for _, want := range []string{
-		`GET "/_/health?audited=yes"`,
-		"Requesting server to stop. Please wait...",
-		"Server closed. Bye!",
-	} {
-		if got := strings.Count(output, want); got != 1 {
-			t.Errorf("the output has %q %d times, want once", want, got)
-		}
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pr, pw, fill := loggingFullPipe(t)
+			p := loggingStartBuilt(t, bin, pw, &loggingBuffer{})
 
-	<-p.done
-	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
-		t.Errorf("the program ended with code %d, want 0", code)
+			// Let the program finish logging the readiness checks.
+			time.Sleep(200 * time.Millisecond)
+			fill()
+
+			want := []string{
+				"Requesting server to stop. Please wait...",
+				"Server closed. Bye!",
+			}
+
+			answered := make(chan int, 1)
+			if tt.request != "" {
+				want = append(want, `GET "`+tt.request+`"`)
+
+				go func() {
+					status, _ := loggingGet(p.addr, tt.request, 10*time.Second)
+					answered <- status
+				}()
+				time.Sleep(300 * time.Millisecond)
+			}
+
+			// The output is read only after the stop signal, as by a slow collector.
+			if p.loggingStop(time.Second) {
+				t.Errorf("the program ended before anyone read its output")
+			}
+			output := loggingDrain(t, pr, pw)
+
+			if tt.request != "" {
+				if status := <-answered; status != 200 {
+					t.Fatalf("the request got status %d, want 200", status)
+				}
+			}
+
+			for _, line := range want {
+				if got := strings.Count(output, line); got != 1 {
+					t.Errorf("the output has %q %d times, want once", line, got)
+				}
+			}
+
+			<-p.done
+			if code := p.cmd.ProcessState.ExitCode(); code != 0 {
+				t.Errorf("the program ended with code %d, want 0", code)
+			}
+		})
 	}
 }
 
