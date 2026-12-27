@@ -1050,7 +1050,11 @@ func TestLongPathsAndLinkChainsAnswerInTime(t *testing.T) {
 	t.Run("a long address below a file", func(t *testing.T) {
 		served := newSite(t, map[string]string{"page.txt": "page"})
 		addr := startSite(t, &Server{Path: served})
-		wantNotFound(t, addr, "/page.txt"+strings.Repeat("/x", 100_000))
+
+		short := get(t, addr, "/page.txt/x")
+		if long := get(t, addr, "/page.txt"+strings.Repeat("/x", 100_000)); long.status != short.status {
+			t.Errorf("GET of a long address below a file = %d, want %d as for a short one", long.status, short.status)
+		}
 	})
 
 	t.Run("a listing of links that each take a detour to the next", func(t *testing.T) {
