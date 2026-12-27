@@ -51,14 +51,14 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 		// If the path doesn't exist, return the 404 error but also print in the log
 		// of the app the full path to the given location
 		if isMissing(err) {
-			s.printWarningf("attempted to access non-existent path: %s", currentPath)
+			s.printRequestWarningf(r, "attempted to access non-existent path: %s", currentPath)
 			s.serveNotFound(w, r)
 			return
 		}
 
 		// If it's any other kind of error, return the 500 error and log the actual error
 		// to the app log
-		s.printWarningf("unable to stat directory %q: %s", currentPath, err)
+		s.printRequestWarningf(r, "unable to stat directory %q: %s", currentPath, err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to stat directory -- see application logs for more information")
 		return
 	}
@@ -113,13 +113,29 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 		f, err = s.openChecked(os.Stat, os.Open, location)
 	}
 	if err != nil {
-		s.printWarningf("unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
+		s.printRequestWarningf(r, "unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
 		httpErrorf(http.StatusNotFound, w, "404 not found")
 		return
 	}
 	defer f.Close()
 
 	s.serveFile(statusCode, f, s.CustomNotFoundPage, w, r)
+}
+
+// printRequestWarningf prints a warning about r, with the tokens of r hidden in
+// args the way the request line hides them.
+func (s *Server) printRequestWarningf(r *http.Request, format string, args ...any) {
+	tokens := middlewares.RequestTokens(r)
+	for i, arg := range args {
+		switch arg := arg.(type) {
+		case string:
+			args[i] = tokens.HideInPath(arg)
+		case error:
+			args[i] = tokens.HideInPath(arg.Error())
+		}
+	}
+
+	s.printWarningf(format, args...)
 }
 
 // isMissing returns true for errors that visitors see as "not found".
@@ -130,18 +146,18 @@ func isMissing(err error) bool {
 // serveOpenError answers a request for a file that could not be opened.
 func (s *Server) serveOpenError(err error, location string, w http.ResponseWriter, r *http.Request) {
 	if isMissing(err) {
-		s.printWarningf("attempted to access non-existent path: %s", location)
+		s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
 		s.serveNotFound(w, r)
 		return
 	}
 
-	s.printWarningf("unable to open %q: %s", location, err)
+	s.printRequestWarningf(r, "unable to open %q: %s", location, err)
 	httpErrorf(http.StatusInternalServerError, w, "unable to open file -- see application logs for more information")
 }
 
 // serveReadError answers a request for a file that opened but can't be read.
-func (s *Server) serveReadError(err error, location string, w http.ResponseWriter) {
-	s.printWarningf("unable to read %q: %s", location, err)
+func (s *Server) serveReadError(err error, location string, w http.ResponseWriter, r *http.Request) {
+	s.printRequestWarningf(r, "unable to read %q: %s", location, err)
 	http.Error(w, "unable to read file -- see application logs for more information", http.StatusInternalServerError)
 }
 
@@ -149,7 +165,7 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
 	if err := s.renderMarkdownFile(f, &markdownContent); err != nil {
-		s.printWarningf("unable to generate markdown: %s", err)
+		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
 	}
@@ -176,7 +192,7 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 	}
 
 	if err := s.templates.ExecuteTemplate(w, "app.tmpl", content); err != nil {
-		s.printWarningf("unable to render directory listing: %s", err)
+		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
 		return
 	}
@@ -229,13 +245,13 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	if err != nil {
 		// If the directory doesn't exist, render an appropriate message
 		if isMissing(err) {
-			s.printWarningf("attempted to access non-existent path: %s", requestedPath)
+			s.printRequestWarningf(r, "attempted to access non-existent path: %s", requestedPath)
 			httpErrorf(http.StatusNotFound, w, "404 not found")
 			return
 		}
 
 		// Otherwise handle it generically speaking
-		s.printWarningf("unable to open directory %q: %s", requestedPath, err)
+		s.printRequestWarningf(r, "unable to open directory %q: %s", requestedPath, err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to open directory -- see application logs for more information")
 		return
 	}
@@ -246,7 +262,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	list, err := fs.ReadDir(dir.FS(), ".")
 	// Handle error on readdir call
 	if err != nil {
-		s.printWarningf("unable to read directory %q: %s", requestedPath, err)
+		s.printRequestWarningf(r, "unable to read directory %q: %s", requestedPath, err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to read directory -- see application logs for more information")
 		return
 	}
@@ -261,7 +277,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	for _, f := range list {
 		fi, err := dir.Lstat(f.Name())
 		if err != nil {
-			s.printWarningf("unable to stat file %q: %s", f.Name(), err)
+			s.printRequestWarningf(r, "unable to stat file %q: %s", f.Name(), err)
 			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
 			return
 		}
@@ -297,13 +313,13 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		// Render the directory listing
 		if err := renderer.Render(outputFormat, config, w, files); err != nil {
 			if errors.Is(err, renderer.UnsupportedFormatError{}) {
-				s.printWarningf("unsupported output format: %s", err)
+				s.printRequestWarningf(r, "unsupported output format: %s", err)
 				httpErrorf(http.StatusBadRequest, w, "unsupported output format: %q (supported formats: %s)",
 					outputFormat, renderer.GetSupportedFormatsString())
 				return
 			}
 
-			s.printWarningf("error rendering directory listing: %s", err)
+			s.printRequestWarningf(r, "error rendering directory listing: %s", err)
 			httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
 			return
 		}
@@ -313,7 +329,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
 	if err := s.findAndGenerateMarkdown(name, files, &markdownContent); err != nil {
-		s.printWarningf("unable to generate markdown: %s", err)
+		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
 	}
@@ -339,7 +355,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 
 	if err := s.templates.ExecuteTemplate(w, "app.tmpl", content); err != nil {
-		s.printWarningf("unable to render directory listing: %s", err)
+		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
 		return
 	}
@@ -365,7 +381,7 @@ func (s *statusCodeHijacker) WriteHeader(code int) {
 func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
-		s.serveReadError(err, location, w)
+		s.serveReadError(err, location, w, r)
 		return
 	}
 
@@ -377,7 +393,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	var data [512]byte
 	n, err := f.Read(data[:])
 	if err != nil && !errors.Is(err, io.EOF) {
-		s.serveReadError(err, location, w)
+		s.serveReadError(err, location, w, r)
 		return
 	}
 
@@ -418,7 +434,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 
 	// Reset file position to beginning after reading first bytes for content detection
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		s.serveReadError(err, location, w)
+		s.serveReadError(err, location, w, r)
 		return
 	}
 
