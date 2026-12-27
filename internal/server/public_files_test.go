@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const outsideContent = "outside content"
@@ -1279,6 +1281,59 @@ func TestListingLogsOnlyTheEntriesItFailsToLookUp(t *testing.T) {
 	warnings := logged.warningsSince(0)
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "unreachable.txt") || !strings.Contains(warnings[0], "permission denied") {
 		t.Errorf("GET /links/ logged the warnings %q, want one that unreachable.txt was left out because of its permissions", warnings)
+	}
+}
+
+// A request can carry many tokens, and every warning about it hides them all.
+func TestListingOfManyEntriesItFailsToLookUpIsQuickAndLogsOneWarning(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page", "locked/note.txt": "note"})
+	for i := range 200 {
+		link(t, "../page.txt", served, fmt.Sprintf("open/entry%03d.txt", i))
+		link(t, "../locked/note.txt", served, fmt.Sprintf("shut/entry%03d.txt", i))
+	}
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
+	lockFolder(t, filepath.Join(served, "locked"))
+
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "visitor"})
+	var query strings.Builder
+	for i := 0; query.Len() < 900_000; i++ {
+		fmt.Fprintf(&query, "&token=%s%05d", token, i)
+	}
+
+	// quickest returns the shortest of a few tries, which other work on the
+	// machine delays the least.
+	quickest := func(folder string, entries int) time.Duration {
+		shortest := time.Hour
+		for range 3 {
+			start := time.Now()
+			got := get(t, addr, "/"+folder+"/?output=plain-list"+query.String())
+			shortest = min(shortest, time.Since(start))
+
+			if listed := strings.Count(got.body, "\n"); got.status != http.StatusOK || listed != entries {
+				t.Fatalf("GET /%s/ = %d with %d entries, want 200 with %d", folder, got.status, listed, entries)
+			}
+		}
+		return shortest
+	}
+	found := quickest("open", 200)
+	earlier := len(logged.String())
+	failed := quickest("shut", 0)
+
+	if limit := 5*found + 200*time.Millisecond; failed > limit {
+		t.Errorf("GET /shut/ took %v, want %v at most: GET /open/ took %v", failed, limit, found)
+	}
+	warnings := logged.warningsSince(earlier)
+	if len(warnings) != 3 {
+		t.Fatalf("GET /shut/ logged %d warnings in 3 requests, want one for each", len(warnings))
+	}
+	for _, want := range []string{"entry000.txt", "permission denied", "199 more"} {
+		if !strings.Contains(warnings[0], want) {
+			t.Errorf("GET /shut/ logged %q, want it to have %q", warnings[0], want)
+		}
+	}
+	if signature := token[strings.LastIndex(token, ".")+1:]; strings.Contains(logged.String(), signature) {
+		t.Error("the log holds a token of the request")
 	}
 }
 
