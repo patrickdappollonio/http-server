@@ -1983,3 +1983,54 @@ func TestSettingsFileRecordedOnServer(t *testing.T) {
 		}
 	})
 }
+
+func TestServedFolderMustBeReadable(t *testing.T) {
+	bin := settingsBuild(t)
+
+	// The program can enter a folder with this mode but not read it.
+	lock := func(name string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) {
+			location := filepath.Join(dir, name)
+			if err := os.Chmod(location, 0o311); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(location, 0o755) })
+			if _, err := os.ReadDir(location); err == nil {
+				t.Skip("this user can read a folder whatever its mode")
+			}
+		}
+	}
+
+	t.Run("a folder that can only be entered stops startup", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"site/page.txt": "page"},
+			Args:  []string{"--path", "site"},
+			Setup: lock("site"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"site"`, "permission denied")
+	})
+
+	t.Run("a folder whose name may hold a secret is not named", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"password=hunter2-fake/page.txt": "page"},
+			Args:  []string{"--path", "./password=hunter2-fake"},
+			Setup: lock("password=hunter2-fake"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "permission denied")
+		settingsExpectAbsent(t, out, "hunter2-fake")
+	})
+
+	t.Run("an empty folder starts the server", func(t *testing.T) {
+		s := settingsRun{
+			Files: map[string]string{"site/": ""},
+			Args:  []string{"--path", "site"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/?output=plain-list", "", "", ""); got.Status != http.StatusOK || got.Body != "" {
+			t.Errorf("GET / = %d %q, want an empty listing", got.Status, got.Body)
+		}
+	})
+}
