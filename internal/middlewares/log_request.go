@@ -78,7 +78,7 @@ func isInvisible(r rune) bool {
 // memory besides the text and the tokens, which can be as long as a URL.
 type Tokens struct {
 	values []string
-	path   string // of the request
+	path   string // see AlsoFrom
 
 	// The first search sorts values and fills in the rest.
 	indexed     bool
@@ -89,6 +89,13 @@ type Tokens struct {
 // In reports whether text holds one of the tokens, encoded or not.
 func (t *Tokens) In(text string) bool {
 	return len(t.spans(text)) > 0
+}
+
+// AlsoFrom makes t hide the signed tokens after "token=" in path, the one of the
+// request, wherever they appear. It does not change what In finds.
+func (t *Tokens) AlsoFrom(path string) *Tokens {
+	t.path = path
+	return t
 }
 
 // HideIn returns rawURL with the values of its token parameters, and what
@@ -104,8 +111,8 @@ func (t *Tokens) HideIn(rawURL string) string {
 }
 
 // HideInPath returns path with every copy of one of the tokens, and of every
-// signed token after "token=" in it or in the path of the request, encoded or
-// not, replaced by REDACTED.
+// signed token after "token=" in it or in the path given to AlsoFrom, encoded
+// or not, replaced by REDACTED.
 func (t *Tokens) HideInPath(path string) string {
 	named := namedTokens(path)
 	if !strings.Contains(path, t.path) {
@@ -377,8 +384,9 @@ func headerStart(text string) int {
 		// Blank bytes before the object can be part of the token.
 		blank := len(bytes.TrimRight(header[:object], " \t\r\n"))
 		groups := (blank + 2) / 3
-		if 3*groups <= object && namesAlgorithm(header[object:]) {
-			return start + 4*groups
+		start += 4 * groups
+		if 3*groups <= object && hasTokenShape(text[start:]+"..") {
+			return start
 		}
 	}
 
@@ -478,7 +486,7 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			next.ServeHTTP(lrw, r)
 
 			// Log the request after all middlewares have completed
-			tokens := RequestTokens(r)
+			tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
 			urlpath := tokens.HideInPath(r.URL.Path)
 			if querystrings := r.URL.Query(); len(querystrings) > 0 {
 				for _, key := range redactedQuerystringFields {
