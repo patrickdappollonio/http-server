@@ -887,6 +887,40 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// The redirect rules are read from the served folder, and errors about them
+	// name the file only, with the reason, when its folder may hold a secret.
+	rules := []struct {
+		name   string
+		run    settingsRun
+		reason string
+	}{
+		{"a mistake in the redirect rules", settingsRun{
+			Files: map[string]string{"jwt=hunter2-fake/_redirections": "/old\n"},
+		}, "line 1"},
+		{"a redirect rule that sends the token to another site", settingsRun{
+			Env:   []string{"JWT_KEY=" + settingsJWTKey},
+			Files: map[string]string{"jwt=hunter2-fake/_redirections": "/go?token=:t https://example.test/:t temporary\n"},
+		}, "line 1"},
+		{"a folder in place of the redirect rules", settingsRun{
+			Files: map[string]string{"jwt=hunter2-fake/_redirections/": ""},
+		}, "not a regular file"},
+		{"redirect rules that are a link to themselves", settingsRun{
+			Files: map[string]string{"jwt=hunter2-fake/": ""},
+			Setup: settingsLink("_redirections", "jwt=hunter2-fake/_redirections"),
+		}, "symbolic links"},
+	}
+
+	for _, tt := range rules {
+		t.Run(tt.name+" in a folder that may hold a secret stops startup without printing the folder", func(t *testing.T) {
+			tt.run.Args = []string{"--path", "jwt=hunter2-fake"}
+
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "_redirections", "served folder", tt.reason)
+			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
 		s := settingsRun{
 			Files: map[string]string{"title=fake/page.txt": "fake page"},
