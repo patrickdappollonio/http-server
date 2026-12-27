@@ -853,6 +853,12 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			target: "/old?token=" + broken + "&x=" + token + "&y=" + broken,
 			want:   `REDIR "/old?token=REDACTED&x=REDACTED&y=REDACTED" -> "/new?token=REDACTED&x=REDACTED&y=REDACTED"` + temporary,
 		},
+		{
+			name:   "with text around it in one token parameter and alone in another",
+			rule:   "/old?! /new temporary",
+			target: "/old?token=x." + token + ".tail&token=" + token,
+			want:   `REDIR "/old?token=REDACTED&token=REDACTED" -> "/new?token=REDACTED&token=REDACTED"` + temporary,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1345,6 +1351,30 @@ func TestRequestLogHidesToken(t *testing.T) {
 			name:        "token parameter this server refuses with line breaks in every part, copied with and without them",
 			target:      "/a.txt?token=eyJ%0AhbGciOiJIUzI1NiJ9.e%0D30.c2%0D%0Aln&x=" + unsigned + "&y=eyJ%0AhbGciOiJIUzI1NiJ9.e%0D30.c2%0D%0Aln",
 			wantRequest: `GET "/a.txt?token=REDACTED&x=REDACTED&y=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+		},
+		{
+			name:        "token parameter copied under another name and before another token in the path",
+			target:      "/" + token + "/a%3Ftoken=" + unsigned + "?token=" + token + "&x=" + token,
+			noJWT:       true,
+			wantRequest: `GET "/REDACTED/a?token=REDACTED?token=REDACTED&x=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path that starts at the second part of another one",
+			target:      "/a%3Ftoken=" + header + "." + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path before an encoded question mark and the word token shows whole",
+			target:      "/" + header + ".e30.eA/a%253Ftoken=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/eyJhbGciOiJIUzI1NiJ9.e30.eA/a%3Ftoken=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "value in the path whose second part has a length no base64 text has shows whole",
+			target:      "/a%3Ftoken=" + header + ".e30ab.c2ln",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=eyJhbGciOiJIUzI1NiJ9.e30ab.c2ln" -- HTTP/1.1 404 Not Found`,
 		},
 	}
 

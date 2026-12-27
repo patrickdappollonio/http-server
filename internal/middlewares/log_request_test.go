@@ -20,6 +20,10 @@ func TestLogRequestLine(t *testing.T) {
 		return "/" + token(header) + "/a?token=" + token(header)
 	}
 	hidden := `GET "/REDACTED/a?token=REDACTED" -- 200`
+	inPath := func(header string) string {
+		return "/a%3Ftoken=" + token(header)
+	}
+	const hiddenInPath = `GET "/a?token=REDACTED" -- 200`
 	kept := func(header string) string {
 		return `GET "/` + token(header) + `/a?token=REDACTED" -- 200`
 	}
@@ -62,6 +66,13 @@ func TestLogRequestLine(t *testing.T) {
 		{name: "copy kept when the first part is an array", target: copied(`["alg","HS256"]`), want: kept(`["alg","HS256"]`)},
 		{name: "copy kept when the first part is null", target: copied(`null`), want: kept(`null`)},
 		{name: "copy kept when text follows the object", target: copied(`{"alg":"HS256"}x`), want: kept(`{"alg":"HS256"}x`)},
+		{name: "token in the path hidden when a text in its first part holds an opening brace", target: inPath(`{"a":"{","alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden when a text in its first part holds a closing brace", target: inPath(`{"a":"}","alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden when a text in its first part holds a quote", target: inPath(`{"a":"\"","alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden when a text in its first part ends with a backslash", target: inPath(`{"a":"\\","alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden with the spaces its first part starts with", target: inPath(`  {"alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden with the tab and line breaks its first part starts with", target: inPath("\t\r\n" + `{"alg":"HS256"}`), want: hiddenInPath},
+		{name: "token in the path hidden without the letters before the space its first part starts with", target: inPath(`ab {"alg":"HS256"}`), want: `GET "/a?token=YWIgREDACTED" -- 200`},
 	}
 
 	for _, tt := range tests {
