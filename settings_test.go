@@ -1645,10 +1645,9 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		value   string
 		enforce bool
 	}{
-		{"yes", true}, {"YES", true}, {"Yes", true}, {"on", true}, {"ON", true}, {"On", true},
-		{"no", false}, {"NO", false}, {"No", false}, {"off", false}, {"OFF", false}, {"Off", false},
 		{"true", true}, {"True", true}, {"TRUE", true}, {"1", true}, {"t", true},
 		{"false", false}, {"False", false}, {"FALSE", false}, {"0", false}, {"f", false},
+		{"", false}, {"\"\"", false},
 	}
 
 	check := func(t *testing.T, s *settingsServer, enforce bool) {
@@ -1677,11 +1676,25 @@ func settingsValueJourneys(t *testing.T, bin string) {
 
 		t.Run("the word "+tt.value+" in the environment is understood", func(t *testing.T) {
 			s := settingsRun{
-				Env:  []string{"ENSURE_UNEXPIRED_JWT=" + tt.value},
+				Env:  []string{"ENSURE_UNEXPIRED_JWT=" + strings.Trim(tt.value, "\"")},
 				Args: []string{"--jwt-key", settingsJWTKey},
 			}.start(t, bin)
 
 			check(t, s, tt.enforce)
+		})
+	}
+
+	for _, word := range []string{"yes", "YES", "Yes", "no", "NO", "No", "on", "ON", "On", "off", "OFF", "Off"} {
+		t.Run("the word "+word+" for a true or false setting stops startup", func(t *testing.T) {
+			runs := []settingsRun{
+				{Files: map[string]string{file: "gzip: " + word + "\n"}},
+				{Env: []string{"GZIP=" + word}},
+				{Args: []string{"--gzip=" + word}},
+			}
+
+			for _, run := range runs {
+				settingsExpectContains(t, run.start(t, bin).refused(t), "gzip", "must be true or false")
+			}
 		})
 	}
 }
