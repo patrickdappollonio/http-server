@@ -267,7 +267,7 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 
-	var contents, next yaml.Node
+	var contents yaml.Node
 
 	documents := yaml.NewDecoder(bytes.NewReader(data))
 
@@ -281,15 +281,23 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 		return "", nil, invalidYAML(path, err)
 	}
 
-	// Only the first document is loaded, and the rest would be ignored
-	switch err := documents.Decode(&next); {
-	case err == nil:
-		return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
-	case !errors.Is(err, io.EOF):
-		return "", nil, invalidYAML(path, err)
-	}
+	// Only the first document is loaded, so settings in the rest would be ignored
+	for {
+		var next yaml.Node
 
-	return path, &contents, nil
+		err := documents.Decode(&next)
+		if errors.Is(err, io.EOF) {
+			return path, &contents, nil
+		}
+
+		if err != nil {
+			return "", nil, invalidYAML(path, err)
+		}
+
+		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
+			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+		}
+	}
 }
 
 // invalidYAML describes a parse error of the settings file by its line alone.
