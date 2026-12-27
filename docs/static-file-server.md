@@ -8,7 +8,7 @@ The core nature of `http-server` is to be a static file server. You can serve an
 * **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
 * **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission. If the served folder itself can't be read, the server stops at startup.
 
-The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file.
+The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file. It is always sent whole and with the status code set for it, also when a request asks for a part of it or only for a newer version.
 
 The files served are type-hinted and their `Content-Type` header set through this method. File extensions count in any letter case, so `photo.JPG` is served like `photo.jpg`. Every answer carries the header `X-Content-Type-Options: nosniff`, so browsers use that type instead of guessing one: a script or stylesheet only loads in a page if its file has the usual extension. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
 
@@ -19,5 +19,7 @@ A visitor has 10 seconds to send a request, including its body if it has one, an
 ## Logs
 
 `http-server` writes one log line per request, plus warnings and authentication events, to the standard output. Text that comes from a request, such as the URL path, is written with new lines, other control characters, invisible characters (such as those that change the text direction) and invalid bytes shown in escaped form (for example `\n` or `\u202e`), so a request can't add lines of its own to the log.
+
+When `http-server` refuses to serve a file that exists, the visitor only sees `404 Not Found`, and a warning in the log gives the reason, such as a link leading outside the served folder, a private file or a missing permission. A listing that leaves out an entry because it could not be looked up logs a warning too. Links leading outside, private files and the other entries that are never listed are left out without one.
 
 With or without authentication, the value of every `token` querystring parameter is written as `REDACTED`, and so is every signed token anywhere after `token=` in the path, with any letters, digits, `-` and `_` right after it. Every other place in the URL that repeats one of those tokens, or a signed token the request carries, is hidden too: see [JWT authentication](authentication.md#jwt-authentication). Nothing else in a URL is hidden. Warnings about a request hide the same values.
