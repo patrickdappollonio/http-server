@@ -65,6 +65,7 @@ jobs:
           IMAGE: ghcr.io/patrickdappollonio/docker-http-server
           TAG: ${{ github.ref_name }}
         run: |
-          for name in $(scripts/release-tags.sh "$TAG"); do
+          names="$(scripts/release-tags.sh "$TAG")"
+          for name in $names; do
             docker buildx imagetools create --tag "$IMAGE:$name" "$IMAGE:$TAG"
           done

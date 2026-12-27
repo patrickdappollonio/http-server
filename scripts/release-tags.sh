@@ -11,7 +11,9 @@ stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
 [[ $tag =~ $stable ]] || exit 0
 
 major="${tag%%.*}"
-stable_tags="$(git tag --list 'v*' | grep -E "$stable" || true)"
+tags="$(git tag --list 'v*')"
+# grep exits with 1 when nothing matches.
+stable_tags="$(grep -E "$stable" <<<"$tags" || [[ $? == 1 ]])"
 
 # sort -V compares each dot-separated part as a number, so 2.10 > 2.9.
 highest() { sort -V | tail -n 1; }
