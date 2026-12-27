@@ -306,10 +306,10 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?key=",
 		},
 		{
-			name:         "captured value used as the whole destination drops the token even for a path on this site",
+			name:         "captured value used as the whole destination keeps the token for a path on this site",
 			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
 			target:       "/go?next=/account&key=" + token + "&token=" + token,
-			wantLocation: "/account?key=",
+			wantLocation: "/account?key=" + token,
 		},
 		{
 			name:         "captured backslashes stay on the site and keep the token",
