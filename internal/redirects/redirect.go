@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -124,9 +124,11 @@ var droppedByBrowsers = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 // comes from the request: the captured values in params, and rawQuery.
 func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
 	withholdTokens(params, tokens)
-	destination := rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens))
-	if !tokens.In(droppedByBrowsers.Replace(destination)) {
-		return destination
+
+	// Encoding turns a tab that a browser drops into text that it keeps.
+	raw := rule.destinationWith(params, asCaptured, asCaptured)
+	if !tokens.In(droppedByBrowsers.Replace(raw)) {
+		return rule.buildDestination(params, queryWithoutTokens(rawQuery, tokens))
 	}
 
 	// Values that hold no token alone make one side by side.
@@ -151,9 +153,13 @@ func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
-		if !middlewares.IsTokenParam(pair) && !tokens.In(pair) {
-			kept = append(kept, pair)
+		if middlewares.IsTokenParam(pair) || tokens.In(pair) {
+			continue
 		}
+		if decoded, err := url.QueryUnescape(pair); err == nil && tokens.In(droppedByBrowsers.Replace(decoded)) {
+			continue
+		}
+		kept = append(kept, pair)
 	}
 
 	return strings.Join(kept, "&")
@@ -416,34 +422,74 @@ func queryParamsMatch(ruleParams map[string]string, requestQueryParams url.Value
 	return true
 }
 
-// placeholders returns the replacer of the placeholders of params with their
-// values, which reads the text once and leaves what it inserts as it is.
-func placeholders(params map[string]string) *strings.Replacer {
-	// ":id" is also the start of ":idx", and the first match wins.
-	longestFirst := slices.SortedFunc(maps.Keys(params), func(a, b string) int {
-		return cmp.Compare(len(b), len(a))
-	})
+// placeholder is the text that stands for a captured value in a destination.
+type placeholder struct{ text, value string }
 
-	pairs := make([]string, 0, 2*len(params)+2)
-	for _, name := range longestFirst {
-		pairs = append(pairs, ":"+name, params[name])
+// placeholders returns the placeholders of params, longest first, since ":id"
+// is also the start of ":idx".
+func placeholders(params map[string]string) []placeholder {
+	found := make([]placeholder, 0, len(params)+1)
+	for name, value := range params {
+		found = append(found, placeholder{":" + name, value})
 	}
 	if splat, ok := params["splat"]; ok {
-		pairs = append(pairs, "*", splat)
+		found = append(found, placeholder{"*", splat})
 	}
 
-	return strings.NewReplacer(pairs...)
+	slices.SortFunc(found, func(a, b placeholder) int { return cmp.Compare(len(b.text), len(a.text)) })
+	return found
 }
 
+// fillIn replaces the placeholders in text with their values, each passed
+// through encode. It reads text once, so values are never expanded again.
+func fillIn(text string, found []placeholder, encode func(string) string) string {
+	pairs := make([]string, 0, 2*len(found))
+	for _, p := range found {
+		pairs = append(pairs, p.text, encode(p.value))
+	}
+
+	return strings.NewReplacer(pairs...).Replace(text)
+}
+
+// pathEncoder encodes what would end a path or change how it is decoded.
+var pathEncoder = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+
+func asCaptured(value string) string { return value }
+
+// destinationWith returns the rule's destination with the values of params,
+// passed through inPath or inQuery. A value it begins with stays as captured.
+func (rule *RedirectRule) destinationWith(params map[string]string, inPath, inQuery func(string) string) string {
+	found := placeholders(params)
+	path, query, hasQuery := strings.Cut(rule.To, "?")
+
+	destination := ""
+	for _, p := range found {
+		if rest, ok := strings.CutPrefix(path, p.text); ok {
+			destination, path = p.value, rest
+			break
+		}
+	}
+
+	destination += fillIn(path, found, inPath)
+	if hasQuery {
+		destination += "?" + fillIn(query, found, inQuery)
+	}
+
+	return destination
+}
+
+// controlCharacters matches what url.Parse refuses anywhere in a URL.
+var controlCharacters = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+
 func (rule *RedirectRule) buildDestination(params map[string]string, requestRawQuery string) string {
-	destination := placeholders(params).Replace(rule.To)
+	destination := rule.destinationWith(params, pathEncoder.Replace, url.QueryEscape)
 
 	// Replace colon placeholders back to colons
 	destination = strings.ReplaceAll(destination, colonPlaceholder, ":")
 
 	if rule.KeepQueryParams {
 		// Parse the destination URL to extract existing query parameters
-		destURL, err := url.Parse(destination)
+		destURL, err := url.Parse(controlCharacters.ReplaceAllStringFunc(destination, url.PathEscape))
 		if err != nil {
 			// If parsing fails, treat the entire destination as the path
 			destURL = &url.URL{Path: destination}
