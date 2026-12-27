@@ -235,8 +235,7 @@ var mermaidVersionForms = []*regexp.Regexp{
 }
 
 func TestDiagramScriptIsAtLeastTheReleaseWithoutKnownScriptProblems(t *testing.T) {
-	// 11.16.1 is the first Mermaid 11 release with a fix for every published
-	// advisory about diagram text running scripts in the reader's browser.
+	// 11.16.1 is the first 11.x release with a fix for every published advisory.
 	oldest := []int{11, 16, 1}
 
 	files, targets := markdownPages("```mermaid\ngraph TD; A-->B;\n```\n")
