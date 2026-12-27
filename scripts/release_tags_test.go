@@ -37,18 +37,29 @@ func repoWith(t *testing.T, tags ...string) string {
 	return dir
 }
 
+// scriptPath returns the path of release-tags.sh. Go reuses an earlier test
+// result unless a file the test itself looked at, not just bash, has changed.
+func scriptPath(t *testing.T) string {
+	t.Helper()
+
+	path, err := filepath.Abs("release-tags.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
 // moved runs release-tags.sh for tag inside a repository that also holds the
 // existing tags, and returns the shared tags it says to move and the lines it
 // writes to stderr.
 func moved(t *testing.T, tag string, existing ...string) (tags, notes []string) {
 	t.Helper()
 
-	script, err := filepath.Abs("release-tags.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cmd := exec.Command("bash", script, tag)
+	cmd := exec.Command("bash", scriptPath(t), tag)
 	cmd.Dir = repoWith(t, append(existing, tag)...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -128,7 +139,7 @@ func TestReleaseTags(t *testing.T) {
 }
 
 func TestReleaseTagsFailsWhenTagsCannotBeListed(t *testing.T) {
-	cmd := exec.Command("bash", "release-tags.sh", "v1.0.0")
+	cmd := exec.Command("bash", scriptPath(t), "v1.0.0")
 	cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Join(t.TempDir(), "missing"))
 
 	out, err := cmd.Output()
