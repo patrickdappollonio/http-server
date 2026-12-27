@@ -921,6 +921,15 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	t.Run("a mistake in the redirect rules in an ordinary folder shows the path of the file", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"site-fake/_redirections": "/old\n"},
+			Args:  []string{"--path", "site-fake"},
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "site-fake/_redirections", "line 1")
+	})
+
 	t.Run("a folder named like a setting is served", func(t *testing.T) {
 		s := settingsRun{
 			Files: map[string]string{"title=fake/page.txt": "fake page"},
