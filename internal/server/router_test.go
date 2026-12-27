@@ -392,6 +392,25 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			noJWT:        true,
 			wantLocation: "https://example.test/x?t=abc",
 		},
+		{
+			name:         "token with a tab inside the captured path is dropped when the query is kept",
+			rule:         "/go/:splat?! https://example.test/:splat temporary",
+			target:       "/go/" + first + "%09" + second + "?token=" + token,
+			wantLocation: "https://example.test/",
+		},
+		{
+			name:         "token with a tab inside a captured parameter is dropped when the query is kept",
+			rule:         "/go?next=:next?! https://example.test/x?t=:next temporary",
+			target:       "/go?next=" + first + "%09" + second,
+			header:       "Authorization: Bearer " + token,
+			wantLocation: "https://example.test/x?t=",
+		},
+		{
+			name:         "token with a tab sent again under another name is dropped",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&session=" + first + "%09" + second + "&a=1",
+			wantLocation: "https://example.test/x?a=1",
+		},
 	}
 
 	for _, tt := range tests {

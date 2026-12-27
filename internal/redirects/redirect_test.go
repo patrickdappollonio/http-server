@@ -388,6 +388,62 @@ func TestRedirectionEngine(t *testing.T) {
 			expectStatusCode: http.StatusFound,
 			expectLocation:   "/x/3/2/1",
 		},
+		{
+			name:             "captured text with an ampersand stays inside its parameter",
+			rules:            "/s/:q /find?q=:q&safe=1 temporary",
+			visitedPath:      "/s/a%26safe=0",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/find?q=a%26safe%3D0&safe=1",
+		},
+		{
+			name:             "captured text with an ampersand stays inside its parameter, keep query parameters",
+			rules:            "/s/:q?! /find?q=:q&safe=1 temporary",
+			visitedPath:      "/s/a%26safe=0?lang=en",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/find?q=a%26safe%3D0&safe=1&lang=en",
+		},
+		{
+			name:             "captured rest of the path used as a parameter",
+			rules:            "/s/:splat /find?in=:splat temporary",
+			visitedPath:      "/s/a/b%23c",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/find?in=a%2Fb%23c",
+		},
+		{
+			name:             "captured text with a question mark, a hash and a percent sign stays inside the path",
+			rules:            "/s/:name /files/:name/info temporary",
+			visitedPath:      "/s/a%3Fb%23c%25d",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/files/a%3Fb%23c%25d/info",
+		},
+		{
+			name:             "captured rest of the path with a question mark, a hash and a percent sign stays inside the path of an absolute url",
+			rules:            "/s/:splat https://www.example.com/:splat/info temporary",
+			visitedPath:      "/s/a/b%3Fc%23d%25e",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://www.example.com/a/b%3Fc%23d%25e/info",
+		},
+		{
+			name:             "captured text with a question mark, a hash and a percent sign stays inside the path, keep query parameters",
+			rules:            "/s/:name?! /files/:name/info temporary",
+			visitedPath:      "/s/a%3Fb%23c%2541?x=1",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/files/a%3Fb%23c%2541/info?x=1",
+		},
+		{
+			name:             "captured tab stays inside the path of an absolute url, keep query parameters",
+			rules:            "/s/:splat?! https://www.example.com/:splat?a=1 temporary",
+			visitedPath:      "/s/b%09c?x=1",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://www.example.com/b%09c?a=1&x=1",
+		},
+		{
+			name:             "captured url at the start of the destination is kept as it is, and values after it are encoded",
+			rules:            "/go?url=:url&n=:n :url/:n?next=:n temporary",
+			visitedPath:      "/go?url=https%3A%2F%2Fwww.example.com%2F%2561&n=b%3Fc",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://www.example.com/%61/b%3Fc?next=b%3Fc",
+		},
 	}
 
 	for _, tt := range tests {
