@@ -832,13 +832,15 @@ func TestRequestLogHidesToken(t *testing.T) {
 			name:        "token of an Authorization header with bearer in small letters copied into the path and under another name",
 			target:      "/docs/" + token + "/a.txt?session=" + token,
 			header:      "Authorization: bearer " + token,
-			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+			wantPassed:  `JWT auth passed for url "/docs/REDACTED/a.txt"` + passed,
+			wantRequest: `GET "/docs/REDACTED/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token of an Authorization header with BEARER in capitals and several spaces copied under another name",
 			target:      "/a.txt?session=" + encoded,
 			header:      "Authorization: BEARER    " + token,
-			wantRequest: `GET "/a.txt?session=REDACTED" -- HTTP/1.1 401 Unauthorized`,
+			wantPassed:  `JWT auth passed for url "/a.txt"` + passed,
+			wantRequest: `GET "/a.txt?session=REDACTED" -- HTTP/1.1 200 OK`,
 		},
 		{
 			name:        "token of an Authorization header with several spaces after Bearer copied into the path",
