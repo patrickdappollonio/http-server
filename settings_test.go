@@ -1023,26 +1023,103 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		}
 	})
 
-	t.Run("an empty username and password mean no login", func(t *testing.T) {
-		s := settingsRun{
+	// A blank username, password or JWT key is a login that went missing
+	blanks := []struct {
+		name string
+		run  settingsRun
+		want []string
+	}{
+		{"an empty username and password", settingsRun{
 			Args: []string{"--username", "", "--password", ""},
-			Env:  []string{"HTTP_USER=", "HTTP_PASS="},
-		}.start(t, bin)
-		s.serving(t)
+		}, []string{"\"username\"", "\"password\"", "the command line"}},
+		{"an empty username and password in the settings file", settingsRun{
+			Files: map[string]string{file: "username: \"\"\npassword:\n"},
+		}, []string{"\"username\"", "\"password\"", file}},
+		{"an empty username", settingsRun{Args: []string{"--username="}}, []string{"\"username\"", "the command line"}},
+		{"an empty password", settingsRun{Args: []string{"--password="}}, []string{"\"password\"", "the command line"}},
+		{"an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}, []string{"\"jwt-key\"", "the command line"}},
+		{"an empty variable for the username", settingsRun{Env: []string{"HTTP_USER="}}, []string{"\"username\"", "HTTP_USER"}},
+		{"an empty USERNAME", settingsRun{Env: []string{"USERNAME="}}, []string{"\"username\"", "variable USERNAME"}},
+		{"an empty variable for the password", settingsRun{Env: []string{"FILE_SERVER_PASSWORD="}}, []string{"\"password\"", "FILE_SERVER_PASSWORD"}},
+		{"an empty variable for the JWT key", settingsRun{Env: []string{"JWT_KEY="}}, []string{"\"jwt-key\"", "JWT_KEY"}},
+		{"a JWT key without a value in the settings file", settingsRun{Files: map[string]string{file: "jwt-key:\n"}}, []string{"\"jwt-key\"", file}},
+		{"a JWT key in capitals without a value in the settings file", settingsRun{Files: map[string]string{file: "JWT-Key: \"\"\n"}}, []string{"\"jwt-key\"", file}},
+		{"an empty JWT key over a real one", settingsRun{
+			Args: []string{"--jwt-key="},
+			Env:  []string{"JWT_KEY=" + settingsJWTKey},
+		}, []string{"\"jwt-key\"", "the command line"}},
+		{"an empty variable for the JWT key over a real one in the settings file", settingsRun{
+			Env:   []string{"JWT_KEY="},
+			Files: map[string]string{file: "jwt-key: " + settingsJWTKey + "\n"},
+		}, []string{"\"jwt-key\"", "JWT_KEY"}},
+		{"an empty password over a real login", settingsRun{
+			Args: []string{"--password="},
+			Env:  []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+		}, []string{"\"password\"", "the command line"}},
+		{"an empty username next to a password and an empty JWT key", settingsRun{
+			Args: []string{"--username=", "--password=hunter2-fake", "--jwt-key="},
+		}, []string{"\"username\"", "\"jwt-key\"", "the command line"}},
+	}
 
-		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 without a login, got %d", got.Status)
-		}
-	})
+	for _, tt := range blanks {
+		t.Run(tt.name+" stops startup saying where it is", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
 
-	t.Run("an empty username and password in the settings file mean no login", func(t *testing.T) {
-		s := settingsRun{Files: map[string]string{file: "username: \"\"\npassword:\n"}}.start(t, bin)
-		s.serving(t)
+			settingsExpectContains(t, out, append([]string{"empty"}, tt.want...)...)
+			settingsExpectAbsent(t, out, "bobfake", "hunter2-fake", settingsJWTKey)
+		})
+	}
 
-		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 without a login, got %d", got.Status)
-		}
-	})
+	// Another complete login takes the place of a blank one
+	complete := []struct {
+		name string
+		run  settingsRun
+		jwt  bool
+	}{
+		{"an empty username and password next to a JWT key", settingsRun{
+			Args: []string{"--username=", "--password="},
+			Env:  []string{"JWT_KEY=" + settingsJWTKey},
+		}, true},
+		{"an empty variable for the password next to a JWT key", settingsRun{
+			Args: []string{"--jwt-key", settingsJWTKey},
+			Env:  []string{"HTTP_PASS="},
+		}, true},
+		{"a username and password without a value in the settings file next to a JWT key", settingsRun{
+			Files: map[string]string{file: "username:\npassword: \"\"\njwt-key: " + settingsJWTKey + "\n"},
+		}, true},
+		{"USERNAME and an empty password next to a JWT key", settingsRun{
+			Args: []string{"--password=", "--jwt-key", settingsJWTKey},
+			Env:  []string{"USERNAME=ambientfake"},
+		}, true},
+		{"an empty JWT key over a real one next to a username and password", settingsRun{
+			Args: []string{"--jwt-key="},
+			Env:  []string{"JWT_KEY=" + settingsJWTKey, "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+		}, false},
+		{"an empty variable for the JWT key next to a username and password", settingsRun{
+			Args: []string{"--username", "bobfake", "--password", "hunter2-fake"},
+			Env:  []string{"JWT_KEY="},
+		}, false},
+	}
+
+	for _, tt := range complete {
+		t.Run(tt.name+" starts with the complete login", func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusUnauthorized {
+				t.Errorf("expected status 401 without a login, got %d", got.Status)
+			}
+
+			user, pass, token := "bobfake", "hunter2-fake", ""
+			if tt.jwt {
+				user, pass, token = "", "", settingsToken(t)
+			}
+
+			if got := s.get(t, "/hello.txt", user, pass, token); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with the login, got %d", got.Status)
+			}
+		})
+	}
 }
 
 // settingsAmbientJourneys covers the USERNAME environment variable, which
@@ -1050,26 +1127,26 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 func settingsAmbientJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
 
-	t.Run("alone it does not put a login on the site", func(t *testing.T) {
-		s := settingsRun{Env: []string{"USERNAME=ambientfake"}}.start(t, bin)
-		s.serving(t)
+	incomplete := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"alone", settingsRun{}},
+		{"next to an empty password flag", settingsRun{Env: []string{"HTTP_PASS=fakepass"}, Args: []string{"--password", ""}}},
+		{"next to an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}},
+	}
 
-		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 without a login, got %d", got.Status)
-		}
-	})
+	for _, tt := range incomplete {
+		t.Run(tt.name+" it stops startup saying what to do about it", func(t *testing.T) {
+			run := tt.run
+			run.Env = append([]string{"USERNAME=ambientfake"}, run.Env...)
 
-	t.Run("next to an empty password flag it does not put a login on the site", func(t *testing.T) {
-		s := settingsRun{
-			Env:  []string{"USERNAME=ambientfake", "HTTP_PASS=fakepass"},
-			Args: []string{"--password", ""},
-		}.start(t, bin)
-		s.serving(t)
+			out := run.start(t, bin).refused(t)
 
-		if got := s.get(t, "/hello.txt", "", "", ""); got.Status != http.StatusOK {
-			t.Errorf("expected status 200 without a login, got %d", got.Status)
-		}
-	})
+			settingsExpectContains(t, out, "variable USERNAME", "give a password", "clear USERNAME")
+			settingsExpectAbsent(t, out, "ambientfake", "fakepass")
+		})
+	}
 
 	t.Run("next to a JWT key the server starts with JWT", func(t *testing.T) {
 		s := settingsRun{
