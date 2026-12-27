@@ -431,6 +431,24 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?%25zz=" + first + "%09x" + second,
 		},
 		{
+			name:         "badly encoded value with a tab is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&x=%zz" + first + "%09y" + second,
+			wantLocation: "https://example.test/x?x=%25zz" + first + "%2509y" + second,
+		},
+		{
+			name:         "badly encoded name with a tab is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&%zz" + first + "%09y" + second + "=1",
+			wantLocation: "https://example.test/x?%25zz" + first + "%2509y" + second + "=1",
+		},
+		{
+			name:         "value with a tab encoded twice is kept when it holds no token",
+			rule:         "/go?! https://example.test/x temporary",
+			target:       "/go?token=" + token + "&x=" + first + "%2509y" + second,
+			wantLocation: "https://example.test/x?x=" + first + "%2509y" + second,
+		},
+		{
 			name:         "captured path of this site behind a dot segment and a backslash stays on it and keeps the token",
 			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
 			target:       "/go?next=/.%2F%5Cother.example&key=" + token + "&token=" + token,
