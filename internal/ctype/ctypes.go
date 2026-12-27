@@ -1,5 +1,7 @@
 package ctype
 
+import "strings"
+
 var ctypes = []struct {
 	Extension   []string
 	ExactNames  []string
@@ -198,6 +200,8 @@ var ctypes = []struct {
 	{[]string{".wasm"}, nil, "application/wasm"},
 }
 
+// GetContentTypeForFilename returns the content type of a file by its exact
+// name or its extension in any letter case, or an empty string.
 func GetContentTypeForFilename(name string) string {
 	for _, ct := range ctypes {
 		for _, internalName := range ct.ExactNames {
@@ -207,7 +211,7 @@ func GetContentTypeForFilename(name string) string {
 		}
 
 		for _, ext := range ct.Extension {
-			if len(name) >= len(ext) && name[len(name)-len(ext):] == ext {
+			if len(name) >= len(ext) && strings.EqualFold(name[len(name)-len(ext):], ext) {
 				return ct.ContentType
 			}
 		}
