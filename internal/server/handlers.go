@@ -143,6 +143,14 @@ func isMissing(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPublic)
 }
 
+// isUnlisted returns true for errors of what listings leave out by design,
+// unlike a failure to look it up.
+func isUnlisted(err error) bool {
+	return slices.ContainsFunc([]error{fs.ErrNotExist, errOutside, errPrivate, errIrregular, errLoop}, func(target error) bool {
+		return errors.Is(err, target)
+	})
+}
+
 // warnNotFound logs why visitors see location as "not found".
 func (s *Server) warnNotFound(r *http.Request, location string, err error) {
 	if errors.Is(err, errNotPublic) {
@@ -301,6 +309,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		// can open it, which leaves out links leading outside
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
 			if _, err := s.statPublic(filepath.Join(name, fi.Name())); err != nil {
+				if !isUnlisted(err) {
+					s.printRequestWarningf(r, "left %q out of the listing: %s", filepath.Join(requestedPath, fi.Name()), err)
+				}
 				continue
 			}
 		}
