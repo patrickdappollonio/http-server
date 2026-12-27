@@ -48,10 +48,10 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	// Stat the current path
 	info, err := s.statPublic(name)
 	if err != nil {
-		// If the path doesn't exist, return the 404 error but also print in the log
-		// of the app the full path to the given location
+		// If the path doesn't exist or isn't public, return the 404 error but also
+		// print in the log of the app the full path to the given location
 		if isMissing(err) {
-			s.printRequestWarningf(r, "attempted to access non-existent path: %s", currentPath)
+			s.warnNotFound(r, currentPath, err)
 			s.serveNotFound(w, r)
 			return
 		}
@@ -143,10 +143,20 @@ func isMissing(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPublic)
 }
 
+// warnNotFound logs why visitors see location as "not found".
+func (s *Server) warnNotFound(r *http.Request, location string, err error) {
+	if errors.Is(err, errNotPublic) {
+		s.printRequestWarningf(r, "refused to serve %q: %s", location, err)
+		return
+	}
+
+	s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
+}
+
 // serveOpenError answers a request for a file that could not be opened.
 func (s *Server) serveOpenError(err error, location string, w http.ResponseWriter, r *http.Request) {
 	if isMissing(err) {
-		s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
+		s.warnNotFound(r, location, err)
 		s.serveNotFound(w, r)
 		return
 	}
@@ -243,9 +253,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Open the directory path and read all files
 	dir, err := s.openPublicFolder(name)
 	if err != nil {
-		// If the directory doesn't exist, render an appropriate message
+		// If the directory doesn't exist or isn't public, render an appropriate message
 		if isMissing(err) {
-			s.printRequestWarningf(r, "attempted to access non-existent path: %s", requestedPath)
+			s.warnNotFound(r, requestedPath, err)
 			httpErrorf(http.StatusNotFound, w, "404 not found")
 			return
 		}

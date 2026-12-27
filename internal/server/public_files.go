@@ -24,8 +24,15 @@ const (
 // errLoop is returned for paths that go over the limits.
 var errLoop = errors.New("path goes through too many links or folders")
 
-// errNotPublic is returned for files that exist but are not for visitors.
-var errNotPublic = errors.New("file is not public")
+// errNotPublic is returned for files that exist but are not for visitors. The
+// errors that wrap it say why, for the log only.
+var (
+	errNotPublic = errors.New("file is not public")
+	errOutside   = fmt.Errorf("%w: it leads outside the served folder", errNotPublic)
+	errPrivate   = fmt.Errorf("%w: it is a private file", errNotPublic)
+	errFolder    = fmt.Errorf("%w: it is a folder", errNotPublic)
+	errIrregular = fmt.Errorf("%w: it is not a regular file or a folder", errNotPublic)
+)
 
 // localName converts the URL path of a file, without its path prefix, to a name
 // inside the served folder. It returns false for a path no file there can have.
@@ -49,7 +56,8 @@ func localName(urlPath string) (string, bool) {
 }
 
 // resolvePublic returns the served folder and the path inside it that name
-// leads to, both free of links, or errNotPublic if that is outside or hidden.
+// leads to, both free of links, or errNotPublic with the reason if that is
+// outside, hidden, or behind a link that can't be followed.
 func (s *Server) resolvePublic(name string) (string, string, error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
@@ -63,21 +71,30 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	location, err := evalLinks(filepath.Join(root, name))
 	if err != nil {
-		if errors.Is(err, errLoop) || !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
-			// The failure may describe something outside the served folder.
-			return "", "", errNotPublic
+		if errors.Is(err, errLoop) {
+			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
-		return "", "", err
+		if errors.Is(err, fs.ErrNotExist) || !hasLink(root, name) {
+			return "", "", err
+		}
+
+		// Visitors must not learn what a link leads to, so this is a refusal too.
+		if failed, ok := errors.AsType[*fs.PathError](err); ok {
+			if _, inside := fileInPath(root, failed.Path); !inside {
+				return "", "", fmt.Errorf("%w: %w", errOutside, err)
+			}
+		}
+		return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
 	}
 
 	inside, err := filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
-		return "", "", errNotPublic
+		return "", "", errOutside
 	}
 
 	for segment := range strings.SplitSeq(inside, string(filepath.Separator)) {
 		if s.isFiltered(segment) {
-			return "", "", errNotPublic
+			return "", "", errPrivate
 		}
 	}
 
@@ -105,7 +122,7 @@ func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside stri
 
 		result, err := fn(root, inside)
 		if leavesRoot(root, err) {
-			return zero, errNotPublic
+			return zero, errOutside
 		}
 		return result, err
 	}
@@ -178,7 +195,7 @@ func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(s
 func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 	info, err = s.checkPublic(info, err)
 	if err == nil && info.IsDir() {
-		return errNotPublic
+		return errFolder
 	}
 	return err
 }
@@ -191,8 +208,11 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if (!info.IsDir() && !isRegular(info)) || isAnyOf(info, s.privateFiles()) {
-		return nil, errNotPublic
+	if !info.IsDir() && !isRegular(info) {
+		return nil, errIrregular
+	}
+	if isAnyOf(info, s.privateFiles()) {
+		return nil, errPrivate
 	}
 	return info, nil
 }
@@ -211,7 +231,7 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 	}
 
 	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
-		return "", errNotPublic
+		return "", errPrivate
 	}
 
 	if err := s.checkPublicFile(os.Stat(location)); err != nil {
