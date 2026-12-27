@@ -41,13 +41,13 @@ func localName(urlPath string) (string, bool) {
 
 // resolvePublic returns the served folder and the path inside it that name
 // leads to, both free of links, or errNotPublic if that is outside or hidden.
-func (s *Server) resolvePublic(name string) (root, inside string, err error) {
+func (s *Server) resolvePublic(name string) (string, string, error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, err = evalLinks(served)
+	root, err := evalLinks(served)
 	if err != nil {
 		return "", "", err
 	}
@@ -61,7 +61,7 @@ func (s *Server) resolvePublic(name string) (root, inside string, err error) {
 		return "", "", err
 	}
 
-	inside, err = filepath.Rel(root, location)
+	inside, err := filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
 		return "", "", errNotPublic
 	}
@@ -77,6 +77,8 @@ func (s *Server) resolvePublic(name string) (root, inside string, err error) {
 
 // usePublic calls fn with what name leads to, as a path in the served folder
 // that can't leave it. A 404 gets a second look first: links get re-pointed.
+//
+//nolint:ireturn // returns whatever type the caller's function makes
 func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside string) (T, error)) (T, error) {
 	use := func() (T, error) {
 		var zero T
@@ -119,6 +121,8 @@ func leavesRoot(root *os.Root, err error) bool {
 }
 
 // statPublic describes the file or folder that name leads to.
+//
+//nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	return usePublic(s, name, func(root *os.Root, inside string) (os.FileInfo, error) {
 		return s.checkPublic(root.Stat(inside))
@@ -172,6 +176,8 @@ func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 
 // checkPublic takes the result of a stat call and returns errNotPublic if it
 // describes the settings file, the rules file, or neither a file nor a folder.
+//
+//nolint:ireturn // passes on the os.FileInfo of a stat call
 func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
@@ -239,7 +245,7 @@ func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 // hasLink returns true if any segment of name, inside root, is a link.
 func hasLink(root, name string) bool {
 	for ; name != "."; name = filepath.Dir(name) {
-		if info, err := os.Lstat(filepath.Join(root, name)); err == nil && isLink(info) {
+		if info, err := os.Lstat(filepath.Join(root, name)); err == nil && isLink(info) { //nolint:gosec // only looks for links; files are opened through os.Root
 			return true
 		}
 	}
@@ -273,7 +279,7 @@ func evalLinks(location string) (string, error) {
 		}
 
 		next := filepath.Join(resolved, segment)
-		info, err := os.Lstat(next)
+		info, err := os.Lstat(next) //nolint:gosec // only resolves links; files are opened through os.Root
 		if err != nil {
 			return "", err //nolint:wrapcheck // the error already names the path
 		}
@@ -294,7 +300,8 @@ func evalLinks(location string) (string, error) {
 			continue
 		}
 
-		if links++; links > maxLinks {
+		links++
+		if links > maxLinks {
 			return "", fmt.Errorf("too many links in %q", location)
 		}
 

@@ -191,23 +191,30 @@ type FileInfo struct {
 	Path        string `json:"path"`
 }
 
+// serveIndex answers with the index file that name leads to, or with why it
+// can't be opened. It returns false, without answering, if there is no file.
+func (s *Server) serveIndex(name, indexPath string, w http.ResponseWriter, r *http.Request) bool {
+	f, err := s.openPublic(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		s.serveOpenError(err, indexPath, w, r)
+		return true
+	}
+	defer f.Close()
+
+	s.serveFile(0, f, indexPath, w, r)
+	return true
+}
+
 func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Append index.html or index.htm to the path and see if the index
 	// file exists, if so, return it instead
 	for _, index := range []string{"index.html", "index.htm"} {
-		indexPath := filepath.Join(requestedPath, index)
-		f, err := s.openPublic(filepath.Join(name, index))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			s.serveOpenError(err, indexPath, w, r)
+		if s.serveIndex(filepath.Join(name, index), filepath.Join(requestedPath, index), w, r) {
 			return
 		}
-		defer f.Close()
-
-		s.serveFile(0, f, indexPath, w, r)
-		return
 	}
 
 	// Check if directory listing is disabled, if so,
@@ -237,7 +244,6 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	// Read all files in the directory
 	list, err := fs.ReadDir(dir.FS(), ".")
-
 	// Handle error on readdir call
 	if err != nil {
 		s.printWarningf("unable to read directory %q: %s", requestedPath, err)

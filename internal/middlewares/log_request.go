@@ -174,13 +174,13 @@ func (t *Tokens) build() {
 		for i := range len(token) {
 			next := t.childOf(at, token[i])
 			if next == 0 {
-				next = int32(len(t.nodes))
+				next = int32(len(t.nodes)) //nolint:gosec // tokens fit in the 1 MiB request header limit
 				t.nodes = append(t.nodes, tokenNode{char: token[i], sibling: t.nodes[at].child})
 				t.nodes[at].child = next
 			}
 			at = next
 		}
-		t.nodes[at].longest = int32(len(token))
+		t.nodes[at].longest = int32(len(token)) //nolint:gosec // tokens fit in the 1 MiB request header limit
 	}
 
 	// Breadth first: a fallback is nearer the root than its node, so it is
