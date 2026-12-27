@@ -57,6 +57,14 @@ type visit struct {
 func get(t *testing.T, addr, target string, headers ...string) visit {
 	t.Helper()
 
+	return request(t, addr, http.MethodGet, target, headers...)
+}
+
+// request is get for any method. The body it returns is everything that comes
+// after the headers, also where the method allows none.
+func request(t *testing.T, addr, method, target string, headers ...string) visit {
+	t.Helper()
+
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		t.Fatalf("unable to connect to %q: %v", addr, err)
@@ -64,21 +72,26 @@ func get(t *testing.T, addr, target string, headers ...string) visit {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	request := "GET " + target + " HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
+	lines := method + " " + target + " HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
 	for _, h := range headers {
-		request += h + "\r\n"
+		lines += h + "\r\n"
 	}
-	fmt.Fprint(conn, request+"\r\n")
+	fmt.Fprint(conn, lines+"\r\n")
 
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("GET %s got no answer: %v", target, err)
+		t.Fatalf("%s %s got no answer: %v", method, target, err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	content := io.Reader(resp.Body)
+	if method == http.MethodHead {
+		content = reader
+	}
+	body, err := io.ReadAll(content)
 	if err != nil {
-		t.Fatalf("unable to read the answer to GET %s: %v", target, err)
+		t.Fatalf("unable to read the answer to %s %s: %v", method, target, err)
 	}
 	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}
 }
@@ -1276,5 +1289,94 @@ func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
 		}
 		close(swapped)
 		visitors.Wait()
+	}
+}
+
+func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
+	page := strings.Repeat("custom page\n", 1000)
+
+	pages := []struct {
+		name       string
+		file       string
+		content    string
+		wantType   string
+		wantLength string
+	}{
+		{name: "a page", file: "404.html", content: page, wantType: "text/html; charset=utf-8", wantLength: "12000"},
+		{name: "a page of an unknown type", file: "404", content: strings.Repeat("\x00\x01", 3000), wantType: "application/octet-stream", wantLength: "6000"},
+		{name: "an empty page", file: "404", wantType: "application/octet-stream", wantLength: "0"},
+	}
+	statuses := []struct{ configured, want int }{
+		{configured: 0, want: 404},
+		{configured: 410, want: 410},
+		{configured: 200, want: 200},
+	}
+	asks := []struct{ name, header string }{
+		{name: "no condition", header: "Accept: */*"},
+		{name: "a range", header: "Range: bytes=2-4"},
+		{name: "a range past the end", header: "Range: bytes=999999-"},
+		{name: "any version known", header: "If-None-Match: *"},
+		{name: "no change since", header: "If-Modified-Since: Fri, 31 Dec 2100 23:59:59 GMT"},
+		{name: "only if unchanged since", header: "If-Unmodified-Since: Sat, 01 Jan 2000 00:00:00 GMT"},
+		{name: "only another version", header: `If-Match: "other"`},
+	}
+
+	check := func(t *testing.T, addr, method, header string, status int, wantType, wantLength, wantBody string) {
+		t.Helper()
+
+		got := request(t, addr, method, "/missing", header)
+
+		if got.status != status {
+			t.Errorf("%s /missing with %q = %d, want %d", method, header, got.status, status)
+		}
+		if got.body != wantBody {
+			t.Errorf("%s /missing with %q has a body of %d bytes, want %d", method, header, len(got.body), len(wantBody))
+		}
+		for name, want := range map[string]string{
+			"Content-Type":           wantType,
+			"Content-Length":         wantLength,
+			"Content-Range":          "",
+			"X-Content-Type-Options": "nosniff",
+		} {
+			if value := got.header.Get(name); value != want {
+				t.Errorf("%s /missing with %q has %s %q, want %q", method, header, name, value, want)
+			}
+		}
+	}
+
+	for _, p := range pages {
+		for _, status := range statuses {
+			for _, etagDisabled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s with status %d and etagDisabled=%v", p.name, status.configured, etagDisabled), func(t *testing.T) {
+					served := newSite(t, map[string]string{"page.txt": "page"})
+					writeFiles(t, filepath.Dir(served), map[string]string{p.file: p.content})
+					addr := startSite(t, &Server{
+						Path:                     served,
+						CustomNotFoundPage:       filepath.Join(filepath.Dir(served), p.file),
+						CustomNotFoundStatusCode: status.configured,
+						ETagDisabled:             etagDisabled,
+					})
+
+					for _, ask := range asks {
+						t.Run(ask.name, func(t *testing.T) {
+							check(t, addr, http.MethodGet, ask.header, status.want, p.wantType, p.wantLength, p.content)
+							check(t, addr, http.MethodHead, ask.header, status.want, p.wantType, p.wantLength, "")
+						})
+					}
+
+					t.Run("the version it was given", func(t *testing.T) {
+						first := get(t, addr, "/missing").header
+						for header, value := range map[string]string{
+							"If-None-Match":     first.Get("ETag"),
+							"If-Modified-Since": first.Get("Last-Modified"),
+						} {
+							if value != "" {
+								check(t, addr, http.MethodGet, header+": "+value, status.want, p.wantType, p.wantLength, p.content)
+							}
+						}
+					})
+				})
+			}
+		}
 	}
 }
