@@ -37,7 +37,8 @@ func pipe(t *testing.T, dir, name string) {
 
 func TestNamedPipesAnswerPromptly(t *testing.T) {
 	served := newSite(t, map[string]string{"page.txt": "page", "readme/page.txt": "page"})
-	addr := startSite(t, &Server{Path: served})
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
 
 	pipe(t, served, "pipe.txt")
 	pipe(t, served, "doc/README.md")
@@ -47,7 +48,13 @@ func TestNamedPipesAnswerPromptly(t *testing.T) {
 
 	for _, target := range []string{"/pipe.txt", "/linked.txt", "/doc/README.md", "/index/"} {
 		t.Run(target, func(t *testing.T) {
+			earlier := len(logged.String())
+
 			wantNotFound(t, addr, target)
+
+			if warnings := logged.warningsSince(earlier); len(warnings) != 1 || !strings.Contains(warnings[0], "refused to serve") || !strings.Contains(warnings[0], "not a regular file") {
+				t.Errorf("GET %s logged the warnings %q, want one that it was refused for not being a regular file", target, warnings)
+			}
 		})
 	}
 
@@ -57,7 +64,11 @@ func TestNamedPipesAnswerPromptly(t *testing.T) {
 		}
 	})
 
+	earlier := len(logged.String())
 	wantBody(t, addr, "/?output=plain-list", "doc/\nindex/\nreadme/\npage.txt\n")
+	if warnings := logged.warningsSince(earlier); len(warnings) > 0 {
+		t.Errorf("GET / logged the warnings %q, want none about the pipes it leaves out", warnings)
+	}
 }
 
 func TestRulesPipeStopsStartup(t *testing.T) {

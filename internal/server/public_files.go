@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // A path that goes through more links than maxLinks, the limit Linux has, or
@@ -24,8 +25,18 @@ const (
 // errLoop is returned for paths that go over the limits.
 var errLoop = errors.New("path goes through too many links or folders")
 
-// errNotPublic is returned for files that exist but are not for visitors.
-var errNotPublic = errors.New("file is not public")
+// errNotPublic is returned for files that exist but are not for visitors. The
+// errors that wrap it say why, for the log only.
+var (
+	errNotPublic = errors.New("file is not public")
+	errOutside   = fmt.Errorf("%w: it leads outside the served folder", errNotPublic)
+	errPrivate   = fmt.Errorf("%w: it is a private file", errNotPublic)
+	errFolder    = fmt.Errorf("%w: it is a folder", errNotPublic)
+	errIrregular = fmt.Errorf("%w: it is not a regular file or a folder", errNotPublic)
+)
+
+// errImpossible is returned for paths behind a link that no file can have.
+var errImpossible = errors.New("no file can have this path")
 
 // localName converts the URL path of a file, without its path prefix, to a name
 // inside the served folder. It returns false for a path no file there can have.
@@ -49,7 +60,8 @@ func localName(urlPath string) (string, bool) {
 }
 
 // resolvePublic returns the served folder and the path inside it that name
-// leads to, both free of links, or errNotPublic if that is outside or hidden.
+// leads to, both free of links. It fails with errImpossible, or with errNotPublic
+// for what is outside, hidden, or behind a link that can't be followed.
 func (s *Server) resolvePublic(name string) (string, string, error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
@@ -63,21 +75,33 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	location, err := evalLinks(filepath.Join(root, name))
 	if err != nil {
-		if errors.Is(err, errLoop) || !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
-			// The failure may describe something outside the served folder.
-			return "", "", errNotPublic
+		if errors.Is(err, errLoop) {
+			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
-		return "", "", err
+		if errors.Is(err, fs.ErrNotExist) || !hasLink(root, name) {
+			return "", "", err
+		}
+		if isImpossible(name, err) {
+			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
+		}
+
+		// Visitors must not learn what a link leads to, so this is a refusal too.
+		if failed, ok := errors.AsType[*fs.PathError](err); ok {
+			if _, inside := fileInPath(root, failed.Path); !inside {
+				return "", "", fmt.Errorf("%w: %w", errOutside, err)
+			}
+		}
+		return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
 	}
 
 	inside, err := filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
-		return "", "", errNotPublic
+		return "", "", errOutside
 	}
 
 	for segment := range strings.SplitSeq(inside, string(filepath.Separator)) {
 		if s.isFiltered(segment) {
-			return "", "", errNotPublic
+			return "", "", errPrivate
 		}
 	}
 
@@ -105,7 +129,7 @@ func usePublic[T any](s *Server, name string, fn func(root *os.Root, inside stri
 
 		result, err := fn(root, inside)
 		if leavesRoot(root, err) {
-			return zero, errNotPublic
+			return zero, errOutside
 		}
 		return result, err
 	}
@@ -178,7 +202,7 @@ func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(s
 func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 	info, err = s.checkPublic(info, err)
 	if err == nil && info.IsDir() {
-		return errNotPublic
+		return errFolder
 	}
 	return err
 }
@@ -191,8 +215,11 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if (!info.IsDir() && !isRegular(info)) || isAnyOf(info, s.privateFiles()) {
-		return nil, errNotPublic
+	if !info.IsDir() && !isRegular(info) {
+		return nil, errIrregular
+	}
+	if isAnyOf(info, s.privateFiles()) {
+		return nil, errPrivate
 	}
 	return info, nil
 }
@@ -211,7 +238,7 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 	}
 
 	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
-		return "", errNotPublic
+		return "", errPrivate
 	}
 
 	if err := s.checkPublicFile(os.Stat(location)); err != nil {
@@ -219,6 +246,24 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 	}
 
 	return location, nil
+}
+
+// openNotFoundPage opens the custom 404 page. Any failure gets a second look: a
+// link that changes during the first one can make it fail in several ways.
+func (s *Server) openNotFoundPage() (*os.File, error) {
+	open := func() (*os.File, error) {
+		location, err := s.resolveNotFoundPage()
+		if err != nil {
+			return nil, err
+		}
+		return s.openChecked(os.Stat, os.Open, location)
+	}
+
+	f, err := open()
+	if err != nil {
+		return open()
+	}
+	return f, err
 }
 
 // isRegular returns true for files with stored content, unlike pipes and
@@ -303,6 +348,21 @@ func hasLink(root, name string) bool {
 		}
 	}
 	return false
+}
+
+// isImpossible returns true if err, the failure to look up name, means that no
+// file can have that path: it goes on after a file, or a name in it is not valid.
+func isImpossible(name string, err error) bool {
+	if strings.ContainsRune(name, 0) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+
+	// Windows has its own errors for names that are too long or not valid.
+	const (
+		invalidName = syscall.Errno(123)
+		nameTooLong = syscall.Errno(206)
+	)
+	return runtime.GOOS == "windows" && (errors.Is(err, invalidName) || errors.Is(err, nameTooLong))
 }
 
 // isLink returns true for symbolic links and for Windows directory junctions,

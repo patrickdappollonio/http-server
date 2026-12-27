@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const outsideContent = "outside content"
@@ -57,30 +59,53 @@ type visit struct {
 func get(t *testing.T, addr, target string, headers ...string) visit {
 	t.Helper()
 
+	return request(t, addr, http.MethodGet, target, headers...)
+}
+
+// request is get for any method.
+func request(t *testing.T, addr, method, target string, headers ...string) visit {
+	t.Helper()
+
+	got, err := send(addr, method, target, headers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// send is request for goroutines, which can't stop the test. The body it
+// returns is everything that comes after the headers, also where the method
+// allows none.
+func send(addr, method, target string, headers ...string) (visit, error) {
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		t.Fatalf("unable to connect to %q: %v", addr, err)
+		return visit{}, fmt.Errorf("unable to connect to %q: %w", addr, err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	request := "GET " + target + " HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
+	lines := method + " " + target + " HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
 	for _, h := range headers {
-		request += h + "\r\n"
+		lines += h + "\r\n"
 	}
-	fmt.Fprint(conn, request+"\r\n")
+	fmt.Fprint(conn, lines+"\r\n")
 
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("GET %s got no answer: %v", target, err)
+		return visit{}, fmt.Errorf("%s %s got no answer: %w", method, target, err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("unable to read the answer to GET %s: %v", target, err)
+	content := io.Reader(resp.Body)
+	if method == http.MethodHead {
+		content = reader
 	}
-	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}
+	body, err := io.ReadAll(content)
+	if err != nil {
+		return visit{}, fmt.Errorf("unable to read the answer to %s %s: %w", method, target, err)
+	}
+	return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}, nil
 }
 
 // writeFiles creates files under dir, given as slash-separated name and content pairs.
@@ -1025,6 +1050,39 @@ func TestFileExchangedWhileItOpensIsNotServed(t *testing.T) {
 	}
 }
 
+// The file is exchanged after the server found out where it is and before it
+// opens it, each time the server looks.
+func TestFileExchangedForALinkLeadingOutsideIsLoggedAsSuch(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	page := filepath.Join(served, "page.txt")
+	var logged serverLog
+	s := &Server{Path: served, LogOutput: &logged}
+
+	f, err := usePublic(s, "page.txt", func(root *os.Root, inside string) (*os.File, error) {
+		relink(t, "../outside.txt", served, "page.txt")
+		f, err := root.Open(inside)
+
+		if err := os.Remove(page); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, served, map[string]string{"page.txt": "page"})
+		return f, err
+	})
+	if err == nil {
+		f.Close()
+		t.Fatal("a file exchanged for a link leading outside was opened")
+	}
+	answer := httptest.NewRecorder()
+	s.serveOpenError(err, page, answer, httptest.NewRequest(http.MethodGet, "/page.txt", nil))
+
+	if answer.Code != http.StatusNotFound {
+		t.Errorf("GET /page.txt = %d, want 404", answer.Code)
+	}
+	if warnings := logged.warningsSince(0); len(warnings) != 1 || !strings.Contains(warnings[0], "refused to serve") || !strings.Contains(warnings[0], "outside the served folder") {
+		t.Errorf("GET /page.txt logged the warnings %q, want one that it was refused for leading outside the served folder", warnings)
+	}
+}
+
 func TestLinksLeadingToThemselvesAreNotFound(t *testing.T) {
 	served := newSite(t, map[string]string{"page.txt": "page"})
 	addr := startSite(t, &Server{Path: served})
@@ -1101,4 +1159,403 @@ func TestLinksAndStepsOfAPathHaveALimit(t *testing.T) {
 		wantBody(t, addr, "/"+deep+"page.txt", "page")
 		wantNotFound(t, addr, "/"+tooDeep+"page.txt")
 	})
+}
+
+// warningsSince returns the warnings that l holds after its first skip bytes.
+func (l *serverLog) warningsSince(skip int) []string {
+	var warnings []string
+	for line := range strings.Lines(l.String()[skip:]) {
+		if strings.HasPrefix(line, "[WARNING] >>> ") {
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+	}
+	return warnings
+}
+
+// lockFolder keeps the server out of a folder until the test ends.
+func lockFolder(t *testing.T, location string) {
+	t.Helper()
+
+	if err := os.Chmod(location, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(location, 0o755) })
+	if _, err := os.ReadDir(location); err == nil {
+		t.Skip("this user can read a folder whatever its mode")
+	}
+}
+
+func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"app.yaml":                 "# keep private",
+		".http-server.d/note.txt":  "# keep private",
+		"index/index.html/doc.txt": "page",
+		"locked/page.txt":          "page",
+		"page.txt":                 "page",
+		"folder/page.txt":          "page",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"vault/note.txt": outsideContent})
+	link(t, parent+"/outside.txt", served, "links/outside.txt")
+	link(t, parent+"/vault/note.txt", served, "links/vault.txt")
+	link(t, "../.http-server.d", served, "links/hidden")
+	link(t, "../locked/page.txt", served, "links/locked.txt")
+	link(t, "loop.txt", served, "links/loop.txt")
+	link(t, "nowhere.txt", served, "links/broken.txt")
+	link(t, "../page.txt", served, "links/page.txt")
+	link(t, "../folder", served, "links/folder")
+	longName := strings.Repeat("a", 300)
+	link(t, longName, served, "long/index.html")
+
+	var logged serverLog
+	addr := startSite(t, &Server{
+		Path:             served,
+		ConfigFilePrefix: ".http-server",
+		SettingsFile:     filepath.Join(served, "app.yaml"),
+		LogOutput:        &logged,
+	})
+
+	tests := []struct {
+		name   string
+		target string
+		file   string
+		locked string
+		wants  []string
+	}{
+		{name: "a link leading outside", target: "/links/outside.txt", file: "outside.txt", wants: []string{"refused to serve", "outside the served folder"}},
+		{name: "a link leading into a locked folder outside", target: "/links/vault.txt", file: "vault.txt", locked: filepath.Join(parent, "vault"), wants: []string{"refused to serve", "outside the served folder", "permission denied"}},
+		{name: "the settings file", target: "/app.yaml", file: "app.yaml", wants: []string{"refused to serve", "private file"}},
+		{name: "a link to a hidden folder", target: "/links/hidden/note.txt", file: "note.txt", wants: []string{"refused to serve", "private file"}},
+		{name: "a link into a locked folder", target: "/links/locked.txt", file: "locked.txt", locked: filepath.Join(served, "locked"), wants: []string{"refused to serve", "permission denied"}},
+		{name: "a link leading to itself", target: "/links/loop.txt", file: "loop.txt", wants: []string{"refused to serve", "too many links"}},
+		{name: "a folder named like an index file", target: "/index/", file: "index.html", wants: []string{"refused to serve", "is a folder"}},
+		{name: "a missing file", target: "/missing.txt", file: "missing.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a broken link", target: "/links/broken.txt", file: "broken.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a path below a file behind a link", target: "/links/page.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a path below a file outside behind a link", target: "/links/outside.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name that is too long behind a link", target: "/links/folder/" + longName, file: longName, wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name with a zero byte behind a link", target: "/links/folder/zero%00byte", file: "zero", wants: []string{"attempted to access non-existent path: "}},
+		{name: "an index file that links to a name that is too long", target: "/long/", file: "index.html", wants: []string{"attempted to access non-existent path: "}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.locked != "" {
+				lockFolder(t, tt.locked)
+			}
+			earlier := len(logged.String())
+
+			got := get(t, addr, tt.target)
+
+			if got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET %s = %d %q, want the plain 404", tt.target, got.status, got.body)
+			}
+			warnings := logged.warningsSince(earlier)
+			if len(warnings) != 1 {
+				t.Fatalf("GET %s logged the warnings %q, want one", tt.target, warnings)
+			}
+			for _, want := range append(tt.wants, tt.file) {
+				if !strings.Contains(warnings[0], want) {
+					t.Errorf("GET %s logged %q, want it to have %q", tt.target, warnings[0], want)
+				}
+			}
+			if tt.wants[0] == "refused to serve" && strings.Contains(warnings[0], "non-existent") {
+				t.Errorf("GET %s logged %q, which says the file does not exist", tt.target, warnings[0])
+			}
+		})
+	}
+}
+
+func TestListingLogsOnlyTheEntriesItFailsToLookUp(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":        "page",
+		"app.yaml":        "# keep private",
+		"locked/note.txt": "note",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"vault/note.txt": outsideContent})
+	link(t, "../locked/note.txt", served, "links/unreachable.txt")
+	link(t, "../page.txt", served, "links/page.txt")
+	link(t, parent+"/outside.txt", served, "links/outside.txt")
+	link(t, parent+"/vault/note.txt", served, "links/vault.txt")
+	link(t, "../app.yaml", served, "links/settings.txt")
+	link(t, "loop.txt", served, "links/loop.txt")
+	link(t, "nowhere.txt", served, "links/broken.txt")
+	link(t, "../page.txt/foo", served, "links/below.txt")
+	link(t, strings.Repeat("a", 300), served, "links/long.txt")
+
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, SettingsFile: filepath.Join(served, "app.yaml"), LogOutput: &logged})
+	lockFolder(t, filepath.Join(served, "locked"))
+	lockFolder(t, filepath.Join(parent, "vault"))
+
+	wantBody(t, addr, "/links/?output=plain-list", "page.txt\n")
+
+	warnings := logged.warningsSince(0)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "unreachable.txt") || !strings.Contains(warnings[0], "permission denied") {
+		t.Errorf("GET /links/ logged the warnings %q, want one that unreachable.txt was left out because of its permissions", warnings)
+	}
+}
+
+// A request can carry many tokens, and every warning about it hides them all.
+func TestListingOfManyEntriesItFailsToLookUpIsQuickAndLogsOneWarning(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page", "locked/note.txt": "note"})
+	for i := range 200 {
+		link(t, "../page.txt", served, fmt.Sprintf("open/entry%03d.txt", i))
+		link(t, "../locked/note.txt", served, fmt.Sprintf("shut/entry%03d.txt", i))
+	}
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
+	lockFolder(t, filepath.Join(served, "locked"))
+
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "visitor"})
+	var query strings.Builder
+	for i := 0; query.Len() < 900_000; i++ {
+		fmt.Fprintf(&query, "&token=%s%05d", token, i)
+	}
+
+	// quickest returns the shortest of a few tries, which other work on the
+	// machine delays the least.
+	quickest := func(folder string, entries int) time.Duration {
+		shortest := time.Hour
+		for range 3 {
+			start := time.Now()
+			got := get(t, addr, "/"+folder+"/?output=plain-list"+query.String())
+			shortest = min(shortest, time.Since(start))
+
+			if listed := strings.Count(got.body, "\n"); got.status != http.StatusOK || listed != entries {
+				t.Fatalf("GET /%s/ = %d with %d entries, want 200 with %d", folder, got.status, listed, entries)
+			}
+		}
+		return shortest
+	}
+	found := quickest("open", 200)
+	earlier := len(logged.String())
+	failed := quickest("shut", 0)
+
+	if limit := 5*found + 200*time.Millisecond; failed > limit {
+		t.Errorf("GET /shut/ took %v, want %v at most: GET /open/ took %v", failed, limit, found)
+	}
+	warnings := logged.warningsSince(earlier)
+	if len(warnings) != 3 {
+		t.Fatalf("GET /shut/ logged %d warnings in 3 requests, want one for each", len(warnings))
+	}
+	for _, want := range []string{"entry000.txt", "permission denied", "199 more"} {
+		if !strings.Contains(warnings[0], want) {
+			t.Errorf("GET /shut/ logged %q, want it to have %q", warnings[0], want)
+		}
+	}
+	if signature := token[strings.LastIndex(token, ".")+1:]; strings.Contains(logged.String(), signature) {
+		t.Error("the log holds a token of the request")
+	}
+}
+
+// The page can come from a mount that Kubernetes switches to a new version,
+// deleting the old one right after.
+func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't switch a folder link in one step")
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	mount := filepath.Join(filepath.Dir(served), "mount")
+	writeFiles(t, mount, map[string]string{"..v0/404.html": "custom page"})
+	link(t, "..v0", mount, "..data")
+	link(t, "..data/404.html", mount, "404.html")
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(mount, "404.html")})
+
+	for i := 1; i <= 100 && !t.Failed(); i++ {
+		writeFiles(t, mount, map[string]string{fmt.Sprintf("..v%d/404.html", i): "custom page"})
+		underway := make(chan struct{}, 8)
+		swapped := make(chan struct{})
+
+		// Every visitor keeps asking until the swap is over, so each request
+		// meets one change at most.
+		var visitors sync.WaitGroup
+		for range cap(underway) {
+			visitors.Go(func() {
+				for asked := 0; ; asked++ {
+					got, err := send(addr, http.MethodGet, "/missing")
+					if err != nil {
+						t.Errorf("visitor during swap %d: %v", i, err)
+					} else if got.status != http.StatusNotFound || got.body != "custom page" {
+						t.Errorf("GET /missing during swap %d = %d %q, want 404 with the custom page", i, got.status, got.body)
+					}
+
+					if asked == 0 {
+						underway <- struct{}{}
+					}
+					select {
+					case <-swapped:
+						return
+					default:
+					}
+				}
+			})
+		}
+
+		for range cap(underway) {
+			<-underway
+		}
+		relink(t, fmt.Sprintf("..v%d", i), mount, "..data")
+		if err := os.RemoveAll(filepath.Join(mount, fmt.Sprintf("..v%d", i-1))); err != nil {
+			t.Error(err)
+		}
+		close(swapped)
+		visitors.Wait()
+	}
+}
+
+// A deploy can replace the page, a link, with a regular file and back.
+func TestCustomNotFoundPageSwitchedBetweenALinkAndAFileIsSent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't replace a file that is being read")
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"real.html": "custom page"})
+	link(t, "real.html", parent, "404.html")
+	page := filepath.Join(parent, "404.html")
+	s := &Server{Path: served, CustomNotFoundPage: page}
+	startSite(t, s)
+	site := s.router()
+
+	stop := make(chan struct{})
+	var switcher sync.WaitGroup
+	switcher.Go(func() {
+		next := page + ".new"
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			// Each state lasts long enough for a request to meet one change at most.
+			time.Sleep(100 * time.Microsecond)
+			if err := errors.Join(os.WriteFile(next, []byte("custom page"), 0o644), os.Rename(next, page)); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(100 * time.Microsecond)
+			if err := errors.Join(os.Symlink("real.html", next), os.Rename(next, page)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	t.Cleanup(func() {
+		close(stop)
+		switcher.Wait()
+	})
+
+	// Few requests arrive at the moment of a change, so there are many of them,
+	// given to the server without a connection.
+	deadline := time.Now().Add(2 * time.Second)
+	var visitors sync.WaitGroup
+	for range 4 {
+		visitors.Go(func() {
+			for time.Now().Before(deadline) && !t.Failed() {
+				got := httptest.NewRecorder()
+				site.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/missing", nil))
+				if got.Code != http.StatusNotFound || got.Body.String() != "custom page" {
+					t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.Code, got.Body.String())
+				}
+			}
+		})
+	}
+	visitors.Wait()
+}
+
+func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
+	page := strings.Repeat("custom page\n", 1000)
+
+	pages := []struct {
+		name       string
+		file       string
+		content    string
+		wantType   string
+		wantLength string
+	}{
+		{name: "a page", file: "404.html", content: page, wantType: "text/html; charset=utf-8", wantLength: "12000"},
+		{name: "a page of an unknown type", file: "404", content: strings.Repeat("\x00\x01", 3000), wantType: "application/octet-stream", wantLength: "6000"},
+		{name: "an empty page", file: "404", wantType: "application/octet-stream", wantLength: "0"},
+	}
+	statuses := []struct{ configured, want int }{
+		{configured: 0, want: 404},
+		{configured: 410, want: 410},
+		{configured: 200, want: 200},
+	}
+	asks := []struct{ name, header string }{
+		{name: "no condition", header: "Accept: */*"},
+		{name: "a range", header: "Range: bytes=2-4"},
+		{name: "a range past the end", header: "Range: bytes=999999-"},
+		{name: "any version known", header: "If-None-Match: *"},
+		{name: "no change since", header: "If-Modified-Since: Fri, 31 Dec 2100 23:59:59 GMT"},
+		{name: "only if unchanged since", header: "If-Unmodified-Since: Sat, 01 Jan 2000 00:00:00 GMT"},
+		{name: "only another version", header: `If-Match: "other"`},
+	}
+
+	check := func(t *testing.T, addr, method, header string, status int, wantType, wantLength, wantBody string) {
+		t.Helper()
+
+		got := request(t, addr, method, "/missing", header)
+
+		if got.status != status {
+			t.Errorf("%s /missing with %q = %d, want %d", method, header, got.status, status)
+		}
+		if got.body != wantBody {
+			t.Errorf("%s /missing with %q has a body of %d bytes, want %d", method, header, len(got.body), len(wantBody))
+		}
+		for name, want := range map[string]string{
+			"Content-Type":           wantType,
+			"Content-Length":         wantLength,
+			"Content-Range":          "",
+			"Last-Modified":          "Wed, 01 Jan 2025 10:00:00 GMT",
+			"X-Content-Type-Options": "nosniff",
+		} {
+			if value := got.header.Get(name); value != want {
+				t.Errorf("%s /missing with %q has %s %q, want %q", method, header, name, value, want)
+			}
+		}
+	}
+
+	for _, p := range pages {
+		for _, status := range statuses {
+			for _, etagDisabled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s with status %d and etagDisabled=%v", p.name, status.configured, etagDisabled), func(t *testing.T) {
+					served := newSite(t, map[string]string{"page.txt": "page"})
+					writeFiles(t, filepath.Dir(served), map[string]string{p.file: p.content})
+					modified := time.Date(2025, time.January, 1, 10, 0, 0, 0, time.UTC)
+					if err := os.Chtimes(filepath.Join(filepath.Dir(served), p.file), modified, modified); err != nil {
+						t.Fatal(err)
+					}
+					addr := startSite(t, &Server{
+						Path:                     served,
+						CustomNotFoundPage:       filepath.Join(filepath.Dir(served), p.file),
+						CustomNotFoundStatusCode: status.configured,
+						ETagDisabled:             etagDisabled,
+					})
+
+					for _, ask := range asks {
+						t.Run(ask.name, func(t *testing.T) {
+							check(t, addr, http.MethodGet, ask.header, status.want, p.wantType, p.wantLength, p.content)
+							check(t, addr, http.MethodHead, ask.header, status.want, p.wantType, p.wantLength, "")
+						})
+					}
+
+					t.Run("the version it was given", func(t *testing.T) {
+						first := get(t, addr, "/missing").header
+						for header, value := range map[string]string{
+							"If-None-Match":     first.Get("ETag"),
+							"If-Modified-Since": first.Get("Last-Modified"),
+						} {
+							if value != "" {
+								check(t, addr, http.MethodGet, header+": "+value, status.want, p.wantType, p.wantLength, p.content)
+							}
+						}
+					})
+				})
+			}
+		}
+	}
 }

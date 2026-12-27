@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -48,10 +50,10 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	// Stat the current path
 	info, err := s.statPublic(name)
 	if err != nil {
-		// If the path doesn't exist, return the 404 error but also print in the log
-		// of the app the full path to the given location
+		// If the path doesn't exist or isn't public, return the 404 error but also
+		// print in the log of the app the full path to the given location
 		if isMissing(err) {
-			s.printRequestWarningf(r, "attempted to access non-existent path: %s", currentPath)
+			s.warnNotFound(r, currentPath, err)
 			s.serveNotFound(w, r)
 			return
 		}
@@ -107,11 +109,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 		statusCode = http.StatusNotFound
 	}
 
-	var f *os.File
-	location, err := s.resolveNotFoundPage()
-	if err == nil {
-		f, err = s.openChecked(os.Stat, os.Open, location)
-	}
+	f, err := s.openNotFoundPage()
 	if err != nil {
 		s.printRequestWarningf(r, "unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
 		httpErrorf(http.StatusNotFound, w, "404 not found")
@@ -125,7 +123,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 // printRequestWarningf prints a warning about r, with the tokens of r hidden in
 // args the way the request line hides them.
 func (s *Server) printRequestWarningf(r *http.Request, format string, args ...any) {
-	tokens := middlewares.RequestTokens(r)
+	tokens := middlewares.RequestTokens(r).AlsoFrom(r.URL.Path)
 	for i, arg := range args {
 		switch arg := arg.(type) {
 		case string:
@@ -140,13 +138,31 @@ func (s *Server) printRequestWarningf(r *http.Request, format string, args ...an
 
 // isMissing returns true for errors that visitors see as "not found".
 func isMissing(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPublic)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errImpossible) || errors.Is(err, errNotPublic)
+}
+
+// isUnlisted returns true for errors of what listings leave out by design,
+// unlike a failure to look it up.
+func isUnlisted(err error) bool {
+	return slices.ContainsFunc([]error{fs.ErrNotExist, errImpossible, errOutside, errPrivate, errIrregular, errLoop}, func(target error) bool {
+		return errors.Is(err, target)
+	})
+}
+
+// warnNotFound logs why visitors see location as "not found".
+func (s *Server) warnNotFound(r *http.Request, location string, err error) {
+	if errors.Is(err, errNotPublic) {
+		s.printRequestWarningf(r, "refused to serve %q: %s", location, err)
+		return
+	}
+
+	s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
 }
 
 // serveOpenError answers a request for a file that could not be opened.
 func (s *Server) serveOpenError(err error, location string, w http.ResponseWriter, r *http.Request) {
 	if isMissing(err) {
-		s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
+		s.warnNotFound(r, location, err)
 		s.serveNotFound(w, r)
 		return
 	}
@@ -243,9 +259,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Open the directory path and read all files
 	dir, err := s.openPublicFolder(name)
 	if err != nil {
-		// If the directory doesn't exist, render an appropriate message
+		// If the directory doesn't exist or isn't public, render an appropriate message
 		if isMissing(err) {
-			s.printRequestWarningf(r, "attempted to access non-existent path: %s", requestedPath)
+			s.warnNotFound(r, requestedPath, err)
 			httpErrorf(http.StatusNotFound, w, "404 not found")
 			return
 		}
@@ -274,6 +290,11 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	// Generate a list of FileInfo objects
 	files := make([]os.FileInfo, 0, len(list))
+	var (
+		failures     int
+		firstFailed  string
+		firstFailure error
+	)
 	for _, f := range list {
 		fi, err := dir.Lstat(f.Name())
 		if err != nil {
@@ -291,11 +312,22 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		// can open it, which leaves out links leading outside
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
 			if _, err := s.statPublic(filepath.Join(name, fi.Name())); err != nil {
+				if !isUnlisted(err) {
+					if failures == 0 {
+						firstFailed, firstFailure = fi.Name(), err
+					}
+					failures++
+				}
 				continue
 			}
 		}
 
 		files = append(files, fi)
+	}
+
+	// One warning for all of them: hiding the tokens of the request takes time
+	if failures > 0 {
+		s.printRequestWarningf(r, "left %q out of the listing: %s; %d more could not be looked up", filepath.Join(requestedPath, firstFailed), firstFailure, failures-1)
 	}
 
 	// Handle different output formats
@@ -361,23 +393,11 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 }
 
-// statusCodeHijacker is a response writer that captures the status code
-// and the body of the response that would have been sent to the client.
-type statusCodeHijacker struct {
-	http.ResponseWriter
-	givenStatusCode int
-}
-
-// WriteHeader captures the status code that would have been sent to the client.
-func (s *statusCodeHijacker) WriteHeader(code int) {
-	s.givenStatusCode = code
-}
-
 // serveFile serves a file with the appropriate headers, including support
 // for ETag and Last-Modified headers, as well as range requests.
-// If the status code is not 0, the status code provided will be used
-// when serving the file. The name and type sent come from location, the path
-// the file was requested by.
+// If the status code is not 0, the whole file is sent with that status code,
+// whatever part or version of it the request asks for. The name and type sent
+// come from location, the path the file was requested by.
 func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -445,12 +465,18 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		return
 	}
 
-	// Write the status code sent by the caller.
+	// The ETag middleware reads this header after the file is sent, and answers
+	// a match with an empty 304 if the status code is in the 200 range.
+	r.Header.Del("If-None-Match")
+
+	w.Header().Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
+	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+	w.Header().Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 	w.WriteHeader(statusCode)
 
-	// Call serve content with the hijacked response writer, which won't
-	// be able to overwrite the status code.
-	http.ServeContent(&statusCodeHijacker{ResponseWriter: w}, r, filepath.Base(location), fi.ModTime(), f)
+	if r.Method != http.MethodHead {
+		io.CopyN(w, f, fi.Size())
+	}
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK
