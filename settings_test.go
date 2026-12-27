@@ -395,6 +395,18 @@ func settingsStylesheetJourneys(t *testing.T, bin string) {
 		{"with a name that is never served", "site/.http-server.css", map[string]string{"site/.http-server.css": "body {}"}, nil},
 		{"that is the rules file", "site/theme.css", map[string]string{"site/_redirections": "/old /new temporary\n"}, settingsLink("_redirections", "site/theme.css")},
 		{
+			"that is a link with a name that is never served", "site/.http-server-theme.css",
+			map[string]string{"site/theme.css": "body {}"}, settingsLink("theme.css", "site/.http-server-theme.css"),
+		},
+		{
+			"that is a link named like a redirections file", "site/_redirects",
+			map[string]string{"site/theme.css": "body {}"}, settingsLink("theme.css", "site/_redirects"),
+		},
+		{
+			"behind a folder link with a name that is never served", "site/.http-server-dir/a.css",
+			map[string]string{"site/assets/a.css": "body {}"}, settingsLink("assets", "site/.http-server-dir"),
+		},
+		{
 			"that the server can't read", "site/theme.css", map[string]string{"site/theme.css": "body {}"},
 			func(t *testing.T, dir string) {
 				location := filepath.Join(dir, "site", "theme.css")
@@ -416,7 +428,7 @@ func settingsStylesheetJourneys(t *testing.T, bin string) {
 				Args:  []string{"--path", "site", "--custom-css-file", tt.sheet},
 			}.start(t, bin).refused(t)
 
-			settingsExpectContains(t, out, strconv.Quote(tt.sheet))
+			settingsExpectContains(t, out, strconv.Quote(tt.sheet), "can't be served to visitors")
 		})
 	}
 
@@ -431,12 +443,17 @@ func settingsStylesheetJourneys(t *testing.T, bin string) {
 		settingsExpectAbsent(t, out, "hunter2-fake")
 	})
 
-	t.Run("a stylesheet that is a link inside the served folder starts the server", func(t *testing.T) {
-		settingsRun{
+	t.Run("a stylesheet that is a link inside the served folder reaches visitors", func(t *testing.T) {
+		s := settingsRun{
 			Files: map[string]string{"site/assets/theme.css": "body {}"},
 			Setup: settingsLink("assets/theme.css", "site/theme.css"),
 			Args:  []string{"--path", "site", "--custom-css-file", "site/theme.css"},
-		}.start(t, bin).serving(t)
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/theme.css", "", "", ""); got.Status != http.StatusOK || got.Body != "body {}" {
+			t.Errorf("GET /theme.css = %d %q, want 200 %q", got.Status, got.Body, "body {}")
+		}
 	})
 }
 
