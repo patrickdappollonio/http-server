@@ -1,13 +1,15 @@
 # HTTP benchmark
 
-Run the benchmark on one machine with Python 3.9 or later and two compiled
+Run the benchmark on one machine with Blood 0.0.23 and two compiled
 `http-server` executables. Use an optimized candidate and an official release
 for a release comparison. For a check on measurement noise, pass the same
-executable in both positions.
+executable in both positions. Start in the repository root and pass absolute
+paths or paths relative to `tests/benchmark`.
 
 ```sh
-python3 -B tests/benchmark.py /path/to/candidate /path/to/release/http-server
-python3 -B tests/benchmark.py /path/to/release/http-server /path/to/release/http-server
+cd tests/benchmark
+blood run --release -- /path/to/candidate /path/to/release/http-server
+blood run --release -- /path/to/release/http-server /path/to/release/http-server
 ```
 
 The benchmark creates one temporary fixture shared by both executables and
@@ -36,12 +38,15 @@ median also shown in MiB/s of response bodies. Latency is the median and
 nearest-rank p95 of all timed requests for each workload and executable. The
 latency clock stops when the client finishes reading the body, and throughput
 includes the time spent checking it. Client CPU is the median fraction of
-one core used by the Python process during each sample.
+one core used by the Blood client during the timed requests in each sample.
+It includes user and system CPU time for that process. Very short runs
+can show 0% on systems with coarse process clocks.
 
 This measures end-to-end throughput at one request in flight, including the
-local TCP stack, the Python client, and warm filesystem caching. The large
+local TCP stack, the Blood client, and warm filesystem caching. The large
 file is above the default ETag size limit. Results can vary with CPU scheduling,
 memory bandwidth, and other local work. A high client CPU fraction indicates
-that the client can constrain the measured rates. Use the release
+that the client can constrain the measured rates. Compare both servers using
+the same client build because client overhead affects the results. Use the release
 self-comparison and sample ranges to gauge run-to-run spread when interpreting
 differences in warm, sequential requests.
