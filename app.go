@@ -221,10 +221,10 @@ var bindingAliases = map[string][]string{
 var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 
 // readSettingsFile loads the settings file from the working directory
-// into v and returns its absolute path and its contents, or an empty path if
-// there is no settings file. A file that exists but cannot be used is an
-// error, and the error never quotes the file's contents.
-func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
+// into v and its identity into srv, and returns its absolute path and its
+// contents, or an empty path if there is no settings file. A file that exists
+// but cannot be used is an error, which never quotes the file's contents.
+func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
 	for _, ext := range viper.SupportedExts {
@@ -262,10 +262,11 @@ func readSettingsFile(v *viper.Viper) (string, *yaml.Node, error) {
 		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
 	}
 
-	data, err := os.ReadFile(path)
+	data, loaded, err := server.ReadLoadedFile(path)
 	if err != nil {
 		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
+	srv.LoadedSettings = loaded
 
 	var contents, next yaml.Node
 
@@ -320,7 +321,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	// Settings files are always parsed as YAML, whatever their extension
 	v.SetConfigType("yaml")
 
-	settingsFile, contents, err := readSettingsFile(v)
+	settingsFile, contents, err := readSettingsFile(v, srv)
 	if err != nil {
 		return err
 	}

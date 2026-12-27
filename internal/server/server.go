@@ -3,7 +3,6 @@ package server
 import (
 	"html/template"
 	"io"
-	"os"
 	"path"
 	"strings"
 
@@ -49,7 +48,7 @@ type Server struct {
 	// Redirection handling
 	DisableRedirects bool
 	redirects        *redirects.Engine
-	loadedRules      os.FileInfo
+	loadedRules      *LoadedFile
 
 	// JWT Specific settings
 	JWTSigningKey    string `flagName:"jwt-key" secret:"true" validate:"omitempty,excluded_with=Username,excluded_with=Password"`
@@ -61,7 +60,7 @@ type Server struct {
 	// Viper config settings
 	ConfigFilePrefix string
 	SettingsFile     string
-	loadedSettings   os.FileInfo
+	LoadedSettings   *LoadedFile
 
 	// Internal fields
 	cacheBuster       string

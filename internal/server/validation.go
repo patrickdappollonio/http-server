@@ -52,8 +52,10 @@ func (s *Server) Validate() error {
 	}
 
 	// Remember the settings file in use before anything re-points its path
-	if info, err := os.Stat(s.SettingsFile); err == nil {
-		s.loadedSettings = info
+	if s.LoadedSettings == nil {
+		if info, err := os.Stat(s.SettingsFile); err == nil {
+			s.LoadedSettings = &LoadedFile{info: info}
+		}
 	}
 
 	// Check that the status code is set only if the status page was also set

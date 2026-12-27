@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -225,13 +227,49 @@ func isRegular(info os.FileInfo) bool {
 	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
+// LoadedFile identifies a file that was read at startup.
+type LoadedFile struct {
+	info os.FileInfo
+
+	// While a file is open, the system can't give its identity to a new one.
+	file *os.File
+}
+
+// ReadLoadedFile returns the contents and the identity of the regular file at
+// location, both taken from the same open file.
+func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
+	f, err := os.Open(location)
+	if err != nil {
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	// Windows doesn't let anyone replace a file that is open.
+	if runtime.GOOS == "windows" {
+		f.Close()
+	}
+
+	return data, &LoadedFile{info: info, file: f}, nil
+}
+
 // privateFiles describes the settings and rules files, both the ones read at
 // startup and the ones their paths lead to now, whatever their real names are.
 func (s *Server) privateFiles() []os.FileInfo {
 	var files []os.FileInfo
-	for _, loaded := range []os.FileInfo{s.loadedSettings, s.loadedRules} {
+	for _, loaded := range []*LoadedFile{s.LoadedSettings, s.loadedRules} {
 		if loaded != nil {
-			files = append(files, loaded)
+			files = append(files, loaded.info)
 		}
 	}
 	for _, location := range []string{s.SettingsFile, s.getPathToRedirectionsFile()} {
