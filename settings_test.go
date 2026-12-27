@@ -1619,6 +1619,26 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Sizes are counted in bytes, and only so many fit
+	for _, size := range []string{"8589934592G", "9000000000G", "9223372036854775807K", "9223372036854775808"} {
+		t.Run("the size "+size+" that does not fit stops startup", func(t *testing.T) {
+			out := settingsRun{Args: []string{"--etag-max-size", size}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "too large", "8589934591G")
+		})
+	}
+
+	for _, size := range []string{"8589934591G", "9223372036854775807"} {
+		t.Run("the largest size "+size+" starts the server", func(t *testing.T) {
+			s := settingsRun{Args: []string{"--etag-max-size", size}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Header.Get("Etag") == "" {
+				t.Error("expected an ETag for a file smaller than the limit")
+			}
+		})
+	}
+
 	// The time claims are only checked when the setting is on, and the
 	// token used here has none.
 	words := []struct {
