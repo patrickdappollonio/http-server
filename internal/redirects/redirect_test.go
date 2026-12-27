@@ -535,6 +535,34 @@ func TestRedirectionEngine(t *testing.T) {
 			expectStatusCode: http.StatusFound,
 			expectLocation:   "/tenants/a.b",
 		},
+		{
+			name:             "captured site name with letters, digits and a hyphen",
+			rules:            "/t/:tenant/:splat https://:tenant.example.com/:splat temporary",
+			visitedPath:      "/t/Shop-2/a.b/c",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://Shop-2.example.com/a.b/c",
+		},
+		{
+			name:             "captured site name beside a parameter whose name starts alike",
+			rules:            "/t/:id/:idx https://:idx.example.com/:id temporary",
+			visitedPath:      "/t/a.b/shop",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://shop.example.com/a.b",
+		},
+		{
+			name:             "captured port that is empty",
+			rules:            "/go?port=:port https://www.example.com:port/x temporary",
+			visitedPath:      "/go?port=",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://www.example.com/x",
+		},
+		{
+			name:             "captured path of an absolute url with a dot and an at sign",
+			rules:            "/go/:splat https://www.example.com/:splat temporary",
+			visitedPath:      "/go/a.b/c@d",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://www.example.com/a.b/c@d",
+		},
 	}
 
 	for _, tt := range tests {
