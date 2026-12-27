@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -998,4 +999,47 @@ func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
 		link(t, "../folder", served, "mixed/README.md")
 		wantListing(t, "/mixed/", "README.md", "Welcome <em>visitor</em>")
 	})
+}
+
+func TestFileExchangedWhileItOpensIsNotServed(t *testing.T) {
+	for name, exchanged := range map[string]string{
+		"for the settings file": "app.yaml",
+		"for a folder":          "folder",
+	} {
+		t.Run(name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"page.txt": "page", "app.yaml": "# keep private", "folder/page.txt": "page"})
+			link(t, "page.txt", served, "current")
+			s := &Server{Path: served, SettingsFile: filepath.Join(served, "app.yaml")}
+
+			f, err := s.openChecked(os.Stat, func(location string) (*os.File, error) {
+				relink(t, exchanged, served, "current")
+				return os.Open(location)
+			}, filepath.Join(served, "current"))
+			if err == nil {
+				f.Close()
+			}
+			if !errors.Is(err, errNotPublic) {
+				t.Errorf("openChecked() of a file exchanged %s returned error %v, want %v", name, err, errNotPublic)
+			}
+		})
+	}
+}
+
+func TestLinksLeadingToThemselvesAreNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	addr := startSite(t, &Server{Path: served})
+
+	// Made after the server starts, so they are removed before it stops: a
+	// request stuck on one would otherwise hold the test back.
+	link(t, "self", served, "self")
+	link(t, "there", served, "back")
+	link(t, "back", served, "there")
+
+	// get gives up on a request after a few seconds.
+	for _, target := range []string{"/self", "/self/", "/self/page.txt", "/back", "/there/page.txt"} {
+		t.Run(target, func(t *testing.T) {
+			wantNotFound(t, addr, target)
+		})
+	}
+	wantBody(t, addr, "/?output=plain-list", "page.txt\n")
 }
