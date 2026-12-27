@@ -753,6 +753,18 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			target: "/s/a%3Ftoken=eyJhbGciOiJIUzI1NiJ9.e30.c2ln/plan.txt",
 			want:   `REDIR "/s/a%3Ftoken=REDACTED/plan.txt" -> "/files/a%3Ftoken=REDACTED/plan.txt"` + temporary,
 		},
+		{
+			name:   "token in the path after an encoded question mark, sent on in a parameter",
+			rule:   "/s/:splat /new?from=:splat temporary",
+			target: "/s/a%3Ftoken=x.token=eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
+			want:   `REDIR "/s/a%3Ftoken=x.token=REDACTED" -> "/new?from=a%3Ftoken%3Dx.token%3DREDACTED"` + temporary,
+		},
+		{
+			name:   "token in the path after an encoded question mark, sent on without the text before it",
+			rule:   "/s/:a/:b /files/:b temporary",
+			target: "/s/a%3Ftoken=/eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
+			want:   `REDIR "/s/a%3Ftoken=/REDACTED" -> "/files/REDACTED"` + temporary,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1143,6 +1155,96 @@ func TestRequestLogHidesToken(t *testing.T) {
 			target:      "/a%3Ftoken=xy" + noAlgHeader + ".e30.c2ln",
 			noJWT:       true,
 			wantRequest: `GET "/a?token=xyeyJ0eXAiOiJKV1QifQ.e30.c2ln" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after the word token twice",
+			target:      "/a%3Ftoken=token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a token, a dot and the word token",
+			target:      "/a%3Ftoken=" + other + ".token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED.token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a value with a dot and the word token",
+			target:      "/a%3Ftoken=x.token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=x.token=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after another one and the word token",
+			target:      "/a%3Ftoken=" + other + "token=" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED=REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after another one",
+			target:      "/a%3Ftoken=" + other + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path in quotes",
+			target:      "/a%3Ftoken=%22" + unsigned + "%22/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token="REDACTED"/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after the word Bearer",
+			target:      "/a%3Ftoken=Bearer%20" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=Bearer REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a dot",
+			target:      "/a%3Ftoken=." + unsigned + "/b.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=.REDACTED/b.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a second equals sign",
+			target:      "/a%3Ftoken==" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token==REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after a zero width space",
+			target:      "/a%3Ftoken=%E2%80%8B" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a?token=\u200bREDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path right after letters",
+			target:      "/a%3Ftoken=xy" + unsigned + ".txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=xyREDACTED.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "tokens in later parts of the path",
+			target:      "/a%3Ftoken=x/" + unsigned + "/b%26c=" + other + "/d.txt",
+			noJWT:       true,
+			wantRequest: `GET "/a?token=x/REDACTED/b&c=REDACTED/d.txt" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "encoded token in the path after the word token encoded twice",
+			target:      "/a%253F%2574oken%253D%2522" + url.PathEscape(percentEncode(unsigned)) + "%2522",
+			noJWT:       true,
+			wantRequest: `GET "/a%3F%74oken%3D%22REDACTED%22" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path after an encoded word token and a cut off escape",
+			target:      "/a%253Ftoken%253D%254" + unsigned,
+			noJWT:       true,
+			wantRequest: `GET "/a%3Ftoken%3D%4REDACTED" -- HTTP/1.1 404 Not Found`,
+		},
+		{
+			name:        "token in the path copied under a parameter",
+			target:      "/a%3Ftoken=" + unsigned + "?x=" + percentEncode(unsigned),
+			noJWT:       true,
+			wantRequest: `GET "/a?token=REDACTED?x=REDACTED" -- HTTP/1.1 404 Not Found`,
 		},
 	}
 
