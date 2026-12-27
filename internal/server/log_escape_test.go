@@ -144,6 +144,7 @@ func TestWarningsHideTokens(t *testing.T) {
 		"open/" + token + "/b.txt":      "hello",
 
 		"home/" + token + "/index.html/b.txt": "hello",
+		"shut/lost.txt":                       "hello",
 	}
 	locked := []string{"docs/" + token + "/lost.txt", "notes/" + token + "/README.md"}
 
@@ -151,7 +152,8 @@ func TestWarningsHideTokens(t *testing.T) {
 		name        string
 		target      string
 		header      string
-		permissions bool // whether the warning comes from what files allow
+		permissions bool   // whether the warning comes from what files allow
+		link        string // a link to shut/lost.txt
 		wantWarning []string
 	}{
 		{
@@ -198,6 +200,13 @@ func TestWarningsHideTokens(t *testing.T) {
 			wantWarning: []string{"notes/REDACTED/README.md", "permission denied"},
 		},
 		{
+			name:        "listing without a link that can't be followed",
+			target:      "/open/" + token + "/?output=json&token=" + token,
+			permissions: true,
+			link:        "open/" + token + "/lost.txt",
+			wantWarning: []string{"/open/REDACTED/lost.txt", "permission denied"},
+		},
+		{
 			name:        "refused file",
 			target:      "/home/" + token + "/?token=" + token,
 			wantWarning: []string{"refused to serve", "/home/REDACTED/index.html"},
@@ -226,6 +235,11 @@ func TestWarningsHideTokens(t *testing.T) {
 				if err := os.Chmod(filepath.Join(s.Path, name), 0o000); err != nil {
 					t.Fatalf("failed to lock %q: %v", name, err)
 				}
+			}
+
+			if tt.link != "" {
+				link(t, filepath.Join(s.Path, "shut", "lost.txt"), s.Path, tt.link)
+				lockFolder(t, filepath.Join(s.Path, "shut"))
 			}
 
 			var headers []string

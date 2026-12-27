@@ -1196,3 +1196,32 @@ func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
 		})
 	}
 }
+
+func TestListingLogsOnlyTheEntriesItFailsToLookUp(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":        "page",
+		"app.yaml":        "# keep private",
+		"locked/note.txt": "note",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"vault/note.txt": outsideContent})
+	link(t, "../locked/note.txt", served, "links/unreachable.txt")
+	link(t, "../page.txt", served, "links/page.txt")
+	link(t, parent+"/outside.txt", served, "links/outside.txt")
+	link(t, parent+"/vault/note.txt", served, "links/vault.txt")
+	link(t, "../app.yaml", served, "links/settings.txt")
+	link(t, "loop.txt", served, "links/loop.txt")
+	link(t, "nowhere.txt", served, "links/broken.txt")
+
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, SettingsFile: filepath.Join(served, "app.yaml"), LogOutput: &logged})
+	lockFolder(t, filepath.Join(served, "locked"))
+	lockFolder(t, filepath.Join(parent, "vault"))
+
+	wantBody(t, addr, "/links/?output=plain-list", "page.txt\n")
+
+	warnings := logged.warningsSince(0)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "unreachable.txt") || !strings.Contains(warnings[0], "permission denied") {
+		t.Errorf("GET /links/ logged the warnings %q, want one that unreachable.txt was left out because of its permissions", warnings)
+	}
+}
