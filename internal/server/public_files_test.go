@@ -1406,6 +1406,66 @@ func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
 	}
 }
 
+// A deploy can replace the page, a link, with a regular file and back.
+func TestCustomNotFoundPageSwitchedBetweenALinkAndAFileIsSent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows can't replace a file that is being read")
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"real.html": "custom page"})
+	link(t, "real.html", parent, "404.html")
+	page := filepath.Join(parent, "404.html")
+	s := &Server{Path: served, CustomNotFoundPage: page}
+	startSite(t, s)
+	site := s.router()
+
+	stop := make(chan struct{})
+	var switcher sync.WaitGroup
+	switcher.Go(func() {
+		next := page + ".new"
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			// Each state lasts long enough for a request to meet one change at most.
+			time.Sleep(100 * time.Microsecond)
+			if err := errors.Join(os.WriteFile(next, []byte("custom page"), 0o644), os.Rename(next, page)); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(100 * time.Microsecond)
+			if err := errors.Join(os.Symlink("real.html", next), os.Rename(next, page)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	t.Cleanup(func() {
+		close(stop)
+		switcher.Wait()
+	})
+
+	// Few requests arrive at the moment of a change, so there are many of them,
+	// given to the server without a connection.
+	deadline := time.Now().Add(2 * time.Second)
+	var visitors sync.WaitGroup
+	for range 4 {
+		visitors.Go(func() {
+			for time.Now().Before(deadline) && !t.Failed() {
+				got := httptest.NewRecorder()
+				site.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/missing", nil))
+				if got.Code != http.StatusNotFound || got.Body.String() != "custom page" {
+					t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.Code, got.Body.String())
+				}
+			}
+		})
+	}
+	visitors.Wait()
+}
+
 func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 	page := strings.Repeat("custom page\n", 1000)
 
