@@ -65,6 +65,8 @@ subfolder/
 file.txt
 ```
 
+In both of these outputs, control characters in names, such as a new line, are written in escaped form (for example `\n` or `\x1b`).
+
 If an unsupported format is specified, the server will return a 400 Bad Request error with a message indicating the supported formats.
 
 ### Disabling directory listing

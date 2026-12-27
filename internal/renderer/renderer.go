@@ -7,7 +7,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Renderer defines the interface for directory listing renderers.
@@ -52,6 +55,23 @@ func Render(format string, config Config, w http.ResponseWriter, files []os.File
 	}
 
 	return UnsupportedFormatError{Format: format}
+}
+
+// escapeControls returns name with its control characters written as escape
+// sequences such as \n or \x1b. Any other byte, valid UTF-8 or not, is kept.
+func escapeControls(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); {
+		r, size := utf8.DecodeRuneInString(name[i:])
+		if unicode.IsControl(r) {
+			quoted := strconv.QuoteRune(r)
+			b.WriteString(quoted[1 : len(quoted)-1])
+		} else {
+			b.WriteString(name[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }
 
 // GetSupportedFormats returns a list of supported formats.
