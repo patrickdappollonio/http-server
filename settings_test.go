@@ -2124,6 +2124,9 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a file with a name written as an alias", settingsRun{Files: map[string]string{
 			file: "username: bobfake\npassword: hunter2-fake\ntitle: &name banner\n*name : fake\n",
 		}}},
+		{"a file with other settings left as empty text", settingsRun{Files: map[string]string{
+			file: "username: bobfake\npassword: hunter2-fake\npath: \"\"\netag-max-size: \"\"\ncustom-404-code: \"\"\n",
+		}}},
 		{"a file with other settings left without a value", settingsRun{Files: map[string]string{
 			file: "username: bobfake\npassword: hunter2-fake\ntitle:\njwt-key: ~\nforce-download-extensions:\n",
 		}}},
