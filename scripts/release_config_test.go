@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -278,5 +279,24 @@ func TestTestJobsCannotPublish(t *testing.T) {
 				t.Errorf("%s job %q has permissions %v, want %v", path, name, got, want)
 			}
 		}
+	}
+}
+
+func TestBuildsUseAPatchedGo(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The workflows install the Go version that go.mod names.
+	var named string
+	for line := range strings.Lines(string(data)) {
+		if value, ok := strings.CutPrefix(line, "go "); ok {
+			named = "go" + strings.TrimSpace(value)
+		}
+	}
+
+	if version.Compare(named, "go1.26.12") < 0 {
+		t.Errorf("go.mod names %q, want go1.26.12 or later", named)
 	}
 }
