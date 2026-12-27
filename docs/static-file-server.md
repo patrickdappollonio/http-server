@@ -10,7 +10,7 @@ The core nature of `http-server` is to be a static file server. You can serve an
 
 The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file.
 
-The files served are type-hinted and their `Content-Type` header set through this method. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
+The files served are type-hinted and their `Content-Type` header set through this method. File extensions count in any letter case, so `photo.JPG` is served like `photo.jpg`. Every answer carries the header `X-Content-Type-Options: nosniff`, so browsers use that type instead of guessing one: a script or stylesheet only loads in a page if its file has the usual extension. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
 
 ## Slow and idle connections
 

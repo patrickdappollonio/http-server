@@ -19,6 +19,9 @@ func (s *Server) router() http.Handler {
 	// Allow logging all request to our custom logger
 	r.Use(middlewares.LogRequest(s.LogOutput, logFormat, "token"))
 
+	// Keep browsers from guessing the type of any answer
+	r.Use(middlewares.NoSniff)
+
 	// Recover the request in case of a panic
 	r.Use(middleware.Recoverer)
 
