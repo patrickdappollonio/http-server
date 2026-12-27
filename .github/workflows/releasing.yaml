@@ -7,6 +7,7 @@ on:
 jobs:
   goreleaser:
     name: Release Application
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -36,13 +37,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Moves "latest" and the major tag only for the highest stable version.
-  # Jobs run one at a time, in order, and none is dropped while queued, so
-  # overlapping releases cannot leave a shared tag on an older version. The
-  # decision uses the tags that exist when the job runs, not when it queued.
+  # Moves "latest" and the major tag only for the highest stable version among
+  # the tags that exist when the job runs. Jobs run one at a time, in no
+  # promised order, and up to 100 can wait.
   shared-tags:
     name: Update shared image tags
     needs: goreleaser
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
     concurrency:
       group: shared-image-tags
@@ -65,6 +66,7 @@ jobs:
           IMAGE: ghcr.io/patrickdappollonio/docker-http-server
           TAG: ${{ github.ref_name }}
         run: |
-          for name in $(scripts/release-tags.sh "$TAG"); do
+          names="$(scripts/release-tags.sh "$TAG")"
+          for name in $names; do
             docker buildx imagetools create --tag "$IMAGE:$name" "$IMAGE:$TAG"
           done

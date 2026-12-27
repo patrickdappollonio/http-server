@@ -62,7 +62,7 @@ dockers:
       - '--label=org.opencontainers.image.created={{ time "2006-01-02T15:04:05Z07:00" }}'
       - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
 docker_manifests:
-  - name_template: "ghcr.io/patrickdappollonio/docker-http-server:v{{ .RawVersion }}"
+  - name_template: "ghcr.io/patrickdappollonio/docker-http-server:{{ .Tag }}"
     image_templates:
       - "ghcr.io/patrickdappollonio/docker-http-server:{{ .Tag }}-amd64"
       - "ghcr.io/patrickdappollonio/docker-http-server:{{ .Tag }}-arm64"
