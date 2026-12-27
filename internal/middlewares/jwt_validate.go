@@ -63,7 +63,7 @@ func hasTokenShape(value string) bool {
 		return false
 	}
 
-	var header map[string]any
+	var header map[isAlg]json.RawMessage
 	for i, part := range parts {
 		decoded, err := base64.RawURLEncoding.DecodeString(part)
 		if err != nil {
@@ -74,8 +74,18 @@ func hasTokenShape(value string) bool {
 		}
 	}
 
-	alg, _ := header["alg"].(string)
-	return alg != ""
+	var alg string
+	return json.Unmarshal(header[true], &alg) == nil && alg != ""
+}
+
+// isAlg keeps of a member name only whether it is "alg", so that a header with
+// many members does not fill a map with them.
+type isAlg bool
+
+// UnmarshalText sets k from the name of a member.
+func (k *isAlg) UnmarshalText(name []byte) error {
+	*k = string(name) == "alg"
+	return nil
 }
 
 // bearerToken returns the JWT token in the Authorization header of r: what
