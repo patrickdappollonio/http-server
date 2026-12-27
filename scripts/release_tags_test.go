@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,15 +10,9 @@ import (
 	"testing"
 )
 
-// moved runs release-tags.sh for tag inside a throwaway repository that
-// holds the given tags, and returns the shared tags it says to move.
-func moved(t *testing.T, tag string, existing ...string) []string {
+// repoWith returns a throwaway git repository that holds the given tags.
+func repoWith(t *testing.T, tags ...string) string {
 	t.Helper()
-
-	script, err := filepath.Abs("release-tags.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	dir := t.TempDir()
 	git := func(args ...string) {
@@ -36,12 +31,24 @@ func moved(t *testing.T, tag string, existing ...string) []string {
 
 	git("init", "-q")
 	git("commit", "-q", "--allow-empty", "-m", "init")
-	for _, e := range append(existing, tag) {
-		git("tag", e)
+	for _, tag := range tags {
+		git("tag", tag)
+	}
+	return dir
+}
+
+// moved runs release-tags.sh for tag inside a repository that also holds the
+// existing tags, and returns the shared tags it says to move.
+func moved(t *testing.T, tag string, existing ...string) []string {
+	t.Helper()
+
+	script, err := filepath.Abs("release-tags.sh")
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	cmd := exec.Command("bash", script, tag)
-	cmd.Dir = dir
+	cmd.Dir = repoWith(t, append(existing, tag)...)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("release-tags.sh %s: %v", tag, err)
@@ -79,5 +86,17 @@ func TestReleaseTags(t *testing.T) {
 				t.Errorf("releasing %s with %v present: moved %v, want %v", tt.tag, tt.existing, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestReleaseTagsFailsWhenTagsCannotBeListed(t *testing.T) {
+	cmd := exec.Command("bash", "release-tags.sh", "v1.0.0")
+	cmd.Env = append(os.Environ(), "GIT_DIR="+filepath.Join(t.TempDir(), "missing"))
+
+	out, err := cmd.Output()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Errorf("release-tags.sh with a failing git: error = %v, output %q, want a non-zero exit", err, out)
 	}
 }
