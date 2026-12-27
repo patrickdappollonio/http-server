@@ -411,6 +411,24 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			target:       "/go?token=" + token + "&session=" + first + "%09" + second + "&a=1",
 			wantLocation: "https://example.test/x?a=1",
 		},
+		{
+			name:         "captured path of this site behind a dot segment and a backslash stays on it and keeps the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=/.%2F%5Cother.example&key=" + token + "&token=" + token,
+			wantLocation: "/%5Cother.example?key=" + token,
+		},
+		{
+			name:         "captured path of this site behind a tab keeps the token",
+			rule:         "/go?next=:next&key=:key :next?key=:key temporary",
+			target:       "/go?next=%09/account&key=" + token + "&token=" + token,
+			wantLocation: "/account?key=" + token,
+		},
+		{
+			name:         "captured path of this site keeps the token when the query is kept",
+			rule:         "/go?next=:next?! :next temporary",
+			target:       "/go?next=/account&a=1&token=" + token,
+			wantLocation: "/account?a=1&token=" + token,
+		},
 	}
 
 	for _, tt := range tests {
