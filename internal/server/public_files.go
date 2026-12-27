@@ -241,6 +241,24 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 	return location, nil
 }
 
+// openNotFoundPage opens the custom 404 page, with the second look that
+// usePublic gives other files.
+func (s *Server) openNotFoundPage() (*os.File, error) {
+	open := func() (*os.File, error) {
+		location, err := s.resolveNotFoundPage()
+		if err != nil {
+			return nil, err
+		}
+		return s.openChecked(os.Stat, os.Open, location)
+	}
+
+	f, err := open()
+	if isMissing(err) {
+		return open()
+	}
+	return f, err
+}
+
 // isRegular returns true for files with stored content, unlike pipes and
 // devices. Go reports some of them on Windows, like cloud files, as irregular.
 func isRegular(info os.FileInfo) bool {
