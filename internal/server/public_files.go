@@ -4,16 +4,25 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
 
-// maxLinks is how many links a path can go through before it counts as a loop.
-const maxLinks = 255
+// A path that goes through more links than maxLinks, the limit Linux has, or
+// more segments than maxSegments, those of its links included, is a loop.
+const (
+	maxLinks    = 40
+	maxSegments = 1000
+)
+
+// errLoop is returned for paths that go over the limits.
+var errLoop = errors.New("path goes through too many links or folders")
 
 // errNotPublic is returned for files that exist but are not for visitors.
 var errNotPublic = errors.New("file is not public")
@@ -54,7 +63,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	location, err := evalLinks(filepath.Join(root, name))
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
+		if errors.Is(err, errLoop) || !errors.Is(err, fs.ErrNotExist) && hasLink(root, name) {
 			// The failure may describe something outside the served folder.
 			return "", "", errNotPublic
 		}
@@ -218,13 +227,49 @@ func isRegular(info os.FileInfo) bool {
 	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
+// LoadedFile identifies a file that was read at startup.
+type LoadedFile struct {
+	info os.FileInfo
+
+	// While a file is open, the system can't give its identity to a new one.
+	file *os.File
+}
+
+// ReadLoadedFile returns the contents and the identity of the regular file at
+// location, both taken from the same open file.
+func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
+	f, err := os.Open(location)
+	if err != nil {
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	// Windows doesn't let anyone replace a file that is open.
+	if runtime.GOOS == "windows" {
+		f.Close()
+	}
+
+	return data, &LoadedFile{info: info, file: f}, nil
+}
+
 // privateFiles describes the settings and rules files, both the ones read at
 // startup and the ones their paths lead to now, whatever their real names are.
 func (s *Server) privateFiles() []os.FileInfo {
 	var files []os.FileInfo
-	for _, loaded := range []os.FileInfo{s.loadedSettings, s.loadedRules} {
+	for _, loaded := range []*LoadedFile{s.LoadedSettings, s.loadedRules} {
 		if loaded != nil {
-			files = append(files, loaded)
+			files = append(files, loaded.info)
 		}
 	}
 	for _, location := range []string{s.SettingsFile, s.getPathToRedirectionsFile()} {
@@ -242,10 +287,18 @@ func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 	})
 }
 
-// hasLink returns true if any segment of name, inside root, is a link.
+// hasLink returns true if a segment of name, inside root, is a link that can
+// be reached.
 func hasLink(root, name string) bool {
-	for ; name != "."; name = filepath.Dir(name) {
-		if info, err := os.Lstat(filepath.Join(root, name)); err == nil && isLink(info) { //nolint:gosec // only looks for links; files are opened through os.Root
+	location := root
+	for segment := range strings.SplitSeq(name, string(filepath.Separator)) {
+		location = filepath.Join(location, segment)
+
+		info, err := os.Lstat(location) //nolint:gosec // only looks for links; files are opened through os.Root
+		if err != nil {
+			return false
+		}
+		if isLink(info) {
 			return true
 		}
 	}
@@ -266,13 +319,19 @@ func evalLinks(location string) (string, error) {
 	resolved := volume + separator
 	pending := strings.Split(location[len(volume):], separator)
 
-	for links := 0; len(pending) > 0; {
+	for links, segments := 0, 0; len(pending) > 0; {
 		segment := pending[0]
 		pending = pending[1:]
 
 		if segment == "" || segment == "." {
 			continue
 		}
+
+		segments++
+		if segments > maxSegments {
+			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+		}
+
 		if segment == ".." {
 			resolved = filepath.Dir(resolved)
 			continue
@@ -302,7 +361,7 @@ func evalLinks(location string) (string, error) {
 
 		links++
 		if links > maxLinks {
-			return "", fmt.Errorf("too many links in %q", location)
+			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
 		}
 
 		target = filepath.FromSlash(target)

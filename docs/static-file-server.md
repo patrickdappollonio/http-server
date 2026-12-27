@@ -5,11 +5,12 @@ The core nature of `http-server` is to be a static file server. You can serve an
 * **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup stay hidden until the server stops.
 * **Links leading outside the served folder.** They are not listed and answer `404 Not Found`. This can't be turned off: to serve such files, copy them into the served folder or mount them there. Links between files in the served folder work, and the served folder itself can be a link.
 * **Named pipes, devices and broken links.** They are not listed and answer `404 Not Found`.
-* **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission.
+* **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
+* **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission. If the served folder itself can't be read, the server stops at startup.
 
 The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file.
 
-The files served are type-hinted and their `Content-Type` header set through this method. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
+The files served are type-hinted and their `Content-Type` header set through this method. File extensions count in any letter case, so `photo.JPG` is served like `photo.jpg`. Every answer carries the header `X-Content-Type-Options: nosniff`, so browsers use that type instead of guessing one: a script or stylesheet only loads in a page if its file has the usual extension. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
 
 ## Slow and idle connections
 

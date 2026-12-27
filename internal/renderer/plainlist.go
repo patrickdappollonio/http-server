@@ -25,7 +25,7 @@ func (r *PlainListRenderer) Render(_ Config, w http.ResponseWriter, files []os.F
 	var output strings.Builder
 
 	for _, file := range files {
-		name := file.Name()
+		name := escapeControls(file.Name())
 		if file.IsDir() {
 			name += "/"
 		}

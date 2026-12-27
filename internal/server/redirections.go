@@ -30,7 +30,7 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 		return fmt.Errorf("redirections file %q is not a regular file", s.getPathToRedirectionsFile())
 	}
 
-	b, err := os.ReadFile(s.getPathToRedirectionsFile())
+	b, loaded, err := ReadLoadedFile(s.getPathToRedirectionsFile())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -54,6 +54,6 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 
 	// Set the redirections engine
 	s.redirects = engine
-	s.loadedRules = info
+	s.loadedRules = loaded
 	return nil
 }

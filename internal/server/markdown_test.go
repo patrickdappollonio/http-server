@@ -32,6 +32,9 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		{"footnote", "Text[^1].\n\n[^1]: The note.\n", []string{`<a href="#fn:1"`, `<li id="fn:1">`, "The note."}},
 		{"admonition", "> [!WARNING]\n> Take *care*.\n", []string{`<div class="admonition admonition-warning">`, "<strong>Warning</strong>", "Take <em>care</em>."}},
 		{"unknown admonition", "> [!Custom]\n> Text.\n", []string{`<div class="admonition admonition-custom">`, "<strong>Custom</strong>"}},
+		{"admonition starting with an accented letter", "> [!Élan]\n> Text.\n", []string{`<div class="admonition admonition-élan">`, "<strong>Élan</strong>"}},
+		{"admonition in a script without capitals", "> [!注意]\n> Text.\n", []string{"<strong>注意</strong>"}},
+		{"admonition in a script that capitalizes no first letters", "> [!შენიშვნა]\n> Text.\n", []string{"<strong>შენიშვნა</strong>"}},
 		{"diagram", "```mermaid\ngraph TD; A-->B;\n```\n", []string{`<pre class="mermaid">graph TD; A--&gt;B;`, `/mermaid-11.17.2.min.js"></script>`, "mermaid.initialize("}},
 		{"heading anchor", "## Some title\n", []string{`<h2 class="content-header" id="some-title">Some title<a href="#some-title"`}},
 		{"image aligned to the right", "![photo](a.png#align-right)\n", []string{`<img src="a.png" align="right" alt="photo">`}},
@@ -232,8 +235,7 @@ var mermaidVersionForms = []*regexp.Regexp{
 }
 
 func TestDiagramScriptIsAtLeastTheReleaseWithoutKnownScriptProblems(t *testing.T) {
-	// 11.16.1 is the first Mermaid 11 release with a fix for every published
-	// advisory about diagram text running scripts in the reader's browser.
+	// 11.16.1 is the first 11.x release with a fix for every published advisory.
 	oldest := []int{11, 16, 1}
 
 	files, targets := markdownPages("```mermaid\ngraph TD; A-->B;\n```\n")

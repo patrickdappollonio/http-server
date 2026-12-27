@@ -377,6 +377,67 @@ func settingsStylesheetJourneys(t *testing.T, bin string) {
 			settingsExpectContains(t, out, "is outside the server's path")
 		})
 	}
+
+	unavailable := []struct {
+		name  string
+		sheet string
+		files map[string]string
+		setup func(t *testing.T, dir string)
+	}{
+		{
+			"that is a link leading out of the served folder", "site/theme.css",
+			map[string]string{"site/": "", "theme.css": "body {}"}, settingsLink("../theme.css", "site/theme.css"),
+		},
+		{
+			"behind a folder link leading out of the served folder", "site/assets/theme.css",
+			map[string]string{"site/": "", "private/theme.css": "body {}"}, settingsLink("../private", "site/assets"),
+		},
+		{"with a name that is never served", "site/.http-server.css", map[string]string{"site/.http-server.css": "body {}"}, nil},
+		{"that is the rules file", "site/theme.css", map[string]string{"site/_redirections": "/old /new temporary\n"}, settingsLink("_redirections", "site/theme.css")},
+		{
+			"that the server can't read", "site/theme.css", map[string]string{"site/theme.css": "body {}"},
+			func(t *testing.T, dir string) {
+				location := filepath.Join(dir, "site", "theme.css")
+				if err := os.Chmod(location, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(location); err == nil {
+					t.Skip("this user can read a file whatever its mode")
+				}
+			},
+		},
+	}
+
+	for _, tt := range unavailable {
+		t.Run("a stylesheet "+tt.name+" stops startup", func(t *testing.T) {
+			out := settingsRun{
+				Files: tt.files,
+				Setup: tt.setup,
+				Args:  []string{"--path", "site", "--custom-css-file", tt.sheet},
+			}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, strconv.Quote(tt.sheet))
+		})
+	}
+
+	t.Run("a stylesheet visitors can't get is not named when it may hold a secret", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"site/": "", "theme.css": "body {}"},
+			Setup: settingsLink("../theme.css", "site/password=hunter2-fake"),
+			Args:  []string{"--path", "site", "--custom-css-file", "site/password=hunter2-fake"},
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"custom-css-file"`)
+		settingsExpectAbsent(t, out, "hunter2-fake")
+	})
+
+	t.Run("a stylesheet that is a link inside the served folder starts the server", func(t *testing.T) {
+		settingsRun{
+			Files: map[string]string{"site/assets/theme.css": "body {}"},
+			Setup: settingsLink("assets/theme.css", "site/theme.css"),
+			Args:  []string{"--path", "site", "--custom-css-file", "site/theme.css"},
+		}.start(t, bin).serving(t)
+	})
 }
 
 // settingsWordJourneys covers words in the command line that are not flags.
@@ -1980,6 +2041,57 @@ func TestSettingsFileRecordedOnServer(t *testing.T) {
 
 		if srv.SettingsFile != "" {
 			t.Errorf("expected no settings file, got %q", srv.SettingsFile)
+		}
+	})
+}
+
+func TestServedFolderMustBeReadable(t *testing.T) {
+	bin := settingsBuild(t)
+
+	// The program can enter a folder with this mode but not read it.
+	lock := func(name string) func(*testing.T, string) {
+		return func(t *testing.T, dir string) {
+			location := filepath.Join(dir, name)
+			if err := os.Chmod(location, 0o311); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(location, 0o755) })
+			if _, err := os.ReadDir(location); err == nil {
+				t.Skip("this user can read a folder whatever its mode")
+			}
+		}
+	}
+
+	t.Run("a folder that can only be entered stops startup", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"site/page.txt": "page"},
+			Args:  []string{"--path", "site"},
+			Setup: lock("site"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"site"`, "permission denied")
+	})
+
+	t.Run("a folder whose name may hold a secret is not named", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"password=hunter2-fake/page.txt": "page"},
+			Args:  []string{"--path", "./password=hunter2-fake"},
+			Setup: lock("password=hunter2-fake"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "permission denied")
+		settingsExpectAbsent(t, out, "hunter2-fake")
+	})
+
+	t.Run("an empty folder starts the server", func(t *testing.T) {
+		s := settingsRun{
+			Files: map[string]string{"site/": ""},
+			Args:  []string{"--path", "site"},
+		}.start(t, bin)
+		s.serving(t)
+
+		if got := s.get(t, "/?output=plain-list", "", "", ""); got.Status != http.StatusOK || got.Body != "" {
+			t.Errorf("GET / = %d %q, want an empty listing", got.Status, got.Body)
 		}
 	})
 }

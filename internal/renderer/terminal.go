@@ -27,9 +27,9 @@ func (r *TerminalRenderer) Render(config Config, w http.ResponseWriter, files []
 	var buf bytes.Buffer
 	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
 
-	fmt.Fprintf(tw, "Current directory: %s\n", config.CurrentPath)
+	fmt.Fprintf(tw, "Current directory: %s\n", escapeControls(config.CurrentPath))
 	if config.ParentPath != "" {
-		fmt.Fprintf(tw, "Parent directory: %s\n", config.ParentPath)
+		fmt.Fprintf(tw, "Parent directory: %s\n", escapeControls(config.ParentPath))
 	}
 	fmt.Fprintf(tw, "\n")
 
@@ -46,7 +46,7 @@ func (r *TerminalRenderer) Render(config Config, w http.ResponseWriter, files []
 
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\n",
 			fileType,
-			file.Name(),
+			escapeControls(file.Name()),
 			file.Size(),
 			file.ModTime().Format(time.RFC3339),
 		)

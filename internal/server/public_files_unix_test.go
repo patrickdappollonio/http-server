@@ -3,9 +3,13 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -126,6 +130,113 @@ func TestFolderWithoutItsSlashRedirectsOnThisSite(t *testing.T) {
 
 			if listing := get(t, addr, tt.wantLocation); listing.status != http.StatusOK || !strings.Contains(listing.body, "page.txt") {
 				t.Errorf("GET %s = %d, want a listing with page.txt", tt.wantLocation, listing.status)
+			}
+		})
+	}
+}
+
+func TestTextListingsEscapeControlCharacters(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"new\nline.txt":            "page",
+		"\x1b[2Jcolor.txt":         "page",
+		"tab\tdelete\x7f.txt":      "page",
+		"next\u0085line\u009b.txt": "page",
+		"party 🎉.txt":              "page",
+		`back\slash.txt`:           "page",
+		"fol\nder/sub/page.txt":    "page",
+	})
+	names := []string{`new\nline.txt`, `\x1b[2Jcolor.txt`, `tab\tdelete\x7f.txt`, `next\u0085line\u009b.txt`, "party 🎉.txt", `back\slash.txt`}
+
+	// Not every file system takes names that are not valid UTF-8.
+	if err := os.WriteFile(filepath.Join(served, "caf\xe9\x9b.txt"), []byte("latin"), 0o644); err == nil {
+		names = append(names, "caf\xe9\x9b.txt")
+	}
+	addr := startSite(t, &Server{Path: served})
+
+	t.Run("plain list", func(t *testing.T) {
+		lines := strings.Split(get(t, addr, "/?output=plain-list").body, "\n")
+		for _, name := range append(names, `fol\nder/`) {
+			if !slices.Contains(lines, name) {
+				t.Errorf("GET / lists %q, want a line with %q", lines, name)
+			}
+		}
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		body := get(t, addr, "/?output=terminal").body
+		for _, name := range append(names, `fol\nder`) {
+			if !strings.Contains(body, "  "+name+"  ") {
+				t.Errorf("GET / lists %q, want %q in it", body, name)
+			}
+		}
+	})
+
+	t.Run("folder lines of the terminal", func(t *testing.T) {
+		body := get(t, addr, "/fol%0Ader/sub/?output=terminal").body
+		for _, line := range []string{"Current directory: /fol\\nder/sub/\n", "Parent directory: /fol\\nder/\n"} {
+			if !strings.Contains(body, line) {
+				t.Errorf("GET /fol%%0Ader/sub/ lists %q, want the line %q", body, line)
+			}
+		}
+	})
+}
+
+// openInBrowser returns the page at address as a browser holds it after running
+// its scripts, and skips the test where no browser it knows is installed.
+func openInBrowser(t *testing.T, address string) string {
+	t.Helper()
+
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome-headless-shell"} {
+		browser, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		page, err := exec.CommandContext(ctx, browser, "--headless", "--disable-gpu", "--user-data-dir="+t.TempDir(), "--dump-dom", address).Output()
+		if err != nil {
+			t.Fatalf("%s can't open %q: %v", name, address, err)
+		}
+		return string(page)
+	}
+
+	t.Skip("no Chrome or Chromium is installed")
+	return ""
+}
+
+func TestAddressHighlightsTheFilesItNames(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"page.txt":       "page",
+		"other.txt":      "other",
+		`back\slash.txt`: "page",
+		`end\`:           "page",
+	})
+	addr := startSite(t, &Server{Path: served})
+	highlighted := regexp.MustCompile(`data-name="([^"]*)" class="file-selected"`)
+
+	tests := []struct {
+		name  string
+		hash  string
+		wants []string
+	}{
+		{name: "one file", hash: "f:page.txt", wants: []string{"page.txt"}},
+		{name: "no file", hash: "f:missing.txt"},
+		{name: "a backslash in a name", hash: `f:back\slash.txt`, wants: []string{`back\slash.txt`}},
+		{name: "a backslash at the end of a name", hash: `f:end\/f:page.txt`, wants: []string{`end\`, "page.txt"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := openInBrowser(t, "http://"+addr+"/#"+tt.hash)
+
+			var got []string
+			for _, match := range highlighted.FindAllStringSubmatch(page, -1) {
+				got = append(got, match[1])
+			}
+			if !slices.Equal(got, tt.wants) {
+				t.Errorf("/#%s highlights %q, want %q", tt.hash, got, tt.wants)
 			}
 		})
 	}

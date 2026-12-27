@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -997,5 +998,107 @@ func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
 		writeFiles(t, served, map[string]string{"mixed/index.md": "Welcome *visitor*"})
 		link(t, "../folder", served, "mixed/README.md")
 		wantListing(t, "/mixed/", "README.md", "Welcome <em>visitor</em>")
+	})
+}
+
+func TestFileExchangedWhileItOpensIsNotServed(t *testing.T) {
+	for name, exchanged := range map[string]string{
+		"for the settings file": "app.yaml",
+		"for a folder":          "folder",
+	} {
+		t.Run(name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"page.txt": "page", "app.yaml": "# keep private", "folder/page.txt": "page"})
+			link(t, "page.txt", served, "current")
+			s := &Server{Path: served, SettingsFile: filepath.Join(served, "app.yaml")}
+
+			f, err := s.openChecked(os.Stat, func(location string) (*os.File, error) {
+				relink(t, exchanged, served, "current")
+				return os.Open(location)
+			}, filepath.Join(served, "current"))
+			if err == nil {
+				f.Close()
+			}
+			if !errors.Is(err, errNotPublic) {
+				t.Errorf("openChecked() of a file exchanged %s returned error %v, want %v", name, err, errNotPublic)
+			}
+		})
+	}
+}
+
+func TestLinksLeadingToThemselvesAreNotFound(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	addr := startSite(t, &Server{Path: served})
+
+	// Made after the server starts, so they are removed before it stops: a
+	// request stuck on one would otherwise hold the test back.
+	link(t, "self", served, "self")
+	link(t, "there", served, "back")
+	link(t, "back", served, "there")
+
+	// get gives up on a request after a few seconds.
+	for _, target := range []string{"/self", "/self/", "/self/page.txt", "/back", "/there/page.txt"} {
+		t.Run(target, func(t *testing.T) {
+			wantNotFound(t, addr, target)
+		})
+	}
+	wantBody(t, addr, "/?output=plain-list", "page.txt\n")
+}
+
+func TestLongPathsAndLinkChainsAnswerInTime(t *testing.T) {
+	// get gives up on a request after a few seconds, which is far more than
+	// any of these takes when the work is bounded.
+	t.Run("a long address below a file", func(t *testing.T) {
+		served := newSite(t, map[string]string{"page.txt": "page"})
+		addr := startSite(t, &Server{Path: served})
+
+		short := get(t, addr, "/page.txt/x")
+		if long := get(t, addr, "/page.txt"+strings.Repeat("/x", 100_000)); long.status != short.status {
+			t.Errorf("GET of a long address below a file = %d, want %d as for a short one", long.status, short.status)
+		}
+	})
+
+	t.Run("a listing of links that each take a detour to the next", func(t *testing.T) {
+		served := newSite(t, map[string]string{"page.txt": "page", "a/page.txt": "page"})
+		addr := startSite(t, &Server{Path: served})
+		link(t, "page.txt", served, "link0")
+		for i := 1; i < 250; i++ {
+			link(t, strings.Repeat("a/../", 800)+fmt.Sprintf("link%d", i-1), served, fmt.Sprintf("link%d", i))
+		}
+
+		got := get(t, addr, "/?output=plain-list")
+		if got.status != http.StatusOK || !strings.Contains(got.body, "link0\n") {
+			t.Errorf("GET / = %d %q, want a listing with link0", got.status, got.body)
+		}
+	})
+}
+
+func TestLinksAndStepsOfAPathHaveALimit(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page", "a/page.txt": "page"})
+	addr := startSite(t, &Server{Path: served})
+
+	t.Run("links leading to links", func(t *testing.T) {
+		link(t, "page.txt", served, "chain1")
+		for i := 2; i <= 41; i++ {
+			link(t, fmt.Sprintf("chain%d", i-1), served, fmt.Sprintf("chain%d", i))
+		}
+		wantBody(t, addr, "/chain40", "page")
+		wantNotFound(t, addr, "/chain41")
+	})
+
+	t.Run("a link with a detour", func(t *testing.T) {
+		link(t, strings.Repeat("a/../", 400)+"page.txt", served, "detour")
+		link(t, strings.Repeat("a/../", 550)+"page.txt", served, "long-detour")
+		wantBody(t, addr, "/detour", "page")
+		wantNotFound(t, addr, "/long-detour")
+	})
+
+	t.Run("folders inside folders", func(t *testing.T) {
+		deep, tooDeep := strings.Repeat("d/", 900), strings.Repeat("d/", 1100)
+		if err := os.MkdirAll(filepath.Join(served, tooDeep), 0o755); err != nil {
+			t.Skipf("paths this long are not available: %v", err)
+		}
+		writeFiles(t, served, map[string]string{deep + "page.txt": "page", tooDeep + "page.txt": "page"})
+		wantBody(t, addr, "/"+deep+"page.txt", "page")
+		wantNotFound(t, addr, "/"+tooDeep+"page.txt")
 	})
 }
