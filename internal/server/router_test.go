@@ -1213,3 +1213,37 @@ func TestJWTSignIn(t *testing.T) {
 		})
 	}
 }
+
+func TestContentTypeComesFromTheExtensionInAnyLetterCase(t *testing.T) {
+	const page = "<!DOCTYPE html><script>visitor()</script>"
+
+	files := map[string]string{
+		"holiday.JPG":  page,
+		"EVIL.MD":      page,
+		"STYLE.CSS":    "body {}",
+		"Script.Js":    "visitor()",
+		"notes.txt":    page,
+		"Makefile":     "all:",
+		"DOCKERFILE":   "FROM scratch",
+		"package.JSON": "{}",
+	}
+	addr := startSite(t, &Server{Path: newSite(t, files)})
+
+	for target, want := range map[string]string{
+		"/holiday.JPG":  "image/jpeg",
+		"/EVIL.MD":      "text/markdown",
+		"/STYLE.CSS":    "text/css",
+		"/Script.Js":    "text/javascript",
+		"/notes.txt":    "text/plain",
+		"/Makefile":     "text/x-makefile",
+		"/DOCKERFILE":   "text/plain",
+		"/package.JSON": "application/json",
+	} {
+		t.Run(target, func(t *testing.T) {
+			got := get(t, addr, target)
+			if contentType, _, _ := strings.Cut(got.header.Get("Content-Type"), ";"); got.status != http.StatusOK || contentType != want {
+				t.Errorf("GET %s = %d with Content-Type %q, want 200 with %q", target, got.status, contentType, want)
+			}
+		})
+	}
+}
