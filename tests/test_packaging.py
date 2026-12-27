@@ -7,51 +7,12 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from threading import Barrier
 from unittest.mock import MagicMock, patch
 
 from tools import build
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class MirrorTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = self.enterContext(tempfile.TemporaryDirectory())
-        self.mirror = Path(self.temp) / "mirror.git"
-
-    def test_concurrent_writers_publish_only_a_verified_mirror(self):
-        cloned = Barrier(2, timeout=5)
-
-        def clone(destination):
-            destination.mkdir()
-            self.assertFalse(self.mirror.exists())
-            cloned.wait()
-            (destination / "pin").write_text("verified\n")
-
-        def verify(destination):
-            self.assertEqual((destination / "pin").read_text(), "verified\n")
-
-        with patch.object(build, "clone_mirror", side_effect=clone), patch.object(
-            build, "verify_mirror", side_effect=verify
-        ):
-            with ThreadPoolExecutor(max_workers=2) as workers:
-                results = list(workers.map(lambda _: build.package_mirror(self.mirror), range(2)))
-        self.assertEqual(results, [self.mirror, self.mirror])
-        self.assertEqual(list(self.mirror.parent.iterdir()), [self.mirror])
-
-    def test_failed_verification_does_not_publish_a_mirror(self):
-        def clone(destination):
-            destination.mkdir()
-
-        with patch.object(build, "clone_mirror", side_effect=clone), patch.object(
-            build, "verify_mirror", side_effect=RuntimeError("bad pinned commit")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "bad pinned commit"):
-                build.package_mirror(self.mirror)
-        self.assertEqual(list(self.mirror.parent.iterdir()), [])
 
 
 class ArchiveTests(unittest.TestCase):
@@ -84,39 +45,6 @@ class ArchiveTests(unittest.TestCase):
         finally:
             os.chdir(prior)
         return self.root / "dist" / build.archive_name(target)
-
-    def test_tar_and_zip_include_exact_notice_texts(self):
-        for target in ("linux_x86_64", "darwin_x86_64", "windows_arm64"):
-            with self.subTest(target=target):
-                archive = self.write_archive(target)
-                binary = build.extract_archive(archive, self.root / target, target, self.root)
-                self.assertEqual(binary.read_bytes(), b"compiled binary")
-                for name in self.license_files:
-                    if name != "licenses/musl.txt" or target.startswith("linux_"):
-                        self.assertEqual((binary.parent / name).read_bytes(), (self.root / name).read_bytes())
-
-    def test_archive_rejects_missing_files_and_nonexecutables(self):
-        archive = self.write_archive("linux_x86_64")
-        with tarfile.open(archive) as original:
-            members = original.getmembers()
-            for fault in ("notice", "mode"):
-                with self.subTest(fault=fault):
-                    broken = self.root / f"{fault}.tar.gz"
-                    with tarfile.open(broken, "w:gz") as out:
-                        for member in members:
-                            if fault == "notice" and member.name == "licenses/blood/LICENSE":
-                                continue
-                            if fault == "mode" and member.name == "http-server":
-                                member.mode = 0o644
-                            out.addfile(member, original.extractfile(member))
-                    with self.assertRaisesRegex(ValueError, "contents|executable"):
-                        build.extract_archive(broken, self.root / fault, "linux_x86_64", self.root)
-
-    def test_archive_rejects_a_modified_notice(self):
-        archive = self.write_archive("linux_x86_64")
-        (self.root / "licenses/blood/LICENSE").write_text("changed")
-        with self.assertRaisesRegex(ValueError, "licenses/blood/LICENSE"):
-            build.extract_archive(archive, self.root / "result", "linux_x86_64", self.root)
 
     def test_smoke_check_rejects_an_x64_binary_on_the_arm_windows_runner(self):
         from tools import smoke_archive

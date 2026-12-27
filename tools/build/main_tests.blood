@@ -1,0 +1,84 @@
+namespace builder
+
+priv fn seed(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let _ = run(["git", "init", "-q", root.clone()])?
+    let _ = run(["git", "-C", root.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "commit", "-qm", "pin", "--allow-empty", "--no-gpg-sign"])?
+    let _ = run(["git", "-C", root.clone(), "tag", "--no-sign", TAG])?
+    run(["git", "-C", root.clone(), "rev-parse", "HEAD"])?.trim()
+}
+
+priv fn contend(root: str, mirror: str, pin: str, ready: std.sync.Atomic<u64>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    package_mirror(mirror, pin) { staged =>
+        assert !std.sys.Fs.exists(mirror)?
+        let _ = ready.fetch_add(1, .AcqRel)
+        let start = std.sys.Clock.now()
+        while ready.load(.Acquire) != 2 {
+            assert std.sys.Clock.now() - start < 5_000_000_000
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        let _ = run(["git", "clone", "-q", "--bare", root.clone(), staged.clone()])?
+    }?
+}
+
+test "concurrent writers publish only a verified mirror" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        let pin = seed(root)?
+        let mirror = temp.join("cache/mirror.git")?
+        let ready = std.sync.Atomic.new<u64>(0)
+        let (one, two) = all {
+            contend(root, mirror, pin, ready)?,
+            contend(root, mirror, pin, ready)?
+        }
+        assert one == mirror && two == mirror
+        verify(mirror, pin)?
+        let entries = std.sys.Fs.list(temp.join("cache")?)?
+        assert entries.len() == 1 && entries[0].name == "mirror.git"
+    }
+}
+
+test "failed verification leaves no mirror or staging files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("source")?
+        let actual = seed(root)?
+        let mirror = temp.join("cache/mirror.git")?
+        let result = package_mirror(mirror, COMMIT) { staged =>
+            let _ = run(["git", "clone", "-q", "--bare", root.clone(), staged.clone()])?
+        } catch { Failure { message } => message.clone(), e => fail e }
+        assert result.contains(actual) && result.contains(COMMIT)
+        assert std.sys.Fs.list(temp.join("cache")?)?.is_empty()
+    }
+}
+
+test "release builds stamp a single development version and preserve target flags" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("options.blood")?
+        std.sys.write_text(path, "pub const VERSION: str = \"development\"\n")?
+        stamp(temp.path(), "2.10.4")?
+        assert std.sys.Fs.read_text(path)? == "pub const VERSION: str = \"2.10.4\"\n"
+        let failed: Option<()> = try stamp(temp.path(), "2.10.4")
+        assert failed.is_none()
+        assert valid_version("2.10.4-rc.1+build_2")
+        assert !valid_version("v2.10.4") && !valid_version("2.10.4-") && !valid_version("2.10.4\"")
+        for (target, triple) in [
+            ("linux_x86_64", "x86_64-unknown-linux-musl"), ("linux_arm64", "aarch64-unknown-linux-musl"),
+            ("darwin_x86_64", "macos-x64"), ("darwin_arm64", "macos-arm64"),
+            ("windows_x86_64", "windows-x64"), ("windows_arm64", "windows-arm64")
+        ] {
+            let cmd = release_command(target, "/work", "/mirror")?
+            assert cmd.args[1] == "--target" && cmd.args[2] == triple
+            assert cmd.args.contains("--lto") == (target == "darwin_x86_64")
+            let .Some(env) = cmd.env else { assert false; return }
+            assert env.contains("BLOOD_CPU=generic")
+            if target.starts_with("darwin_") { assert env.contains("MACOSX_DEPLOYMENT_TARGET=14.4") }
+        }
+    }
+}

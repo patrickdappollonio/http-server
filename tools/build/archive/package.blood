@@ -1,0 +1,10 @@
+Package {
+    name: "distribution"
+    entry: "distribution.main"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "tar", source: .Blood, caps: [] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+}
