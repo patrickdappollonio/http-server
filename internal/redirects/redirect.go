@@ -165,13 +165,21 @@ func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
-		if middlewares.IsTokenParam(pair) || tokens.In(pair) || tokens.In(droppedByBrowsers.Replace(asSent(pair))) {
+		if middlewares.IsTokenParam(pair) || holdsToken(pair, tokens) {
 			continue
 		}
 		kept = append(kept, pair)
 	}
 
 	return strings.Join(kept, "&")
+}
+
+// holdsToken reports whether pair, a part of a raw query, holds one of tokens,
+// whole or split by characters that browsers drop.
+func holdsToken(pair string, tokens *middlewares.Tokens) bool {
+	return tokens.In(pair) ||
+		tokens.In(droppedByBrowsers.Replace(asSent(pair))) ||
+		tokens.In(droppedByBrowsers.Replace(middlewares.FullyDecoded(pair)))
 }
 
 // asSent returns pair, a part of a raw query, with the text of its key and value

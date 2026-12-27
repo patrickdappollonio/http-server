@@ -416,6 +416,13 @@ func objectStart(text []byte) int {
 // span is the part of a text from start up to end.
 type span struct{ start, end int }
 
+// FullyDecoded returns text with its query encoding undone however many times it
+// was applied. What does not decode stays as it is written.
+func FullyDecoded(text string) string {
+	decoded, _ := decodeFully(make([]byte, 0, len(text)), text, nil)
+	return string(decoded)
+}
+
 // decodeFully undoes the query encoding of text however many times it was
 // applied, and writes the result over buffer. It also returns where in text
 // the decoded bytes at edges, which are in order, start.
