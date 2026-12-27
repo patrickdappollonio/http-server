@@ -39,6 +39,8 @@ func Humansize(s int64) string {
 	return fmt.Sprintf(format+" %s", size, symbols[int(i)])
 }
 
+var errSizeTooLarge = errors.New("size is too large: the largest is 8589934591G, or the same in smaller units")
+
 // ParseSize converts a size string (e.g., "2M") to its equivalent in bytes.
 func ParseSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
@@ -62,6 +64,10 @@ func ParseSize(s string) (int64, error) {
 	suffix := strings.ToUpper(strings.TrimSpace(s[i:]))
 
 	num, err := strconv.ParseInt(numStr, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		return 0, errSizeTooLarge
+	}
+
 	if err != nil {
 		return 0, fmt.Errorf("invalid number: %w", err)
 	}
@@ -79,6 +85,10 @@ func ParseSize(s string) (int64, error) {
 		multiplier = 1024 * 1024 * 1024
 	default:
 		return 0, fmt.Errorf("invalid size suffix: %s", suffix)
+	}
+
+	if num > math.MaxInt64/multiplier {
+		return 0, errSizeTooLarge
 	}
 
 	return num * multiplier, nil
