@@ -94,11 +94,16 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 		requestQueryParams := u.RawQuery
 
 		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
-			if e.keepTokenOnSite && !rule.staysOnSite() {
-				return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
+			destination := rule.buildDestination(params, requestQueryParams)
+			if !e.keepTokenOnSite {
+				return destination, rule.StatusCode, nil
 			}
 
-			return rule.buildDestination(params, requestQueryParams), rule.StatusCode, nil
+			if followed := droppedByBrowsers.Replace(destination); namesThisSite(followed) {
+				return middlewares.KeepOnSite(followed), rule.StatusCode, nil
+			}
+
+			return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
 		}
 	}
 	return "", 0, ErrNoMatchingRule
@@ -108,6 +113,13 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 // slash, which keeps the visitor on this site.
 func (rule *RedirectRule) staysOnSite() bool {
 	return strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//")
+}
+
+// namesThisSite reports whether a browser reads destination as a path of this
+// site: it reads a backslash after the leading slash as a second slash.
+func namesThisSite(destination string) bool {
+	rest, ok := strings.CutPrefix(destination, "/")
+	return ok && !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, `\`)
 }
 
 // capturesToken reports whether the rule captures the token query parameter.
