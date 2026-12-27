@@ -611,6 +611,18 @@ func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
 			wantInLog:  `GET "/gone?token=REDACTED&x=1+REDACTED" -- HTTP/1.1 404`,
 		},
 		{
+			name:       "token parameter copied into the path",
+			target:     "/" + half + "/gone?token=" + half,
+			wantStatus: 500,
+			wantInLog:  `GET "/REDACTED/gone?token=REDACTED" -- HTTP/1.1 500`,
+		},
+		{
+			name:       "token after an encoded question mark",
+			target:     "/gone%3Ftoken=" + long,
+			wantStatus: 500,
+			wantInLog:  `GET "/gone?token=REDACTED" -- HTTP/1.1 500`,
+		},
+		{
 			name:       "token parameter with a JWT login",
 			target:     "/gone?token=" + long,
 			flags:      []string{"--jwt-key", "a-signing-key-used-only-by-these-tests"},

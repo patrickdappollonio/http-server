@@ -1113,6 +1113,12 @@ func TestRequestLogHidesToken(t *testing.T) {
 					gotPassed = line
 				case strings.HasPrefix(line, "GET "):
 					gotRequest, _, _ = strings.Cut(line, " (served in ")
+				default:
+					for _, secret := range []string{token, encoded, other, unsigned, percentEncode(unsigned)} {
+						if strings.Contains(line, secret) {
+							t.Errorf("GET %s left a token in the log line %q", tt.target, line)
+						}
+					}
 				}
 			}
 			if gotPassed != tt.wantPassed {
