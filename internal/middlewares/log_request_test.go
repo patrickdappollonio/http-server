@@ -2,6 +2,7 @@ package middlewares
 
 import (
 	"bytes"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -10,6 +11,19 @@ import (
 )
 
 func TestLogRequestLine(t *testing.T) {
+	// A copy of the token parameter in the path is hidden only when the first
+	// part of the value is a JSON object that names an algorithm.
+	token := func(header string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(header)) + ".e30.c2ln"
+	}
+	copied := func(header string) string {
+		return "/" + token(header) + "/a?token=" + token(header)
+	}
+	hidden := `GET "/REDACTED/a?token=REDACTED" -- 200`
+	kept := func(header string) string {
+		return `GET "/` + token(header) + `/a?token=REDACTED" -- 200`
+	}
+
 	tests := []struct {
 		name   string
 		target string
@@ -37,6 +51,17 @@ func TestLogRequestLine(t *testing.T) {
 		{name: "cut off character escaped", target: "/a%e2%80b", want: `GET "/a\xe2\x80b" -- 200`},
 		{name: "other scripts and symbols kept", target: "/%D9%85%D8%B1%D8%AD%D8%A8%D8%A7-%E6%97%A5%E6%9C%AC-e%CC%81-%F0%9F%98%80%0a", want: `GET "/مرحبا-日本-é-😀\n" -- 200`},
 		{name: "replacement character kept", target: "/a%ef%bf%bdb%0a", want: "GET \"/a\ufffdb\\n\" -- 200"},
+		{name: "copy hidden when the algorithm name is written with an escape", target: copied(`{"\u0061lg":"HS256"}`), want: hidden},
+		{name: "copy hidden when other members surround the algorithm", target: copied(`{"a":[1],"alg":"HS256","b":{"alg":1}}`), want: hidden},
+		{name: "copy hidden when the last algorithm of two is a text", target: copied(`{"alg":1,"alg":"HS256"}`), want: hidden},
+		{name: "copy kept when the last algorithm of two is not a text", target: copied(`{"alg":"HS256","alg":1}`), want: kept(`{"alg":"HS256","alg":1}`)},
+		{name: "copy kept when the algorithm name is in another letter case", target: copied(`{"ALG":"HS256"}`), want: kept(`{"ALG":"HS256"}`)},
+		{name: "copy kept when only an object inside names an algorithm", target: copied(`{"a":{"alg":"HS256"}}`), want: kept(`{"a":{"alg":"HS256"}}`)},
+		{name: "copy kept when the algorithm is empty", target: copied(`{"alg":""}`), want: kept(`{"alg":""}`)},
+		{name: "copy kept when the algorithm is null", target: copied(`{"alg":null}`), want: kept(`{"alg":null}`)},
+		{name: "copy kept when the first part is an array", target: copied(`["alg","HS256"]`), want: kept(`["alg","HS256"]`)},
+		{name: "copy kept when the first part is null", target: copied(`null`), want: kept(`null`)},
+		{name: "copy kept when text follows the object", target: copied(`{"alg":"HS256"}x`), want: kept(`{"alg":"HS256"}x`)},
 	}
 
 	for _, tt := range tests {
