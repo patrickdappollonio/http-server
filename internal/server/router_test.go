@@ -476,7 +476,7 @@ func TestRedirectsMeantForThisSiteStayOnIt(t *testing.T) {
 		{name: "rule capturing two slashes", rule: splat, target: "/s//evil.example", wantStatus: 302, wantLocation: "/evil.example"},
 		{name: "rule written with a backslash after its slash", rule: `/go /\evil.example/x temporary`, target: "/go", wantStatus: 302, wantLocation: "/%5Cevil.example/x"},
 		{name: "rule capturing an ordinary path", rule: splat, target: "/s/docs/my%20file.txt", wantStatus: 302, wantLocation: "/docs/my file.txt"},
-		{name: "rule capturing a backslash into the query", rule: "/q?v=:v /find?v=:v temporary", target: "/q?v=a%5Cb", wantStatus: 302, wantLocation: `/find?v=a\b`},
+		{name: "rule capturing a backslash into the query", rule: "/q?v=:v /find?v=:v temporary", target: "/q?v=a%5Cb", wantStatus: 302, wantLocation: "/find?v=a%5Cb"},
 
 		{name: "rule naming another site", rule: offSite, target: "/out/x", wantStatus: 302, wantLocation: "//other.example/x"},
 		{name: "rule naming another site with a captured backslash", rule: offSite, target: "/out/a%5C%5Cb", wantStatus: 302, wantLocation: `//other.example/a\b`},
