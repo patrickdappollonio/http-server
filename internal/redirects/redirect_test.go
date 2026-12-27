@@ -367,6 +367,27 @@ func TestRedirectionEngine(t *testing.T) {
 			expectHittingHandler: true,
 			expectStatusCode:     http.StatusOK,
 		},
+		{
+			name:             "captured text that names other placeholders is sent as it was captured",
+			rules:            "/s/:a/:b /x/:a/:b temporary",
+			visitedPath:      "/s/:b:b/:a:a",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/x/:b:b/:a:a",
+		},
+		{
+			name:             "captured rest of the path that names a placeholder is sent as it was captured",
+			rules:            "/s/:id/:splat /x/:splat/:id temporary",
+			visitedPath:      "/s/7/:id/:id",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/x/:id/:id/7",
+		},
+		{
+			name:             "parameters whose names start alike each keep their value",
+			rules:            "/s/:a/:ab/:abc /x/:abc/:ab/:a temporary",
+			visitedPath:      "/s/1/2/3",
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/x/3/2/1",
+		},
 	}
 
 	for _, tt := range tests {
