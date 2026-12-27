@@ -78,19 +78,23 @@ func hasTokenShape(value string) bool {
 	return alg != ""
 }
 
-// bearerToken returns the JWT token in the Authorization header of r.
+// bearerToken returns the JWT token in the Authorization header of r: what
+// follows the word Bearer, in any letter case, and a space, or all of it.
 func bearerToken(r *http.Request) string {
-	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return withoutPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
 
-// authorizationToken returns the Authorization header of r without the word
-// Bearer, in any letter case, that it starts with.
+// authorizationToken returns what bearerToken does, also when no space follows
+// the word, so that a token refused for that is still known.
 func authorizationToken(r *http.Request) string {
-	const scheme = "Bearer"
+	return withoutPrefix(r.Header.Get("Authorization"), "Bearer")
+}
 
-	value := r.Header.Get("Authorization")
-	if len(value) >= len(scheme) && strings.EqualFold(value[:len(scheme)], scheme) {
-		return value[len(scheme):]
+// withoutPrefix returns value without prefix, in any letter case, that it may
+// start with.
+func withoutPrefix(value, prefix string) string {
+	if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
+		return value[len(prefix):]
 	}
 
 	return value
