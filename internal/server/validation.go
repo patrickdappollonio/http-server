@@ -71,7 +71,10 @@ func (s *Server) Validate() error {
 			}
 
 			if errors.Is(err, errNotPublic) {
-				return fmt.Errorf("custom not found file %s must be a regular file other than the configuration or redirections file", page)
+				return fmt.Errorf(
+					"custom not found file %s cannot be used: names that start with %q and the names %q and \"_redirects\" are hidden from visitors: use a regular file with another name, and not a link to a hidden file",
+					page, s.ConfigFilePrefix, redirectionsPath,
+				)
 			}
 
 			// The cause repeats the path
