@@ -45,7 +45,7 @@ priv fn drain(mut child: std.sys.IoChild, port: u16, body: [u8])
     defer std.sys.Net.close_quiet(move fd)
     let deadline = std.sys.Clock.now() + PROCESS
     terminate(child)?
-    listener(port, false, deadline)?
+    listener(port, false, deadline) {}?
     expect(child.try_wait()?.is_none(), "server exited while download was paused")?
     terminate(child)?
     let offset = PREFIX

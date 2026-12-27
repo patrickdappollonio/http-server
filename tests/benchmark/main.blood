@@ -386,10 +386,27 @@ priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
     report(mut servers, jobs, opts)
 }
 
+priv fn help_requested(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
+}
+
+test "help flags after the delimiter are executable paths" {
+    for flag in ["-h", "--help"] {
+        assert help_requested([flag.clone()])
+        let args: Vec<str> = ["--", flag.clone(), "reference"]
+        assert !help_requested(args)
+        assert options(args)?.paths == [flag.clone(), "reference"]
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, CpuClock } {
         let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") {
+        if help_requested(args) {
             std.sys.Stdio.write_out(HELP) ?? return 1
             return 0
         }

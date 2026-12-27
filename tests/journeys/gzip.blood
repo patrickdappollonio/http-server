@@ -38,12 +38,36 @@ priv fn conditions(port: u16, source: [u8], encoded: [u8]) -> Vec<str>
     ["", "If-None-Match: $identity\r\n", "If-None-Match: ${etag(encoded)}\r\n", "If-Match: *\r\nIf-Range: $identity\r\n"]
 }
 
+priv fn boundary(kind: str) -> str fails { std.sys.IoError } {
+    let pattern = r#";\s*([^\s;=]+)\s*=\s*("(?:\\.|[^"\\])*"|[^\s;"]*)"#
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? fail std.sys.io(.Invalid, pattern)
+    let value = ""
+    for field in matcher.captures_all(kind) {
+        if std.text.lower(field.text(kind, 1) ?? "") != "boundary" { continue }
+        expect(value.is_empty(), "duplicate multipart boundary: $kind")?
+        let raw = field.text(kind, 2) ?? fail std.sys.io(.Invalid, kind)
+        value = if raw.starts_with("\"") { raw[1..raw.len() - 1].clone() } else { raw.clone() }
+        expect(!value.is_empty(), "empty multipart boundary: $kind")?
+    }
+    expect(!value.is_empty(), "missing multipart boundary: $kind")?
+    value
+}
+
+test "multipart boundary may be quoted or followed by more parameters" {
+    let media = "multipart/byteranges"
+    assert boundary("$media; boundary=abc")? == "abc"
+    assert boundary("$media; boundary=\"abc:123\"; charset=utf-8")? == "abc:123"
+    assert boundary("$media; name=other; Boundary=abc; x=1")? == "abc"
+    assert boundary("$media; name=\"text; boundary=other; more\"; boundary=abc")? == "abc"
+    assert (try boundary("$media; boundary=abc; boundary=def")).is_err()
+    assert (try boundary("$media; boundary=\"\"")).is_err()
+    assert (try boundary("$media; otherboundary=abc")).is_err()
+}
+
 priv fn multipart(reply: http.Reply, code: u16, tagged: bool, source: [u8]) fails { std.sys.IoError } {
     let decoded = decode(reply, code, tagged)?
     let kind = header(reply.headers, "content-type") ?? fail std.sys.io(.Invalid, "missing multipart type")
-    let parts = kind.split("boundary=")
-    expect(parts.len() == 2 && !parts[1].is_empty(), "invalid multipart boundary: $kind")?
-    let marker = "--${parts[1]}"
+    let marker = "--${boundary(kind)?}"
     let expected = std.bytes.Bytes.new()
     for (lo, hi) in [(100u64, 900u64), (140000, 300000)] {
         expected.push_str("$marker\r\nContent-Range: bytes $lo-$hi/${source.len}\r\n")

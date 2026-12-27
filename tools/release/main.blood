@@ -303,17 +303,28 @@ priv fn publish(job: Release)
     promote_images(job, staged, candidate)?
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let args = std.os.args()
-    let options = args.filter { arg => arg.starts_with("-") }
-    if args.len() != 6 || !options.is_empty() {
-        std.sys.Stdio.eprintln("Usage: release IMAGE VERSION TAG STAGING_TAG REVISION ARTIFACTS (set HTTP_SERVER_ARCHIVE to the archive helper)")
-        return if args == ["--help"] || args == ["-h"] { 0 } else { 2 }
+priv fn parse_release(argv: Vec<str>) -> Option<Release> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let positional = false
+    for arg in argv {
+        if !positional && arg == "--" { positional = true; continue }
+        if !positional && arg.starts_with("-") && arg != "-" { return .None }
+        args.push(arg.clone())
     }
-    let job = Release {
+    if args.len() != 6 { return .None }
+    if args[5].is_empty() { args[5] = "." }
+    .Some(Release {
         image: args[0].clone(), version: args[1].clone(), tag: args[2].clone(),
         staging: args[3].clone(), revision: args[4].clone(), artifacts: args[5].clone(),
         helper: std.sys.Env.var("HTTP_SERVER_ARCHIVE") ?? "http-server-archive", source: ".",
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(job) = parse_release(args) else {
+        std.sys.Stdio.eprintln("Usage: release IMAGE VERSION TAG STAGING_TAG REVISION ARTIFACTS (set HTTP_SERVER_ARCHIVE to the archive helper)")
+        return if args == ["--help"] || args == ["-h"] { 0 } else { 2 }
     }
     provide { Remote.Live } {
         try {

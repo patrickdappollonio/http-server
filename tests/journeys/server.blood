@@ -16,9 +16,10 @@ priv fn remaining(deadline: u64, action: str) -> u64 needs { std.sys.Clock } fai
     deadline - now
 }
 
-priv fn listener(port: u16, open: bool, deadline: u64)
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn listener(port: u16, open: bool, deadline: u64, poll: || -> () fails E)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, E } {
     loop {
+        poll()?
         let ns = std.num.min(remaining(deadline, "listener on $port")?, 200_000_000)
         match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: ns.to_i64() })) {
             .Ok(fd) => {
@@ -76,7 +77,12 @@ priv fn server(binary: str, root: str, flags: Vec<str>, mode: Mode, check: |mut 
         if mode is .Limited {
             let _ = Linux.prlimit(child.pid().to_i32(), RLIMIT_NOFILE, Limit { soft: 48, hard: 48 }, 0) ?? fail std.sys.io(.Invalid, "RLIMIT_NOFILE")
         }
-        listener(port, true, std.sys.Clock.now() + NETWORK)?
+        listener(port, true, std.sys.Clock.now() + NETWORK) {
+            if child.try_wait()? is .Some(status) {
+                let output = std.sys.Fs.read_text(log) ?? "could not read $log"
+                fail std.sys.io(.Invalid, "server exited during startup ($status): $output")
+            }
+        }?
         check(mut child, port)?
         if child.try_wait()?.is_none() {
             terminate(child)?
@@ -85,6 +91,17 @@ priv fn server(binary: str, root: str, flags: Vec<str>, mode: Mode, check: |mut 
     }
     let _ = child.wait()?
     std.sys.Fs.read_text(log) ?? fail std.sys.io(.Invalid, log)
+}
+
+test "startup reports a child exit with its status and log" {
+    provide { std.sys.Host, Linux } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let error = try {
+            server("/bin/cat", dir.path(), [], .Normal) { mut _child, _port => assert false }?
+        } catch { std.sys.IoError { path, .. } => path }
+        assert error.contains("code(1)") && error.contains("cat:")
+    }
 }
 
 priv fn resize(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {

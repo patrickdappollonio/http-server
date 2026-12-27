@@ -1,5 +1,17 @@
 namespace release
 
+test "release accepts the option delimiter and resolves empty artifacts to the working directory" {
+    provide { std.sys.Host } {
+        let empty = parse_release(["image", "1.2.3", "tag", "stage", "rev", ""])
+        let leading = parse_release(["--", "image", "1.2.3", "tag", "stage", "rev", "dist"])
+        let middle = parse_release(["image", "1.2.3", "tag", "stage", "rev", "--", "-dist"])
+        assert empty.map { move job => job.artifacts } == .Some(".")
+        assert leading.map { move job => job.image } == .Some("image")
+        assert middle.map { move job => job.artifacts } == .Some("-dist")
+        assert parse_release(["image", "1.2.3", "tag", "stage", "rev", "-dist"]).is_none()
+    }
+}
+
 test "versions compare numerically and follow SemVer precedence" {
     let ordered = ["2.9.1", "2.10.0-rc.2", "2.10.0-rc.10", "2.10.0", "3.0.0"]
     for i in 0..ordered.len() {
@@ -77,6 +89,11 @@ priv layer Registry(root: str, mode: str): Remote needs { std.sys.Fs } {
                 return output
             }
             std.sys.write_text("$root/log", "$previous$action ")?
+            if action == "upload" {
+                let expected: Vec<str> = ["gh", "release", "upload", "v2.10.4", "--clobber", "$root/artifacts/checksums.txt"]
+                for name in names() { expected.push("$root/artifacts/$name") }
+                assert args == expected
+            }
             if action == "download" {
                 assert args[4] == "--dir"
                 let dest = args[5]
