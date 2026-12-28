@@ -84,6 +84,7 @@ func (a *reloadable) reload(load func(next *Server) error, stopping <-chan struc
 	if before.hasLogin() && !next.hasLogin() {
 		next.printWarningf("The new settings have no login: everyone who can reach the server can see its files")
 	}
+	next.printRedirections()
 	next.printWarnings()
 	fmt.Fprintln(logOutput, "Reload applied: new requests use the new settings")
 }
