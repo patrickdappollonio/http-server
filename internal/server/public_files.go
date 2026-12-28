@@ -148,6 +148,10 @@ func lookAgain[T any](again func(error) bool, look func() (T, error)) (T, error)
 	}
 }
 
+// asFolder at the end of a path makes opening it fail for a named pipe, which
+// otherwise waits for a writer.
+const asFolder = string(filepath.Separator) + "."
+
 // useInside calls fn with the folder that has the last segment of inside, a
 // path in served free of links, and that segment. A link that took the place of
 // a folder since inside was resolved is not followed.
@@ -156,9 +160,13 @@ func lookAgain[T any](again func(error) bool, look func() (T, error)) (T, error)
 func useInside[T any](served, inside string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
 	var zero T
 
-	folder, err := os.OpenRoot(served)
+	location := served
+	if runtime.GOOS != "windows" {
+		location += asFolder
+	}
+	folder, err := os.OpenRoot(location)
 	if err != nil {
-		return zero, err //nolint:wrapcheck // the error already names the path
+		return zero, withPath(err, served)
 	}
 	defer func() { folder.Close() }()
 
@@ -193,7 +201,7 @@ func withPath(err error, location string) error {
 
 // openFolder opens the folder called name in parent, unless name is a link.
 func openFolder(parent *os.Root, name string) (*os.Root, error) {
-	folder, err := parent.OpenRoot(name)
+	folder, err := parent.OpenRoot(name + asFolder)
 	if metLink(parent, err) {
 		return nil, errReplaced
 	}
@@ -246,7 +254,9 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 // openPublic opens the file that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (*os.File, error) {
-		return s.openChecked(folder.Lstat, folder.Open, base)
+		return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
+			return folder.OpenFile(name, openWithoutWaiting, 0)
+		}, base)
 	})
 }
 
@@ -256,10 +266,14 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 	return usePublic(s, name, openFolder)
 }
 
+// openWithoutWaiting opens a file for reading, and a named pipe without waiting
+// for a writer.
+const openWithoutWaiting = os.O_RDONLY | syscall.O_NONBLOCK
+
 // openChecked opens the file that stat and open find at location, if
 // checkPublicFile allows it.
 func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(string) (*os.File, error), location string) (*os.File, error) {
-	// Opening a named pipe waits for a writer, so look at the file first.
+	// Opening a device can have effects of its own, so look at the file first.
 	found, err := stat(location)
 	if err := s.checkPublicFile(found, err); err != nil {
 		return nil, err
@@ -346,7 +360,9 @@ func (s *Server) openNotFoundPage() (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		return s.openChecked(os.Stat, os.Open, location)
+		return s.openChecked(os.Stat, func(name string) (*os.File, error) {
+			return os.OpenFile(name, openWithoutWaiting, 0)
+		}, location)
 	})
 }
 
