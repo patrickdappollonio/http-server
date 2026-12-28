@@ -33,7 +33,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 
 	rendererOptions := []renderer.Option{
 		renderer.WithNodeRenderers(
-			util.Prioritized(&mdrendering.HTTPServerRendering{}, 500),
+			util.Prioritized(&mdrendering.HTTPServerRendering{Config: html.NewConfig()}, 500),
 		),
 	}
 	if s.MarkdownAllowHTML {
