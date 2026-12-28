@@ -775,6 +775,9 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	if f.Name != pathSetting || isDirectory(path) {
 		return nil
 	}
+	if _, refused := server.OtherRootProblem(path); refused {
+		return nil
+	}
 
 	short := "-" + f.Shorthand
 
@@ -1295,6 +1298,9 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 // settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	if f.Name == pathSetting && !isDirectory(value) {
+		if problem, refused := server.OtherRootProblem(value); refused {
+			return unusableValue(f, value, problem)
+		}
 		return unusableValue(f, value, "it is not a directory")
 	}
 

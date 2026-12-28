@@ -46,12 +46,13 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate an absolute path off a relative one
-	currentPath, err := filepath.Abs(filepath.Join(s.Path, name))
+	served, err := filepath.Abs(s.Path)
 	if err != nil {
 		fmt.Fprintln(s.LogOutput, "error generating absolute path:", err)
 		httpErrorf(http.StatusInternalServerError, w, "internal error generating full paths -- see application logs for details")
 		return
 	}
+	currentPath := filepath.Join(served, name)
 
 	// Stat the current path
 	info, err := s.statPublic(name)

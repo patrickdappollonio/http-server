@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1811,6 +1812,23 @@ func TestEveryAnswerTellsBrowsersNotToGuessItsType(t *testing.T) {
 			}
 		})
 	}
+
+	// Windows takes the types of files from its registry and Linux from the
+	// files of its desktop, and a browser that may not guess runs no script
+	// that comes as something else.
+	t.Run("the page script where the system has another type for scripts", func(t *testing.T) {
+		before := mime.TypeByExtension(".js")
+		if err := mime.AddExtensionType(".js", "application/x-script"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mime.AddExtensionType(".js", before) })
+		addr := startSite(t, &Server{Path: newSite(t, files)})
+
+		got := get(t, addr, "/_/assets/code.js")
+		if contentType, _, _ := strings.Cut(got.header.Get("Content-Type"), ";"); got.status != http.StatusOK || contentType != "text/javascript" {
+			t.Errorf("GET /_/assets/code.js = %d with Content-Type %q, want 200 with \"text/javascript\"", got.status, contentType)
+		}
+	})
 
 	t.Run("a method that is not allowed", func(t *testing.T) {
 		addr := startSite(t, &Server{Path: newSite(t, files)})

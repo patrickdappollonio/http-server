@@ -63,7 +63,9 @@ var reCustomStylesheet = regexp.MustCompile(`<link rel="stylesheet" href="([^"]*
 func TestPagesLinkToTheCustomStylesheet(t *testing.T) {
 	const sheet = "body { color: teal }"
 
-	served := newSite(t, map[string]string{
+	// Windows can spell the working folder without the short names of its path,
+	// so the served folder has none either.
+	served, err := filepath.EvalSymlinks(newSite(t, map[string]string{
 		"theme.css":          sheet,
 		"assets/theme.css":   sheet,
 		"assets/my page.css": sheet,
@@ -73,7 +75,10 @@ func TestPagesLinkToTheCustomStylesheet(t *testing.T) {
 		"assets/one#1.css":   sheet,
 		"assets/thème.css":   sheet,
 		"README.md":          "Welcome.",
-	})
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(filepath.Dir(served))
 	site := filepath.Base(served)
 

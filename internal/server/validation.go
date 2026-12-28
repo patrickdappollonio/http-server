@@ -85,7 +85,8 @@ func (s *Server) Validate() error {
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
-		if _, err := s.resolveNotFoundPage(); err != nil {
+		// A served folder that can't be looked up has a check of its own below
+		if _, _, err := s.resolveNotFoundPage(); err != nil && !errors.Is(err, errServedFolder) {
 			return &SettingError{Setting: "custom-404", Value: s.CustomNotFoundPage, Problem: s.notFoundPageProblem(err)}
 		}
 	}
@@ -119,6 +120,10 @@ func (s *Server) Validate() error {
 	s.markdownMaxBytes, err = common.ParseSize(cmp.Or(s.MarkdownMaxSize, DefaultMarkdownMaxSize))
 	if err != nil {
 		return fmt.Errorf("unable to parse the max size for markdown: %w", err)
+	}
+
+	if problem, refused := OtherRootProblem(s.Path); refused {
+		return &SettingError{Setting: "path", Value: s.Path, Problem: problem}
 	}
 
 	// Attempt to validate the structure, and grab the errors
@@ -179,6 +184,14 @@ func (s *Server) notFoundPageProblem(err error) string {
 		return "it does not exist"
 	}
 
+	if errors.Is(err, errOutside) {
+		return "a link in the served folder leads to a file outside the served folder: copy the file into it, or give the path of the file itself"
+	}
+
+	if errors.Is(err, errUnsure) {
+		return "the server can't tell from the mounts it knows, those in /proc/self/mountinfo, whether visitors' files include a folder on the way to it: use a file in the served folder, or keep /proc/<pid>/root and folders mounted over each other out of its path and the path of the served folder"
+	}
+
 	if !errors.Is(err, errNotPublic) {
 		// The cause repeats the path
 		if MayHoldSecret(s.CustomNotFoundPage) {
@@ -212,10 +225,38 @@ func (s *Server) notFoundPageProblem(err error) string {
 	)
 }
 
+// OtherRootProblem returns the refusal reason and true if location follows a
+// full-path link or steps back past another process's root.
+func OtherRootProblem(location string) (string, bool) {
+	if location == "" {
+		return "", false
+	}
+	served, err := fullPath(location)
+	if err != nil {
+		return "", false
+	}
+	_, _, release, err := evalSetting(nil, served, false)
+	release()
+	if errors.Is(err, errOtherRoot) {
+		return err.Error(), true
+	}
+	return "", false
+}
+
 // validateServedFolder checks that the server can read the served folder,
-// which takes more permissions than entering it.
+// which takes more permissions than entering it. From here on, requests get the
+// folder of the process it is taken from, if any.
 func (s *Server) validateServedFolder() error {
-	folder, err := os.Open(s.Path)
+	served, err := fullPath(s.Path)
+	root, release := "", noopRelease
+	if err == nil {
+		root, _, release, err = evalSetting(nil, served, true)
+	}
+	defer release()
+	var folder *os.File
+	if err == nil {
+		folder, err = os.Open(root)
+	}
 	if err == nil {
 		defer folder.Close()
 		_, err = folder.Readdirnames(1)
@@ -224,6 +265,10 @@ func (s *Server) validateServedFolder() error {
 	// An empty folder has no first name to read
 	if err == nil || errors.Is(err, io.EOF) {
 		return nil
+	}
+
+	if errors.Is(err, errOtherRoot) {
+		return &SettingError{Setting: "path", Value: s.Path, Problem: err.Error()}
 	}
 
 	// The error repeats the path, which may hold a secret

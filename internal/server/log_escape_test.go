@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -280,6 +281,12 @@ func TestWarningsHideTokens(t *testing.T) {
 					continue
 				}
 				warnings++
+
+				// A path of Windows has backslashes, which the log writes
+				// twice, and four times inside quotes.
+				if runtime.GOOS == "windows" {
+					line = regexp.MustCompile(`\\+`).ReplaceAllString(line, "/")
+				}
 				for _, want := range tt.wantWarning {
 					if !strings.Contains(line, want) {
 						t.Errorf("GET %s logged the warning %q, want it to have %q", tt.target, line, want)

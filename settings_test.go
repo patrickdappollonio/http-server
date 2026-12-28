@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -947,6 +950,18 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"a path that is a setting run into its value", settingsRun{Args: []string{"-d", "passwordhunter2-fake"}}, "path"},
 		{"a path in capitals in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=Passwordhunter2-fake"}}, "path"},
 		{"a path in the settings file", settingsRun{Files: map[string]string{file: "path: JWT-hunter2-fake\n"}}, "path"},
+		{"a path with too many link steps", settingsRun{
+			Args:  []string{"--path", "jwt=hunter2-fake"},
+			Files: map[string]string{"real/": "", "sub/": ""},
+			Setup: func(t *testing.T, dir string) {
+				detour := strings.Repeat("sub/../", 25)
+				for i := range 20 {
+					settingsLink(detour+fmt.Sprintf("step-%d", i+1), fmt.Sprintf("step-%d", i))(t, dir)
+				}
+				settingsLink(detour+"real", "step-20")(t, dir)
+				settingsLink("step-0", "jwt=hunter2-fake")(t, dir)
+			},
+		}, "path"},
 		{"a custom 404 page that does not exist", settingsRun{Args: []string{"--custom-404", "password=hunter2-fake"}}, "custom-404"},
 		{"a custom 404 page that is a folder", settingsRun{
 			Args:  []string{"--custom-404", "PASS-hunter2-fake"},
@@ -3087,4 +3102,101 @@ func TestServedFolderMustBeReadable(t *testing.T) {
 			t.Errorf("GET / = %d %q, want an empty listing", got.Status, got.Body)
 		}
 	})
+}
+
+func TestPathLeavingAnotherProcessRootRefusedAtStartup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux /proc/<pid>/root namespaces only")
+	}
+
+	container := t.TempDir()
+	onlyInContainer := filepath.Join(container, "container_only_dir")
+	if err := os.MkdirAll(onlyInContainer, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(onlyInContainer, "page.txt"), []byte("container only"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/container_only_dir", filepath.Join(container, "site")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(container, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+		`mount --bind "$1" "$1" && cd "$1" && mkdir -p old && pivot_root . old && echo ready && read -r wait`, "sh", container)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failure strings.Builder
+	cmd.Stderr = &failure
+	if err := cmd.Start(); err != nil {
+		t.Skipf("no process with mounts of its own can be started here: %v", err)
+	}
+	stop := sync.OnceFunc(func() {
+		_ = cmd.Process.Kill()
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	})
+	t.Cleanup(stop)
+	if line, _ := bufio.NewReader(stdout).ReadString('\n'); line != "ready\n" {
+		stop()
+		t.Skipf("no process can change its mounts here: %s", failure.String())
+	}
+
+	bin := settingsBuild(t)
+	fullLinkPath := fmt.Sprintf("/proc/%d/root/site", cmd.Process.Pid)
+	stepBackPath := fmt.Sprintf("/proc/%d/root/sub/%snonexistent_host_dir", cmd.Process.Pid, strings.Repeat("../", 12))
+
+	tests := []struct {
+		name string
+		run  settingsRun
+		want string
+	}{
+		{
+			name: "command line flag with full-path link existing only in container",
+			run:  settingsRun{Args: []string{"--path", fullLinkPath}},
+			want: "the command line",
+		},
+		{
+			name: "environment variable with full-path link existing only in container",
+			run:  settingsRun{Env: []string{"FILE_SERVER_PATH=" + fullLinkPath}},
+			want: "variable FILE_SERVER_PATH",
+		},
+		{
+			name: "settings file with full-path link existing only in container",
+			run:  settingsRun{Files: map[string]string{".http-server.yaml": "path: " + fullLinkPath + "\n"}},
+			want: ".http-server.yaml",
+		},
+		{
+			name: "command line flag stepping back past container root to missing path",
+			run:  settingsRun{Args: []string{"--path", stepBackPath}},
+			want: "the command line",
+		},
+		{
+			name: "environment variable stepping back past container root to missing path",
+			run:  settingsRun{Env: []string{"FILE_SERVER_PATH=" + stepBackPath}},
+			want: "variable FILE_SERVER_PATH",
+		},
+		{
+			name: "settings file stepping back past container root to missing path",
+			run:  settingsRun{Files: map[string]string{".http-server.yaml": "path: " + stepBackPath + "\n"}},
+			want: ".http-server.yaml",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "another process", tt.want)
+			settingsExpectAbsent(t, out, "not a directory", "dir:")
+		})
+	}
 }

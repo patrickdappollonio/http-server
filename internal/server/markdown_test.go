@@ -619,7 +619,9 @@ func TestLargeMarkdownPagesHaveAnETagUpToItsLimit(t *testing.T) {
 
 		for _, target := range []string{"/tagged/", "/tagged/README.md", "/untagged/", "/untagged/README.md"} {
 			page := get(t, addr, target)
-			if page.status != http.StatusOK || !strings.Contains(page.body, `id="heading-19999"`) || !strings.HasSuffix(page.body, "</html>\n") {
+			// Git can give the templates the line ends of Windows.
+			whole := strings.HasSuffix(page.body, "</html>\n") || strings.HasSuffix(page.body, "</html>\r\n")
+			if page.status != http.StatusOK || !strings.Contains(page.body, `id="heading-19999"`) || !whole {
 				t.Fatalf("GET %s = %d with %d bytes, want 200 with the whole page", target, page.status, len(page.body))
 			}
 
