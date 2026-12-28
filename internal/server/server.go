@@ -21,8 +21,8 @@ type Server struct {
 	PageTitle            string `flagName:"title" sensitive:"true" validate:"omitempty,max=100"`
 	BannerMarkdown       string `flagName:"banner" sensitive:"true" validate:"omitempty,max=1000"`
 	cachedBannerMarkdown string
-	LogOutput            io.Writer
-	DisableDirectoryList bool `flagName:"disable-directory-listing" sensitive:"true"`
+	LogOutput            io.Writer `validate:"-"`
+	DisableDirectoryList bool      `flagName:"disable-directory-listing" sensitive:"true"`
 
 	// Custom NOTFOUND setting
 	CustomNotFoundPage       string `flagName:"custom-404" sensitive:"false"`
