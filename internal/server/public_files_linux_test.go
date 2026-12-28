@@ -1271,3 +1271,59 @@ func TestCustomNotFoundPageBehindALinkWithoutASizeIsSentWithoutProc(t *testing.T
 		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 	}
 }
+
+// A file system can ignore letter case, and the page is given in another case
+// than the folder and the file have.
+func TestCustomNotFoundPageGivenInAnotherLetterCaseIsSent(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	for name, withoutProc := range map[string]bool{"with /proc": false, "without /proc": true} {
+		t.Run(name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"page.txt": "page"})
+			pages := filepath.Join(filepath.Dir(served), "pages")
+			if err := os.Mkdir(pages, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mount("none", pages, "tmpfs", 0, "casefold=utf8-12.1.0"); err != nil {
+				t.Skipf("no file system that ignores letter case can be mounted here: %v", err)
+			}
+			t.Cleanup(func() { syscall.Unmount(pages, 0) })
+			if out, err := exec.CommandContext(t.Context(), "chattr", "+F", pages).CombinedOutput(); err != nil {
+				t.Skipf("no folder can be made to ignore letter case here: %v: %s", err, out)
+			}
+			writeFiles(t, pages, map[string]string{"Errors/404.html": "custom page"})
+			if withoutProc {
+				hideMounts(t, true)
+			}
+
+			addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(pages, "errors", "404.HTML")})
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+		})
+	}
+}
+
+// Docker mounts the file that was there as the container started. The system
+// calls that file deleted once an editor puts a new one in its place.
+func TestCustomNotFoundPageMountedAsAFileIsSentAfterItWasReplaced(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"host.html": "custom page", "new.html": "new page", "404.html": ""})
+	page := filepath.Join(parent, "404.html")
+	mountAt(t, page, "--bind", filepath.Join(parent, "host.html"))
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: page})
+
+	if err := os.Rename(filepath.Join(parent, "new.html"), filepath.Join(parent, "host.html")); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+}
