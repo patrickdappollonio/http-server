@@ -489,3 +489,113 @@ func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.
 		t.Errorf("Validate() = %v, want an error that a link leads outside the served folder", err)
 	}
 }
+
+// inOwnMounts runs the test that calls it once more, in a process with mounts
+// of its own where it can mount folders, and reports there that it is so. In
+// the first process it passes the outcome on, and the caller returns.
+func inOwnMounts(t *testing.T) bool {
+	t.Helper()
+
+	const marker = "HTTP_SERVER_TEST_IN_OWN_MOUNTS"
+	if os.Getenv(marker) != "" {
+		return true
+	}
+
+	unshare := []string{"unshare", "--user", "--map-root-user", "--mount"}
+	if out, err := exec.CommandContext(t.Context(), unshare[0], append(unshare[1:], "mount", "-t", "tmpfs", "none", t.TempDir())...).CombinedOutput(); err != nil {
+		t.Skipf("no process can mount folders here: %v: %s", err, out)
+	}
+
+	cmd := exec.CommandContext(t.Context(), unshare[0], append(unshare[1:], os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.count=1")...)
+	cmd.Env = append(os.Environ(), marker+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("in a process with mounts of its own: %v\n%s", err, out)
+	}
+	return false
+}
+
+// mountAt runs the mount program with args, and takes the mount at point away
+// when the test ends.
+func mountAt(t *testing.T, point string, args ...string) {
+	t.Helper()
+
+	if out, err := exec.CommandContext(t.Context(), "mount", append(args, point)...).CombinedOutput(); err != nil {
+		t.Fatalf("unable to mount at %q: %v: %s", point, err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("umount", point).CombinedOutput(); err != nil {
+			t.Errorf("unable to take away the mount at %q: %v: %s", point, err, out)
+		}
+	})
+}
+
+// A folder of the served folder is mounted outside it too, as Kubernetes does
+// with a part of a volume, and the page is given by that path: no link and no
+// folder on the way to it shows that visitors' files hold the page.
+func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	const private = "private content"
+	newFiles := func(t *testing.T, volume bool) (string, *Server) {
+		parent := t.TempDir()
+		for _, folder := range []string{"site/errors", "errors"} {
+			if err := os.MkdirAll(filepath.Join(parent, filepath.FromSlash(folder)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if volume {
+			mountAt(t, filepath.Join(parent, "site", "errors"), "-t", "tmpfs", "none")
+		}
+		writeFiles(t, parent, map[string]string{
+			"site/page.txt":             "page",
+			"site/errors/404.html":      "custom page",
+			"site/errors/deep/404.html": "custom page",
+			"vault/404.html":            private,
+			"private.html":              private,
+		})
+		mountAt(t, filepath.Join(parent, "errors"), "--bind", filepath.Join(parent, "site", "errors"))
+		return parent, &Server{Path: filepath.Join(parent, "site")}
+	}
+
+	for name, volume := range map[string]bool{"a folder": false, "a volume mounted in the served folder": true} {
+		t.Run(name+", with the page replaced by a link", func(t *testing.T) {
+			parent, s := newFiles(t, volume)
+			s.CustomNotFoundPage = filepath.Join(parent, "errors", "404.html")
+			addr := startSite(t, s)
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
+
+			for _, target := range []string{"/missing", "/errors/404.html"} {
+				if got := get(t, addr, target); got.status != http.StatusNotFound || got.body != "404 not found" {
+					t.Errorf("GET %s = %d %q, want the plain 404", target, got.status, got.body)
+				}
+			}
+			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "outside the served folder") {
+				t.Errorf("Validate() = %v, want an error that a link leads outside the served folder", err)
+			}
+		})
+
+		t.Run(name+", with a folder on the way exchanged for a link", func(t *testing.T) {
+			parent, s := newFiles(t, volume)
+			s.CustomNotFoundPage = filepath.Join(parent, "errors", "deep", "404.html")
+			addr := startSite(t, s)
+			link(t, filepath.Join(parent, "vault"), parent, "site/errors/link")
+			keepExchanging(t, filepath.Join(parent, "site", "errors", "deep"), filepath.Join(parent, "site", "errors", "link"))
+
+			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
+				if body != "custom page" && body != "404 not found" {
+					t.Errorf("GET /missing = %d %q, want the custom page or the plain 404", status, body)
+				}
+				return body == "custom page"
+			})
+		})
+	}
+}
