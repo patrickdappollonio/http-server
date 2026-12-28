@@ -284,13 +284,24 @@ var limitedPages = []limitedPage{
 		over:   "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", 4000),
 		reason: "page is larger than 8.0 MB",
 	},
+	// A line inside 40 lists counts 80 times, towards a limit of 500,000
 	{
 		name:   "lines inside nested lists",
-		within: strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 1000),
+		within: strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 6_000),
 		page:   "<li>deep</li>",
-		over:   strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 100_000),
+		over:   strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 6_500),
 		reason: "too many lines inside",
 	},
+}
+
+// sixLevels returns a list of that many short items, each one level deeper
+// than the one before it until the sixth.
+func sixLevels(items int) string {
+	var list strings.Builder
+	for i := range items {
+		list.WriteString(strings.Repeat("  ", i%6) + "- x\n")
+	}
+	return list.String()
 }
 
 func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
@@ -298,6 +309,7 @@ func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
 		limitedPage{name: "many callouts, one after the other", within: strings.Repeat("> [!NOTE]\n> Text.\n\n", 200), page: "<p>Text.</p>"},
 		limitedPage{name: "many quotes, one after the other", within: strings.Repeat("> Text.\n\n", 200), page: "<p>Text.</p>"},
 		limitedPage{name: "a long list", within: strings.Repeat("- Text.\n", 2000), page: "<li>Text.</li>"},
+		limitedPage{name: "a long list with items on six levels", within: sixLevels(12_000), page: "<li>x</li>"},
 	)
 
 	for _, tt := range tests {
