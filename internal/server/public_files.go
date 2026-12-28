@@ -40,6 +40,7 @@ var (
 	errFolder    = fmt.Errorf("%w: it is a folder", errNotPublic)
 	errIrregular = fmt.Errorf("%w: it is not a regular file or a folder", errNotPublic)
 	errReplaced  = fmt.Errorf("%w: it was replaced during the request", errNotPublic)
+	errUnsure    = fmt.Errorf("%w: the server can't tell whether the served folder shows a folder on the way to it", errNotPublic)
 )
 
 // errServedFolder is returned for a served folder that can't be looked up.
@@ -404,50 +405,64 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 		folder, err = os.Stat(root)
 	}
 	if err != nil {
-		// Without the served folder, no link can be told to lie outside it.
-		for _, target := range links {
-			if target != "" {
-				return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
-			}
-		}
-		return "", location, nil //nolint:nilerr // a page that no link leads to needs no served folder
+		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
 	}
 
-	// The operator chose the page, but not where links in the served folder lead.
-	inside, isInside, err := pathInFolder(root, folder, location)
-	if err != nil {
-		return "", "", err
-	}
+	// A page that visitors could ask for is opened the way their files are.
+	inside, isInside := pathInFolder(root, folder, location)
 	if isInside && !s.hasFiltered(inside) {
 		return root, inside, nil
 	}
+
+	// Any other page is the operator's choice, unless visitors' files hold a
+	// link or a folder on the way to it.
+	shown := shownFolders{root: root, info: folder}
+	var held bool
+	var unsure error
 	for link, target := range links {
 		if target == "" {
 			continue
 		}
-		_, ok, err := pathInFolder(root, folder, link)
-		if err != nil {
+		switch _, ok, err := shown.pathOf(filepath.Dir(link)); {
+		case ok:
+			held = true
+		case errors.Is(err, errUnsure):
+			unsure = err
+		case err != nil:
 			return "", "", err
 		}
-		if !ok {
-			continue
+	}
+	if !isInside {
+		at, ok, err := shown.pathOf(filepath.Dir(location))
+		switch {
+		case ok:
+			if inside, isInside = filepath.Join(at, filepath.Base(location)), true; !s.hasFiltered(inside) {
+				return root, inside, nil
+			}
+		case errors.Is(err, errUnsure):
+			unsure = err
+		case err != nil:
+			return "", "", err
 		}
-		if !isInside {
-			return "", "", errOutside
-		}
-		return "", "", errPrivate
 	}
 
-	if !isInside {
-		return "", location, nil
+	switch {
+	case held && isInside:
+		return "", "", errPrivate
+	case held:
+		return "", "", errOutside
+	case unsure != nil:
+		return "", "", unsure
+	case isInside:
+		return root, inside, nil
 	}
-	return root, inside, nil
+	return "", location, nil
 }
 
 // pathInFolder returns the path that location, free of links, has inside the
-// folder at root that info describes. The folder can have other paths too:
-// mounts, or other spellings where letter case makes no difference.
-func pathInFolder(root string, info os.FileInfo, location string) (string, bool, error) {
+// folder at root that info describes, if a folder above it is that folder. The
+// folder can have other paths than root, as where letter case makes no difference.
+func pathInFolder(root string, info os.FileInfo, location string) (string, bool) {
 	for parent := location; ; parent = filepath.Dir(parent) {
 		found := parent == root
 		if !found {
@@ -456,68 +471,108 @@ func pathInFolder(root string, info os.FileInfo, location string) (string, bool,
 		}
 		if found {
 			inside, err := filepath.Rel(parent, location)
-			return inside, err == nil, nil
+			return inside, err == nil
 		}
 		if parent == filepath.Dir(parent) {
-			return pathByMounts(root, location)
+			return "", false
 		}
 	}
 }
 
-// pathByMounts is pathInFolder for where a mount of a folder below root leads,
-// on Linux. It fails with errReplaced if a link replaced a folder of location.
-func pathByMounts(root, location string) (string, bool, error) {
-	if runtime.GOOS != "linux" {
-		return "", false, nil
+// shownFolders tells which folders the served folder at root, which info
+// describes, shows to visitors. On Linux those are also the folders of every
+// mount below root, and they can have other paths by other mounts.
+type shownFolders struct {
+	root string
+	info os.FileInfo
+
+	// The mounts of this process, read when a folder is not below root by its path.
+	mounts map[string]mounted
+	parts  []shownPart
+}
+
+// shownPart is a folder that visitors are shown: the device that has its files,
+// its path on that device, and its path inside the served folder.
+type shownPart struct{ device, folder, inside string }
+
+// pathOf returns the path inside the served folder of folder, which is free of
+// links, if visitors are shown it. It fails with errUnsure if it can't tell, or
+// if they are shown a folder above it only: one of them can change what is there.
+func (f *shownFolders) pathOf(folder string) (string, bool, error) {
+	if inside, ok := pathInFolder(f.root, f.info, folder); ok || runtime.GOOS != "linux" {
+		return inside, ok, nil
+	}
+	if f.mounts == nil {
+		if err := f.readMounts(); err != nil {
+			return "", false, err
+		}
 	}
 
-	served, _, err := mountOf(root)
-	if err != nil {
-		return "", false, nil //nolint:nilerr // what can't be told from the mounts is left to the folders above location
+	for above := folder; ; above = filepath.Dir(above) {
+		inside, ok, err := f.pathByMounts(above)
+		if err != nil || above == folder && ok {
+			return inside, ok, err
+		}
+		if ok {
+			return "", false, errUnsure
+		}
+		if above == filepath.Dir(above) {
+			return "", false, nil
+		}
 	}
-	parent := filepath.Dir(location)
-	reached, opened, err := mountOf(parent)
+}
+
+// readMounts looks up what f needs of the mounts. It fails with errUnsure for a
+// served folder on a mount of another process.
+func (f *shownFolders) readMounts() error {
+	mounts, err := readMounts()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errUnsure, err)
+	}
+	number, root, err := mountOf(f.root)
+	if err != nil {
+		return err
+	}
+	mount, known := mounts[number]
+	if !known {
+		return errUnsure
+	}
+	served, ok := mount.pathOnDevice(root)
+	if !ok {
+		return errUnsure
+	}
+
+	f.mounts, f.parts = mounts, []shownPart{{device: mount.device, folder: served}}
+	for _, below := range mounts {
+		if inside, err := filepath.Rel(root, below.point); err == nil && filepath.IsLocal(inside) {
+			f.parts = append(f.parts, shownPart{device: below.device, folder: below.folder, inside: inside})
+		}
+	}
+	return nil
+}
+
+// pathByMounts is pathOf for folder alone, whatever is above it, by the mount
+// it is on.
+func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
+	number, opened, err := mountOf(folder)
 	if err != nil {
 		return "", false, err
 	}
-
-	// On the mount of root, a folder above location would be root.
-	if opened == parent && reached == served {
-		return "", false, nil
-	}
-
-	mounts, err := readMounts()
-	if err != nil {
-		return "", false, nil //nolint:nilerr // what can't be told from the mounts is left to the folders above location
-	}
-	mount, known := mounts[reached]
+	mount, known := f.mounts[number]
 	if !known {
-		return "", false, nil
+		return "", false, errUnsure
 	}
-	if opened != parent {
-		return "", false, errReplaced
-	}
-
-	there, ok := mount.pathOnDevice(parent)
+	there, ok := mount.pathOnDevice(opened)
 	if !ok {
-		return "", false, nil
+		return "", false, errUnsure
 	}
-	there = filepath.Join(there, filepath.Base(location))
 
-	if at, known := mounts[served]; known && at.device == mount.device {
-		if here, ok := at.pathOnDevice(root); ok {
-			if inside, err := filepath.Rel(here, there); err == nil && filepath.IsLocal(inside) {
-				return inside, true, nil
-			}
-		}
-	}
-	for _, other := range mounts {
-		below, err := filepath.Rel(root, other.point)
-		if err != nil || !filepath.IsLocal(below) || other.device != mount.device {
+	for _, part := range f.parts {
+		if part.device != mount.device {
 			continue
 		}
-		if inside, err := filepath.Rel(other.folder, there); err == nil && filepath.IsLocal(inside) {
-			return filepath.Join(below, inside), true, nil
+		if inside, err := filepath.Rel(part.folder, there); err == nil && filepath.IsLocal(inside) {
+			return filepath.Join(part.inside, inside), true, nil
 		}
 	}
 	return "", false, nil

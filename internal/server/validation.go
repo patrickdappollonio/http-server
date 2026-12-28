@@ -84,6 +84,13 @@ func (s *Server) Validate() error {
 				)
 			}
 
+			if errors.Is(err, errUnsure) {
+				return fmt.Errorf(
+					"custom not found file %s cannot be used: the server can't tell whether the served folder shows a folder on the way to it, as it only knows the mounts of its own process, from /proc/self/mountinfo, and not those behind /proc/<pid>/root: use a file in the served folder, or keep /proc/<pid>/root out of its path and the path of the served folder",
+					page,
+				)
+			}
+
 			if errors.Is(err, errNotPublic) {
 				return fmt.Errorf(
 					"custom not found file %s cannot be used: names that start with %q and the names %q and \"_redirects\" are hidden from visitors: use a regular file with another name, and not a link to a hidden file",
