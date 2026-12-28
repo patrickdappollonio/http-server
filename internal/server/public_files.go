@@ -776,10 +776,16 @@ type LoadedFile struct {
 	info os.FileInfo
 
 	// When set, it stands for whichever file this path leads to, in place of info.
-	path string
+	path     string
+	rulesDir bool
 
 	// While a file is open, the system can't give its identity to a new one.
 	file *os.File
+}
+
+type privatePath struct {
+	location string
+	rulesDir bool
 }
 
 // ReadLoadedFile returns the contents and the identity of the regular file at
@@ -820,12 +826,124 @@ func newLoadedFile(f *os.File) (*LoadedFile, error) {
 	return &LoadedFile{info: info, file: f}, nil
 }
 
+// resolveRulesFile resolves _redirections inside servedPath without creating
+// new /proc pins or following links past another process's root.
+func resolveRulesFile(servedPath string) (string, string, func(), error) {
+	served, err := fullPath(servedPath)
+	if err != nil {
+		return "", "", noopRelease, err
+	}
+	root, boundary, release, err := evalSetting(nil, served, false)
+	if err != nil {
+		release()
+		return "", "", noopRelease, err
+	}
+	file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil)
+	if err != nil {
+		release()
+		return "", "", noopRelease, err
+	}
+	dir, base, err := rulesTarget(root, boundary, file)
+	if err != nil {
+		release()
+		return "", "", noopRelease, err
+	}
+	return dir, base, release, nil
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
+func statPrivatePath(target privatePath) (os.FileInfo, error) {
+	if !target.rulesDir {
+		return os.Stat(target.location) //nolint:wrapcheck // caller ignores errors
+	}
+	return lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (os.FileInfo, error) {
+		dir, base, release, err := resolveRulesFile(target.location)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return useInside(dir, base, func(folder *os.Root, name string) (os.FileInfo, error) {
+			info, err := folder.Lstat(name)
+			if err != nil {
+				return nil, err //nolint:wrapcheck // caller ignores errors
+			}
+			if info.Mode()&fs.ModeSymlink != 0 {
+				return nil, errReplaced
+			}
+			return info, nil
+		})
+	})
+}
+
+func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error) {
+	hasFile := func(info os.FileInfo) bool {
+		return slices.ContainsFunc(seen, func(file *LoadedFile) bool { return os.SameFile(file.info, info) })
+	}
+	if !target.rulesDir {
+		// Opening a named pipe waits for a writer, so look at the file first.
+		info, err := os.Stat(target.location)
+		if err != nil || !isRegular(info) || hasFile(info) {
+			return nil, err //nolint:wrapcheck // caller ignores errors
+		}
+		f, err := os.Open(target.location)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // caller ignores errors
+		}
+		return newLoadedFile(f)
+	}
+
+	return lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (*LoadedFile, error) {
+		dir, base, release, err := resolveRulesFile(target.location)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+
+		return useInside(dir, base, func(folder *os.Root, name string) (*LoadedFile, error) {
+			found, err := folder.Lstat(name)
+			if err != nil {
+				return nil, err //nolint:wrapcheck // caller ignores errors
+			}
+			if found.Mode()&fs.ModeSymlink != 0 {
+				return nil, errReplaced
+			}
+			if !isRegular(found) {
+				return nil, errIrregular
+			}
+			if hasFile(found) {
+				return nil, nil
+			}
+			f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
+			if err != nil {
+				return nil, err //nolint:wrapcheck // caller ignores errors
+			}
+			opened, err := f.Stat()
+			if err == nil && !isRegular(opened) {
+				err = errIrregular
+			}
+			if err == nil && !os.SameFile(found, opened) {
+				err = errReplaced
+			}
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+			return newLoadedFile(f)
+		})
+	})
+}
+
 // withPaths adds to files the paths, and the files that all the paths in it
 // lead to now, each once.
-func withPaths(files []*LoadedFile, paths []string) []*LoadedFile {
-	for _, location := range paths {
-		if location != "" && !slices.ContainsFunc(files, func(file *LoadedFile) bool { return file.path == location }) {
-			files = append(files, &LoadedFile{path: location})
+func withPaths(files []*LoadedFile, paths []privatePath) []*LoadedFile {
+	for _, target := range paths {
+		if target.location == "" {
+			continue
+		}
+		if !slices.ContainsFunc(files, func(file *LoadedFile) bool {
+			return file.path == target.location && file.rulesDir == target.rulesDir
+		}) {
+			files = append(files, &LoadedFile{path: target.location, rulesDir: target.rulesDir})
 		}
 	}
 
@@ -833,18 +951,7 @@ func withPaths(files []*LoadedFile, paths []string) []*LoadedFile {
 		if named.path == "" {
 			continue
 		}
-
-		// Opening a named pipe waits for a writer, so look at the file first.
-		info, err := os.Stat(named.path)
-		if err != nil || !isRegular(info) || slices.ContainsFunc(files, func(file *LoadedFile) bool { return os.SameFile(file.info, info) }) {
-			continue
-		}
-
-		f, err := os.Open(named.path)
-		if err != nil {
-			continue
-		}
-		if loaded, err := newLoadedFile(f); err == nil {
+		if loaded, err := openPrivatePath(privatePath{location: named.path, rulesDir: named.rulesDir}, files); err == nil && loaded != nil {
 			files = append(files, loaded)
 		}
 	}
@@ -865,8 +972,15 @@ func (s *Server) loadedFiles() []*LoadedFile {
 }
 
 // privatePaths lists where the settings and rules files of s are.
-func (s *Server) privatePaths() []string {
-	return []string{s.SettingsFile, s.getPathToRedirectionsFile()}
+func (s *Server) privatePaths() []privatePath {
+	var paths []privatePath
+	if s.SettingsFile != "" {
+		paths = append(paths, privatePath{location: s.SettingsFile})
+	}
+	if s.Path != "" {
+		paths = append(paths, privatePath{location: s.Path, rulesDir: true})
+	}
+	return paths
 }
 
 // privateFiles describes the settings and rules files, both the ones that were
@@ -876,13 +990,16 @@ func (s *Server) privateFiles() []os.FileInfo {
 	paths := s.privatePaths()
 	for _, loaded := range s.loadedFiles() {
 		if loaded.path != "" {
-			paths = append(paths, loaded.path)
+			target := privatePath{location: loaded.path, rulesDir: loaded.rulesDir}
+			if !slices.Contains(paths, target) {
+				paths = append(paths, target)
+			}
 			continue
 		}
 		files = append(files, loaded.info)
 	}
-	for _, location := range paths {
-		if info, err := os.Stat(location); err == nil {
+	for _, target := range paths {
+		if info, err := statPrivatePath(target); err == nil {
 			files = append(files, info)
 		}
 	}
