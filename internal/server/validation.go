@@ -183,9 +183,17 @@ func (s *Server) Validate() error {
 }
 
 // validateServedFolder checks that the server can read the served folder,
-// which takes more permissions than entering it.
+// which takes more permissions than entering it. From here on, requests get the
+// folder of the process it is taken from, if any.
 func (s *Server) validateServedFolder() error {
-	folder, err := os.Open(s.Path)
+	served, err := filepath.Abs(s.Path)
+	if err == nil {
+		served, err = evalLinks(nil, served)
+	}
+	var folder *os.File
+	if err == nil {
+		folder, err = os.Open(served)
+	}
 	if err == nil {
 		defer folder.Close()
 		_, err = folder.Readdirnames(1)

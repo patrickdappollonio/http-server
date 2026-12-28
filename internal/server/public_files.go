@@ -817,7 +817,7 @@ func isLink(info os.FileInfo) bool {
 
 // readLink returns the text of the link at location, in folder, or an empty one
 // and the path to go on from if there is no link there, or none whose text says
-// where it leads. With keep, that path is the one keepLink gives such a link.
+// where it leads. With keep, it reads a link of /proc through its keptLink.
 func readLink(folder, location string, keep bool) (string, string, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
@@ -846,11 +846,19 @@ func readLink(folder, location string, keep bool) (string, string, error) {
 	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) || !hasProc() {
 		return target, location, nil
 	}
-	if keep {
-		return keepLink(folder, location)
+	through := location
+	if keep && filepath.IsAbs(target) {
+		kept, err := keepLink(folder, location)
+		if err != nil {
+			return "", "", err
+		}
+		through = kept.through
+		if target, err = os.Readlink(through); err != nil {
+			return "", "", err //nolint:wrapcheck // the error already names the path
+		}
 	}
-	if readsAsElsewhere(folder, location, target) {
-		return "", location, nil
+	if readsAsElsewhere(folder, through, target) {
+		return "", through, nil
 	}
 	return target, location, nil
 }
@@ -861,39 +869,46 @@ func hasProc() bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// keptLink is the folder that has a link of /proc to the folders of a process,
+// keptLink is the folder that has a link of /proc to a folder of a process,
 // kept open, and the path of the link through it.
 type keptLink struct {
 	folder  *os.File
 	through string
+
+	// The link led elsewhere than it reads, and is not read again.
+	elsewhere bool
 }
 
-// keptLinks has a keptLink for the path of every link of /proc that led to the
-// folders of another process. Through it the link is gone for good once that
-// process ends, while its path leads to the next process with that number.
+// keptLinks has a keptLink for the path of every link of /proc to a folder of a
+// process on the way to what a setting names. Through it the link is gone for
+// good once that process ends, while its path leads to the next process with
+// that number.
 var keptLinks sync.Map
 
-// keepLink is readLink for a link of /proc on the way to what a setting names.
-// It reads the link in its folder, opened first, and keeps that folder open if
-// the link leads elsewhere than it reads.
-func keepLink(folder, location string) (string, string, error) {
+// keepLink returns the keptLink for the link at location, in folder, and opens
+// folder to make it if there is none.
+func keepLink(folder, location string) (keptLink, error) {
+	if kept, ok := keptLinks.Load(location); ok {
+		return kept.(keptLink), nil //nolint:forcetypeassert // keptLinks has nothing else
+	}
+
 	held, err := os.OpenFile(folder, oPath, 0) //nolint:gosec // only refers to the folder; files are opened through os.Root
 	if err != nil {
-		return "", "", err //nolint:wrapcheck // the error already names the path
+		return keptLink{}, err //nolint:wrapcheck // the error already names the path
 	}
-	kept := keptLink{folder: held, through: filepath.Join(pathOf(held), filepath.Base(location))}
-
-	target, err := os.Readlink(kept.through)
-	if err != nil || !readsAsElsewhere(folder, kept.through, target) {
+	link := keptLink{folder: held, through: filepath.Join(pathOf(held), filepath.Base(location))}
+	target, err := os.Readlink(link.through)
+	if err != nil {
 		held.Close()
-		return target, location, err //nolint:wrapcheck // the error already names the path
+		return keptLink{}, err //nolint:wrapcheck // the error already names the path
 	}
+	link.elsewhere = readsAsElsewhere(folder, link.through, target)
 
-	if first, loaded := keptLinks.LoadOrStore(location, kept); loaded {
+	kept, loaded := keptLinks.LoadOrStore(location, link)
+	if loaded {
 		held.Close()
-		kept, _ = first.(keptLink)
 	}
-	return "", kept.through, nil
+	return kept.(keptLink), nil //nolint:forcetypeassert // keptLinks has nothing else
 }
 
 // readsAsElsewhere returns true unless link, in folder, is seen to lead where
@@ -996,7 +1011,7 @@ func evalLinksFrom(links linkTargets, folder, name string, keep bool) (string, e
 		}
 
 		next := filepath.Join(resolved, segment)
-		if kept, ok := keptLinks.Load(next); ok && keep {
+		if kept, ok := keptLinks.Load(next); ok && keep && kept.(keptLink).elsewhere { //nolint:forcetypeassert // keptLinks has nothing else
 			resolved = kept.(keptLink).through //nolint:forcetypeassert // keptLinks has nothing else
 			continue
 		}
