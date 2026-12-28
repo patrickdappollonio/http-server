@@ -125,6 +125,31 @@ func (m *meter) OpenedBlocks() []parser.Block {
 	return blocks
 }
 
+// PushDelimiter implements parser.Context. The parser compares each mark of
+// emphasis with the ones before it, and tells the context nothing as it does.
+func (m *meter) PushDelimiter(d *parser.Delimiter) {
+	d.Processor = timedProcessor{DelimiterProcessor: d.Processor, meter: m}
+	m.Context.PushDelimiter(d)
+}
+
+// RemoveDelimiter implements parser.Context. The parser calls it for a mark
+// that ends nothing, after a look at all the ones before it.
+func (m *meter) RemoveDelimiter(d *parser.Delimiter) {
+	m.checkTime()
+	m.Context.RemoveDelimiter(d)
+}
+
+// timedProcessor checks the time whenever two marks of emphasis are compared.
+type timedProcessor struct {
+	parser.DelimiterProcessor
+	meter *meter
+}
+
+func (p timedProcessor) CanOpenCloser(opener, closer *parser.Delimiter) bool {
+	p.meter.checkTime()
+	return p.DelimiterProcessor.CanOpenCloser(opener, closer)
+}
+
 // SetOpenedBlocks implements parser.Context.
 func (m *meter) SetOpenedBlocks(blocks []parser.Block) {
 	m.Context.SetOpenedBlocks(blocks)
