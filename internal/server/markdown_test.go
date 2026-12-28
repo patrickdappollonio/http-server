@@ -445,6 +445,20 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			over:   "a" + strings.Repeat("~", 256<<10-1),
 			reason: "longer than 3s",
 		},
+		// Each of these could start the address of a site, which is looked for in
+		// the next 260 bytes
+		limitedPage{
+			name:   "time, with underscores before what looks like the address of a site",
+			size:   "8M",
+			over:   strings.Repeat("_www.", 8<<20/5),
+			reason: "longer than 3s",
+		},
+		limitedPage{
+			name:   "time, with HTML tags that never end",
+			size:   "48M",
+			over:   "a" + strings.Repeat("<a b=\"", 8<<20-1),
+			reason: "longer than 3s",
+		},
 		// Each link definition taken out of a paragraph moves all the lines under it,
 		// which the parser does for the whole paragraph at once
 		limitedPage{
