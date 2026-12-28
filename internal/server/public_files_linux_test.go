@@ -624,15 +624,41 @@ func TestFolderOfAProcessWithItsOwnMountsIsTheOneServed(t *testing.T) {
 	wantNotFound(t, addr, "/own.txt")
 }
 
-// The link to the root of this process reads "/" too, and leads nowhere else:
-// a full-path link in the served folder still leads into it.
+// The link to the root of this process, or of another process with the same
+// files, reads "/" and leads nowhere else: links with full paths on the way to
+// the served folder and inside it are followed, and re-pointing a link in
+// --path takes effect without a restart.
 func TestFolderGivenThroughTheRootOfThisProcessKeepsItsLinks(t *testing.T) {
-	served := newSite(t, map[string]string{"page.txt": "page"})
-	link(t, filepath.Join(served, "page.txt"), served, "absolute.txt")
-	addr := startSite(t, &Server{Path: "/proc/self/root" + served})
+	samePID, _ := waiting(t, "/")
 
-	wantBody(t, addr, "/page.txt", "page")
-	wantBody(t, addr, "/absolute.txt", "page")
+	tests := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "plain path"},
+		{name: "through /proc/self/root", prefix: "/proc/self/root"},
+		{name: "through another process with the same files", prefix: fmt.Sprintf("/proc/%d/root", samePID)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			v1 := filepath.Join(parent, "v1")
+			v2 := filepath.Join(parent, "v2")
+			writeFiles(t, v1, map[string]string{"page.txt": "first"})
+			writeFiles(t, v2, map[string]string{"page.txt": "second"})
+			link(t, filepath.Join(v1, "page.txt"), v1, "absolute.txt")
+			link(t, v1, parent, "current")
+
+			addr := startSite(t, &Server{Path: tt.prefix + filepath.Join(parent, "current")})
+
+			wantBody(t, addr, "/page.txt", "first")
+			wantBody(t, addr, "/absolute.txt", "first")
+
+			relink(t, v2, parent, "current")
+			wantBody(t, addr, "/page.txt", "second")
+		})
+	}
 }
 
 // While the process of a container ends, the system still reads its link to
@@ -774,17 +800,20 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 		// The process has a root folder of its own, not the one of the server.
 		container bool
 
-		page    bool
-		visited bool
+		page             bool
+		visited          bool
+		disableRedirects bool
 
 		// The path given is a link, pointed at the process after startup.
 		later bool
 	}{
-		"a container with the custom 404 page, visited before it ended": {container: true, page: true, visited: true},
-		"a container that nobody visited before it ended":               {container: true},
-		"a container of a later version, visited before it ended":       {container: true, visited: true, later: true},
-		"a process outside containers, visited before it ended":         {visited: true},
-		"a process outside containers that nobody visited":              {},
+		"a container with the custom 404 page, visited before it ended":           {container: true, page: true, visited: true},
+		"a container that nobody visited before it ended":                         {container: true},
+		"a container that nobody visited before it ended, with redirections off":  {container: true, disableRedirects: true},
+		"a container of a later version, visited before it ended":                 {container: true, visited: true, later: true},
+		"a process outside containers, visited before it ended":                   {visited: true},
+		"a process outside containers that nobody visited":                        {},
+		"a process outside containers that nobody visited, with redirections off": {disableRedirects: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			served := newSite(t, map[string]string{"page.txt": "this container", "404.html": "our page"})
@@ -799,7 +828,7 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 			}
 
 			theirs := fmt.Sprintf("/proc/%d/root%s", pid, served)
-			s := &Server{Path: theirs}
+			s := &Server{Path: theirs, DisableRedirects: tt.disableRedirects}
 			if tt.page {
 				s.CustomNotFoundPage = filepath.Join(s.Path, "404.html")
 			}
@@ -852,12 +881,16 @@ func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *
 		// The process has a root folder of its own, not the one of the server.
 		container bool
 
+		// Serve the root folder of the container directly, with no folder below it.
+		atRoot bool
+
 		// Another process gets its number, and the path leads to the folder ours.
 		reused bool
 	}{
-		"a container whose number a process outside containers gets": {container: true, reused: true},
-		"a container whose number nobody gets":                       {container: true},
-		"a process whose number one that works elsewhere gets":       {reused: true},
+		"a container whose number a process outside containers gets":             {container: true, reused: true},
+		"the root of a container whose number a process outside containers gets": {container: true, atRoot: true, reused: true},
+		"a container whose number nobody gets":                                   {container: true},
+		"a process whose number one that works elsewhere gets":                   {reused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ours := newSite(t, map[string]string{"_redirections": "/old /ours temporary\n"})
@@ -872,10 +905,17 @@ func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *
 			var stop func()
 			if tt.container {
 				container := t.TempDir()
-				theirs = filepath.Join(container, ours)
-				writeFiles(t, theirs, files)
-				pid, stop = otherRoot(t, container)
-				path = fmt.Sprintf("/proc/%d/root%s", pid, ours)
+				if tt.atRoot {
+					theirs = container
+					writeFiles(t, theirs, files)
+					pid, stop = otherRoot(t, container)
+					path = fmt.Sprintf("/proc/%d/root", pid)
+				} else {
+					theirs = filepath.Join(container, ours)
+					writeFiles(t, theirs, files)
+					pid, stop = otherRoot(t, container)
+					path = fmt.Sprintf("/proc/%d/root%s", pid, ours)
+				}
 			} else {
 				theirs = newSite(t, files)
 				pid, stop = waiting(t, filepath.Dir(theirs))
@@ -920,12 +960,16 @@ func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *
 					t.Errorf("GET /old %s = %d to %q, want a redirect to %q", when, got.status, got.header.Get("Location"), want)
 				}
 			}
+			wantList := "page.txt\ntheme.css\n"
+			if tt.atRoot {
+				wantList = "old/\n" + wantList
+			}
 			wantHidden := func(names ...string) {
 				t.Helper()
 				for _, name := range names {
 					wantNotFound(t, addr, "/"+name)
 				}
-				wantBody(t, addr, "/?output=plain-list", "page.txt\ntheme.css\n")
+				wantBody(t, addr, "/?output=plain-list", wantList)
 			}
 			wantRedirect("after startup", "/first")
 
