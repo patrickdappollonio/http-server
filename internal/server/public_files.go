@@ -86,11 +86,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	links := linkTargets{}
 	location, err := evalLinksFrom(links, root, name, false)
-	if errors.Is(err, fs.ErrPermission) && !links.followed() {
-		// A link that came after that look can lead to what the server can't read:
-		// name itself goes on, as every folder of it is opened without following one.
-		location = filepath.Join(root, name)
-	} else if err != nil {
+	if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
@@ -100,17 +96,20 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		if isImpossible(name, err) {
 			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
 		}
-		if !links.followed() {
-			return "", "", err
-		}
 
 		// Visitors must not learn what a link leads to, so this is a refusal too.
-		if failed, ok := errors.AsType[*fs.PathError](err); ok {
-			if _, inside := fileInPath(root, failed.Path); !inside {
-				return "", "", fmt.Errorf("%w: %w", errOutside, err)
+		if links.followed() {
+			if failed, ok := errors.AsType[*fs.PathError](err); ok {
+				if _, inside := fileInPath(root, failed.Path); !inside {
+					return "", "", fmt.Errorf("%w: %w", errOutside, err)
+				}
 			}
+			return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
 		}
-		return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
+
+		// The error can be about where a link leads that came after the look at
+		// its name. Opening name itself follows no link, so it tells.
+		location = filepath.Join(root, name)
 	}
 
 	inside, err := filepath.Rel(root, location)
@@ -818,16 +817,12 @@ func readsAsElsewhere(folder, link, text string) bool {
 		text = folder + string(filepath.Separator) + text
 	}
 
-	if !isSameFile(link, text) {
-		return true
-	}
-
 	here, _, err := mountOf(text)
 	if err != nil {
 		return true
 	}
-	there, _, _ := mountOf(link)
-	return there != here
+	there, _, err := mountOf(link)
+	return err != nil || there != here || !isSameFile(link, text)
 }
 
 // oPath is O_PATH of Linux, which opens a file only to refer to it. The syscall
