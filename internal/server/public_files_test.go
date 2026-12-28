@@ -1445,7 +1445,7 @@ func TestCustomNotFoundPageTheServerCannotReadIsNamedInTheLog(t *testing.T) {
 	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
 		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
 	}
-	if !strings.Contains(logged.String(), page+": permission denied") {
+	if !strings.Contains(logged.String(), string(filepath.Separator)+"404.html: permission denied") {
 		t.Errorf("the log has %q, want it to name the page and the missing permission", logged.String())
 	}
 }
