@@ -122,6 +122,10 @@ func (s *Server) Validate() error {
 		return fmt.Errorf("unable to parse the max size for markdown: %w", err)
 	}
 
+	if err := CheckPathInOtherRoot(s.Path); err != nil {
+		return &SettingError{Setting: "path", Value: s.Path, Problem: err.Error()}
+	}
+
 	// Attempt to validate the structure, and grab the errors
 	if err := getValidator().Struct(s); err != nil {
 		// If the error isn't empty, and its type is of ValidationError
@@ -219,6 +223,24 @@ func (s *Server) notFoundPageProblem(err error) string {
 		"its name, or the name of the file it links to, is hidden from visitors: use another name, one that doesn't start with %q and is not %q or \"_redirects\"",
 		s.ConfigFilePrefix, redirectionsPath,
 	)
+}
+
+// CheckPathInOtherRoot returns an error if location follows a full-path link
+// or steps back past another process's root.
+func CheckPathInOtherRoot(location string) error {
+	if location == "" {
+		return nil
+	}
+	served, err := fullPath(location)
+	if err != nil {
+		return nil
+	}
+	_, _, release, err := evalSetting(nil, served, false)
+	release()
+	if errors.Is(err, errOtherRoot) {
+		return err
+	}
+	return nil
 }
 
 // validateServedFolder checks that the server can read the served folder,
