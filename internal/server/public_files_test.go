@@ -1523,6 +1523,68 @@ func TestCustomNotFoundPageOutsideTheServedFolderFollowsLinks(t *testing.T) {
 	wantPage("changed page")
 }
 
+// The link that --path names lies in the folder it leads to, and the page is
+// not behind it.
+func TestCustomNotFoundPageOutsideAServedFolderGivenByALinkInIt(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"404.html": "custom page"})
+	link(t, ".", served, "html")
+	addr := startSite(t, &Server{Path: filepath.Join(served, "html"), CustomNotFoundPage: filepath.Join(parent, "404.html")})
+
+	wantBody(t, addr, "/page.txt", "page")
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+}
+
+// A deploy takes the served folder away for a moment. Without it nobody can
+// tell whether a link on the way to the page is one that visitors' files hold.
+func TestCustomNotFoundPageWhileTheServedFolderIsMissing(t *testing.T) {
+	tests := []struct {
+		name string
+		page string
+		want string
+	}{
+		{name: "a page outside is sent", page: "404.html", want: "custom page"},
+		{name: "a page behind a link is not", page: "pages/404.html", want: "404 not found"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
+			writeFiles(t, parent, map[string]string{
+				"v1/page.txt": "page",
+				"v1/404.html": "custom page",
+				"404.html":    "custom page",
+				"private.txt": outsideContent,
+			})
+			link(t, "v1", parent, "pages")
+			addr := startSite(t, &Server{Path: at("v1"), CustomNotFoundPage: at(tt.page)})
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			// What was the served folder now has a link to a private file.
+			if err := os.Remove(at("v1/404.html")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, "../private.txt", parent, "v1/404.html")
+			if err := os.Rename(at("v1"), at("v2")); err != nil {
+				t.Fatal(err)
+			}
+			relink(t, "v2", parent, "pages")
+
+			for _, target := range []string{"/missing", "/page.txt"} {
+				if got := get(t, addr, target); got.status != http.StatusNotFound || got.body != tt.want {
+					t.Errorf("GET %s = %d %q, want 404 with %q", target, got.status, got.body, tt.want)
+				}
+			}
+		})
+	}
+}
+
 // The page is a file of the served folder, which Kubernetes switches to a new
 // version by re-pointing a link in it.
 func TestCustomNotFoundPageInAServedMountShowsItsNewVersion(t *testing.T) {
