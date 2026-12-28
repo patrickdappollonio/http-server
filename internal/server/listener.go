@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,6 +33,10 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 	site := &reloadable{}
 	if err := site.use(s); err != nil {
 		return err
+	}
+
+	if s.GzipEnabled {
+		log.Printf("Gzip enabled for all requests")
 	}
 
 	// Set up an initial server
