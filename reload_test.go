@@ -596,3 +596,110 @@ func TestReloadLetsGoOfTheOldSettings(t *testing.T) {
 	}
 	s.wantRedirect(t, "/old", "/second")
 }
+
+func TestReloadDoesNotApplyAChangedPort(t *testing.T) {
+	first, second := loggingFreePort(t), loggingFreePort(t)
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": fmt.Sprintf("port: %d\ntitle: First title\n", first),
+	}, nil)
+
+	settings := func(port int, title string) string {
+		return fmt.Sprintf("port: %d\ntitle: %s\n", port, title)
+	}
+	stillOn := fmt.Sprintf("needs a restart: still listening on port %d", first)
+
+	// The server says so for as long as the port is not the one it listens on.
+	for _, title := range []string{"Second title", "Third title"} {
+		s.write(t, ".http-server.yaml", settings(second, title))
+		settingsExpectContains(t, s.reload(t, reloadApplied), stillOn)
+		s.wantVisit(t, "/", "", http.StatusOK, title)
+		if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", second), time.Second); err == nil {
+			conn.Close()
+			t.Error("the program also listens on the new port")
+		}
+	}
+
+	s.write(t, ".http-server.yaml", settings(first, "Fourth title"))
+	settingsExpectAbsent(t, s.reload(t, reloadApplied), "restart")
+	s.wantVisit(t, "/", "", http.StatusOK, "Fourth title")
+}
+
+func TestReloadWithoutTheSettingsFileInUseKeepsTheRunningSettings(t *testing.T) {
+	bin := loggingBuild(t)
+
+	const running = "title: Running title\nusername: ada\npassword: fake-pass-1\n"
+
+	t.Run("a file that is gone", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{".http-server.yaml": running}, nil)
+		if err := os.Remove(filepath.Join(s.dir, ".http-server.yaml")); err != nil {
+			t.Fatal(err)
+		}
+
+		for range 2 {
+			logged := s.reload(t, reloadRejected)
+			settingsExpectContains(t, logged, filepath.Join(s.dir, ".http-server.yaml"))
+			s.wantVisit(t, "/", "", http.StatusUnauthorized, "")
+			s.wantVisit(t, "/", "fake-pass-1", http.StatusOK, "Running title")
+		}
+
+		// Another of the names a settings file can have is as good.
+		s.write(t, ".http-server.yml", "title: Other title\nusername: ada\npassword: fake-pass-2\n")
+		s.reload(t, reloadApplied)
+		s.wantVisit(t, "/", "fake-pass-2", http.StatusOK, "Other title")
+	})
+
+	// What is left of the settings is a mistake too, which would hide the reason.
+	t.Run("a file with half of a login that is gone", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{".http-server.yaml": "password: fake-pass-1\n"}, []string{"HTTP_USER=ada"})
+		if err := os.Remove(filepath.Join(s.dir, ".http-server.yaml")); err != nil {
+			t.Fatal(err)
+		}
+
+		settingsExpectContains(t, s.reload(t, reloadRejected), filepath.Join(s.dir, ".http-server.yaml"))
+		s.wantVisit(t, "/", "", http.StatusUnauthorized, "")
+	})
+
+	t.Run("a server that never had one", func(t *testing.T) {
+		s := reloadStart(t, bin, nil, nil)
+		s.reload(t, reloadApplied)
+
+		s.write(t, ".http-server.yaml", "title: First title\n")
+		s.reload(t, reloadApplied)
+		s.wantVisit(t, "/", "", http.StatusOK, "First title")
+	})
+}
+
+func TestReloadWarnsWhenTheLoginIsGone(t *testing.T) {
+	bin := loggingBuild(t)
+
+	const (
+		basic   = "username: ada\npassword: fake-pass-1\n"
+		signed  = "jwt-key: fake-key-that-is-long-enough-for-this\n"
+		warning = "[WARNING] >>> The new settings have no login"
+	)
+
+	for _, tt := range []struct {
+		name          string
+		before, after string
+		warned        bool
+		status        int
+	}{
+		{"a username and password taken out", basic, "title: Open\n", true, http.StatusOK},
+		{"a username and password taken out with all the rest", basic, "", true, http.StatusOK},
+		{"a JWT key taken out", signed, "title: Open\n", true, http.StatusOK},
+		{"a JWT key in place of a password", basic, signed, false, http.StatusUnauthorized},
+		{"no login before or after", "title: Open\n", "title: Also open\n", false, http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := reloadStart(t, bin, map[string]string{".http-server.yaml": tt.before}, nil)
+
+			s.write(t, ".http-server.yaml", tt.after)
+			logged := s.reload(t, reloadApplied)
+
+			if got := strings.Contains(logged, warning); got != tt.warned {
+				t.Errorf("the program logged %q, want %q in it: %v", logged, warning, tt.warned)
+			}
+			s.wantVisit(t, "/", "", tt.status, "")
+		})
+	}
+}
