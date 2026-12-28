@@ -399,6 +399,17 @@ func TestFolderOfAProcessWithItsOwnMountsIsTheOneServed(t *testing.T) {
 	wantNotFound(t, addr, "/own.txt")
 }
 
+// The link to the root of this process reads "/" too, and leads nowhere else:
+// a full-path link in the served folder still leads into it.
+func TestFolderGivenThroughTheRootOfThisProcessKeepsItsLinks(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	link(t, filepath.Join(served, "page.txt"), served, "absolute.txt")
+	addr := startSite(t, &Server{Path: "/proc/self/root" + served})
+
+	wantBody(t, addr, "/page.txt", "page")
+	wantBody(t, addr, "/absolute.txt", "page")
+}
+
 // While the process of a container ends, the system still reads its link to
 // the root, as "/", for a moment in which it no longer follows it.
 func TestFolderOfAContainerThatEndsIsNotTakenFromThisOne(t *testing.T) {
