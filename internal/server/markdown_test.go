@@ -184,6 +184,169 @@ func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
 	}
 }
 
+// limitedPage has the two sides of a limit for turning Markdown into a page.
+type limitedPage struct {
+	name   string
+	within string // content that still becomes a page
+	page   string // part of that page
+	over   string // content that does not
+	reason string // part of the warning about it
+}
+
+var limitedPages = []limitedPage{
+	{
+		name:   "size",
+		within: "*a*" + strings.Repeat("\n", 128<<10-3),
+		page:   "<em>a</em>",
+		over:   "*a*" + strings.Repeat("\n", 128<<10-2),
+		reason: "larger than 128 KB",
+	},
+	{
+		name:   "table cells",
+		within: "a|b\n-|-\n" + strings.Repeat("|\n", 49_999),
+		page:   "<th>b</th>",
+		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 50_000),
+		reason: "100000 table cells",
+	},
+	{
+		name:   "cells of all tables together",
+		within: strings.Repeat("a|b\n-|-\n"+strings.Repeat("|\n", 24_999)+"\n", 2),
+		page:   "<th>b</th>",
+		over:   strings.Repeat("a|b\n-|-\n"+strings.Repeat("|\n", 25_000)+"\n", 2),
+		reason: "100000 table cells",
+	},
+	{
+		name:   "nested quotes",
+		within: strings.Repeat("> ", 40) + "deep",
+		page:   strings.Repeat("<blockquote>\n", 40) + "<p>deep</p>",
+		over:   strings.Repeat("> ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested lists",
+		within: strings.Repeat("- ", 40) + "deep",
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("- ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested definitions",
+		within: "term\n: " + strings.Repeat("- ", 39) + "deep",
+		page:   "<li>deep</li>",
+		over:   "term\n: " + strings.Repeat("- ", 40) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested callouts",
+		within: strings.Repeat("> [!NOTE]\n\n", 40),
+		page:   `<div class="admonition admonition-note">`,
+		over:   strings.Repeat("> [!NOTE]\n\n", 41),
+		reason: "40 levels",
+	},
+	{
+		name:   "quotes, lists and callouts inside each other",
+		within: strings.Repeat("> - ", 20) + "deep",
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("> - ", 20) + "> [!NOTE]\n",
+		reason: "40 levels",
+	},
+	{
+		name:   "size of the page",
+		within: "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", 1600),
+		page:   strings.Repeat("&amp;", 1000),
+		over:   "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", 4000),
+		reason: "page is larger than 8.0 MB",
+	},
+	{
+		name:   "lines inside nested lists",
+		within: strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 1000),
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 100_000),
+		reason: "too many lines inside",
+	},
+}
+
+func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
+	pages := map[string][2]string{
+		"many callouts, one after the other": {strings.Repeat("> [!NOTE]\n> Text.\n\n", 200), "<p>Text.</p>"},
+		"many quotes, one after the other":   {strings.Repeat("> Text.\n\n", 200), "<p>Text.</p>"},
+		"a long list":                        {strings.Repeat("- Text.\n", 2000), "<li>Text.</li>"},
+	}
+	for _, tt := range limitedPages {
+		pages[tt.name] = [2]string{tt.within, tt.page}
+	}
+
+	for name, page := range pages {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"folder/README.md": page[0]}
+			addr := startSite(t, &Server{Path: newSite(t, files)})
+
+			for _, target := range []string{"/folder/", "/folder/README.md"} {
+				if got := get(t, addr, target); got.status != http.StatusOK || !strings.Contains(got.body, page[1]) {
+					t.Errorf("GET %s = %d with %d bytes, want 200 with the page rendered", target, got.status, len(got.body))
+				}
+			}
+		})
+	}
+}
+
+func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
+	// Drawing these images takes far longer than the limit and leaves little in the page
+	tests := append(slices.Clone(limitedPages), limitedPage{
+		name:   "time",
+		over:   "[a]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" + strings.Repeat("![a]", 15_000),
+		reason: "longer than 3s",
+	})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged serverLog
+			files := map[string]string{"folder/README.md": tt.over, "folder/notes.txt": "notes"}
+			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged})
+
+			got := get(t, addr, "/folder/README.md")
+			if got.status != http.StatusOK || got.body != tt.over {
+				t.Errorf("GET /folder/README.md = %d with %d bytes, want 200 with the %d bytes of the file", got.status, len(got.body), len(tt.over))
+			}
+			if contentType := got.header.Get("Content-Type"); contentType != "text/markdown; charset=utf-8" {
+				t.Errorf("GET /folder/README.md Content-Type = %q, want Markdown text", contentType)
+			}
+			wantLimitWarnings(t, logged.String(), tt.reason, 1)
+
+			got = get(t, addr, "/folder/")
+			if got.status != http.StatusOK || !strings.Contains(got.body, `href="/folder/notes.txt"`) || !strings.Contains(got.body, `href="/folder/README.md"`) {
+				t.Errorf("GET /folder/ = %d with %d bytes, want 200 with the files listed", got.status, len(got.body))
+			}
+			if strings.Contains(got.body, `class="markdown-body"`) {
+				t.Errorf("GET /folder/ shows the README, want only the files")
+			}
+			wantLimitWarnings(t, logged.String(), tt.reason, 2)
+		})
+	}
+}
+
+// wantLimitWarnings checks that the log has this many warnings, and that each
+// one names the file and the limit.
+func wantLimitWarnings(t *testing.T, logged, reason string, want int) {
+	t.Helper()
+
+	var warnings []string
+	for line := range strings.Lines(logged) {
+		if strings.HasPrefix(line, "[WARNING]") {
+			warnings = append(warnings, line)
+		}
+	}
+
+	if len(warnings) != want {
+		t.Errorf("the log has %d warnings, want %d: %q", len(warnings), want, warnings)
+	}
+	for _, line := range warnings {
+		if !strings.Contains(line, "README.md") || !strings.Contains(line, reason) {
+			t.Errorf("the log says %q, want README.md and %q in it", line, reason)
+		}
+	}
+}
+
 func TestDisabledMarkdownIsServedAsFiles(t *testing.T) {
 	const page = "Welcome *visitor*.\n"
 
