@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
 	"github.com/patrickdappollonio/http-server/internal/fileutil"
+	"github.com/patrickdappollonio/http-server/internal/mdrendering"
 	"github.com/patrickdappollonio/http-server/internal/middlewares"
 	"github.com/patrickdappollonio/http-server/internal/renderer"
 	isort "github.com/patrickdappollonio/http-server/internal/sort"
@@ -183,8 +185,17 @@ func (s *Server) serveReadError(err error, location string, w http.ResponseWrite
 
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Find if among the files there's a markdown readme
-	var markdownContent bytes.Buffer
-	if err := s.renderMarkdownFile(f, &markdownContent); err != nil {
+	page, release, err := s.renderMarkdownFile(f)
+	defer release()
+	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
+		w.Header().Set("Cache-Control", "no-store") // a later visit can get the page
+	}
+	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
+		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)
+		s.serveMarkdownText(f, requestedPath, w, r)
+		return
+	}
+	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
@@ -206,16 +217,68 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 		"ShouldRenderFiles":      false, // we don't want file rendering for non index pages
 		"IsSingleMarkdownRender": true,  // we want to differentiate single markdown render pages
 		"HideLinks":              s.HideLinks,
-		"MarkdownContent":        markdownContent.String(),
 		"MarkdownBeforeDir":      s.MarkdownBeforeDir,
 		"CustomCSS":              s.getCustomCSSURL(),
 	}
 
-	if err := s.templates.ExecuteTemplate(w, "app.tmpl", content); err != nil {
+	s.servePage(content, page, w, r)
+}
+
+// servePage answers with content, the values of the template, and page as its
+// Markdown.
+func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseWriter, r *http.Request) {
+	write := func(w io.Writer) error {
+		if len(page) > 0 {
+			content["WriteMarkdown"] = func() (string, error) {
+				_, err := w.Write(page)
+				return "", err //nolint:wrapcheck // a writer passes errors on as they are
+			}
+		}
+		return s.templates.ExecuteTemplate(w, "app.tmpl", content) //nolint:wrapcheck // logged as it is
+	}
+
+	if len(page) > ordinaryPage {
+		// The Etag middleware would hold a copy of the page for every visitor
+		w.Header()["Etag"] = nil
+
+		if s.hasETag(0, int64(len(page))) {
+			sum := &sizedHash{Hash: sha1.New()}
+			if err := write(sum); err == nil && s.hasETag(0, sum.size) {
+				etag := middlewares.FormatEtag(sum.Sum(nil))
+				w.Header().Set("ETag", etag)
+				if middlewares.MatchesEtag(r.Header.Get("If-None-Match"), etag) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+	}
+
+	if err := write(w); err != nil {
 		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
+	}
+}
+
+// sizedHash is a hash that counts what is written to it.
+type sizedHash struct {
+	hash.Hash
+	size int64
+}
+
+func (h *sizedHash) Write(p []byte) (int, error) {
+	h.size += int64(len(p))
+	return h.Hash.Write(p) //nolint:wrapcheck // a hash returns no error
+}
+
+// serveMarkdownText serves a markdown file, already read in part, as it is.
+func (s *Server) serveMarkdownText(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		s.serveReadError(err, location, w, r)
 		return
 	}
+
+	s.serveFile(0, f, location, w, r)
 }
 
 // FileInfo represents a file's metadata for JSON output
@@ -363,8 +426,13 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 
 	// Find if among the files there's a markdown readme
-	var markdownContent bytes.Buffer
-	if err := s.findAndGenerateMarkdown(name, files, &markdownContent); err != nil {
+	page, release, err := s.findAndGenerateMarkdown(name, files)
+	defer release()
+	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
+		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
+		err = nil
+	}
+	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
@@ -385,16 +453,11 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		"Files":             files,
 		"ShouldRenderFiles": !s.HideFilesInMarkdown,
 		"HideLinks":         s.HideLinks,
-		"MarkdownContent":   markdownContent.String(),
 		"MarkdownBeforeDir": s.MarkdownBeforeDir,
 		"CustomCSS":         s.getCustomCSSURL(),
 	}
 
-	if err := s.templates.ExecuteTemplate(w, "app.tmpl", content); err != nil {
-		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
-		return
-	}
+	s.servePage(content, page, w, r)
 }
 
 // serveFile serves a file with the appropriate headers, including support

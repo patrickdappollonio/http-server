@@ -1,12 +1,22 @@
 package server
 
 import (
+	"crypto/sha1"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // markdownPages returns a site whose Markdown is content everywhere it can be
@@ -41,6 +51,13 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		{"image aligned to the center", "![photo](a.png#align-center)\n", []string{`<img src="a.png" align="center" alt="photo">`}},
 		{"image aligned to the left", "![photo](a.png#align-left)\n", []string{`<img src="a.png" align="left" alt="photo">`}},
 		{"image address with an entity", "![photo](a.png?x=1&amp;y=2)\n", []string{`<img src="a.png?x=1&amp;y=2" alt="photo">`}},
+		{"image with a title", "![logo](a.png \"Logo\")\n", []string{`<img src="a.png" alt="logo" title="Logo">`}},
+		{"image with a title that has HTML", "![logo](a.png#align-left '<b class=\"x\"> & more')\n", []string{
+			`<img src="a.png" align="left" alt="logo" title="&lt;b class=&quot;x&quot;&gt; &amp; more">`,
+		}},
+		{"image whose text has other formatting", "![a *b **c*** `d & e`\n~~f~~ <https://g.h> <b>\"i\"</b> ![j](k) \\* &lt;](a.png)\n", []string{
+			`<img src="a.png" alt="a b c d &amp; e` + "\n" + `f https://g.h &lt;b&gt;&quot;i&quot;&lt;/b&gt; j \* &amp;lt;">`,
+		}},
 		{"embedded image", "![photo](data:image/png;base64,AAAA)\n", []string{`<img src="data:image/png;base64,AAAA" alt="photo">`}},
 		{"links", "[site](https://example.com/?a=1&b=2) <https://example.org> [file](notes.txt)\n", []string{
 			`<a href="https://example.com/?a=1&amp;b=2">site</a>`, `<a href="https://example.org">`, `<a href="notes.txt">file</a>`,
@@ -65,6 +82,24 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMarkdownIsShownOnTheChosenSideOfTheFiles(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		dir := newSite(t, map[string]string{"folder/README.md": "Welcome *visitor*.\n", "folder/notes.txt": "notes"})
+		addr := startSite(t, &Server{Path: dir, MarkdownBeforeDir: before})
+
+		got := get(t, addr, "/folder/")
+		page := strings.Index(got.body, "Welcome <em>visitor</em>.")
+		files := strings.Index(got.body, `href="/folder/notes.txt"`)
+		if got.status != http.StatusOK || page < 0 || files < 0 {
+			t.Errorf("GET /folder/ with the page before the files %v = %d %q, want 200 with the page and the files", before, got.status, got.body)
+			continue
+		}
+		if (page < files) != before {
+			t.Errorf("GET /folder/ shows the page before the files = %v, want %v", page < files, before)
+		}
 	}
 }
 
@@ -177,6 +212,476 @@ func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// limitedPage has the two sides of a limit for turning Markdown into a page.
+type limitedPage struct {
+	name   string
+	size   string // the largest file to render, if not the default
+	within string // content that still becomes a page
+	page   string // part of that page
+	over   string // content that does not
+	reason string // part of the warning about it
+}
+
+// wideTable returns a table of 25 columns with that many rows under its title.
+func wideTable(rows int) string {
+	return strings.Repeat("a|", 25) + "\n" + strings.Repeat("-|", 25) + "\n" + strings.Repeat("|\n", rows)
+}
+
+var limitedPages = []limitedPage{
+	{
+		name:   "size",
+		within: "*a*" + strings.Repeat("\n", 128<<10-3),
+		page:   "<em>a</em>",
+		over:   "*a*" + strings.Repeat("\n", 128<<10-2),
+		reason: "larger than 128 KB",
+	},
+	{
+		name:   "table cells",
+		within: wideTable(3_999),
+		page:   "<th>a</th>",
+		over:   wideTable(4_000),
+		reason: "100000 table cells",
+	},
+	{
+		name:   "cells of all tables together",
+		within: strings.Repeat(wideTable(1_999)+"\n", 2),
+		page:   "<th>a</th>",
+		over:   strings.Repeat(wideTable(2_000)+"\n", 2),
+		reason: "100000 table cells",
+	},
+	{
+		name:   "lines in one paragraph",
+		within: strings.Repeat("a\n", 10_000),
+		page:   "<p>a\na\n",
+		over:   strings.Repeat("a\n", 10_001),
+		reason: "more than 10000 lines",
+	},
+	{
+		name:   "cells of one long table",
+		within: "a|b\n-|-\n" + strings.Repeat("|\n", 49_999),
+		page:   "<th>b</th>",
+		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 50_000),
+		reason: "100000 table cells",
+	},
+	// A link definition looks like the title of a table until it is taken out
+	{
+		name:   "lines under a link definition that looks like the title of a table",
+		within: "[a]: b|c\n-|-\n" + strings.Repeat("|\n", 9_998),
+		page:   "<p>-|-\n|\n",
+		over:   "[a]: b|c\n-|-\n" + strings.Repeat("|\n", 9_999),
+		reason: "more than 10000 lines",
+	},
+	// The parser compares each of these with all the others
+	{
+		name:   "escaped pipes in code inside tables",
+		within: "a|b\n-|-\n" + strings.Repeat("`\\|`|\n", 2_000),
+		page:   "<td><code>|</code></td>",
+		over:   "a|b\n-|-\n" + strings.Repeat("`\\|`|\n", 2_001),
+		reason: "more than 2000 escaped pipes in tables",
+	},
+	{
+		name:   "references to footnotes",
+		within: "[^a]: The note.\n\n" + strings.Repeat("[^a]", 10_000),
+		page:   `<li id="fn:1">`,
+		over:   "[^a]: The note.\n\n" + strings.Repeat("[^a]", 10_001),
+		reason: "10000 references to footnotes",
+	},
+	{
+		name:   "nested quotes",
+		within: strings.Repeat("> ", 40) + "deep",
+		page:   strings.Repeat("<blockquote>\n", 40) + "<p>deep</p>",
+		over:   strings.Repeat("> ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested lists",
+		within: strings.Repeat("- ", 40) + "deep",
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("- ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested definitions",
+		within: "term\n: " + strings.Repeat("- ", 39) + "deep",
+		page:   "<li>deep</li>",
+		over:   "term\n: " + strings.Repeat("- ", 40) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "nested callouts",
+		within: strings.Repeat("> [!NOTE]\n\n", 40),
+		page:   `<div class="admonition admonition-note">`,
+		over:   strings.Repeat("> [!NOTE]\n\n", 41),
+		reason: "40 levels",
+	},
+	{
+		name:   "nested footnotes",
+		within: "*a*\n\n" + strings.Repeat("[^a]: ", 40) + "deep",
+		page:   "<em>a</em>",
+		over:   "*a*\n\n" + strings.Repeat("[^a]: ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
+		name:   "quotes, lists and callouts inside each other",
+		within: strings.Repeat("> - ", 20) + "deep",
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("> - ", 20) + "> [!NOTE]\n",
+		reason: "40 levels",
+	},
+	{
+		name:   "size of the page",
+		within: "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", 1600),
+		page:   strings.Repeat("&amp;", 1000),
+		over:   "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", 4000),
+		reason: "page is larger than 8.0 MB",
+	},
+	// A line inside 40 lists counts 80 times, towards a limit of 500,000
+	{
+		name:   "lines inside nested lists",
+		within: strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 6_000),
+		page:   "<li>deep</li>",
+		over:   strings.Repeat("- ", 40) + "deep" + strings.Repeat("\n", 6_500),
+		reason: "too many lines inside",
+	},
+}
+
+// sixLevels returns a list of that many short items, each one level deeper
+// than the one before it until the sixth.
+func sixLevels(items int) string {
+	var list strings.Builder
+	for i := range items {
+		list.WriteString(strings.Repeat("  ", i%6) + "- x\n")
+	}
+	return list.String()
+}
+
+func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
+	tests := append(slices.Clone(limitedPages),
+		limitedPage{name: "many callouts, one after the other", within: strings.Repeat("> [!NOTE]\n> Text.\n\n", 200), page: "<p>Text.</p>"},
+		limitedPage{name: "many quotes, one after the other", within: strings.Repeat("> Text.\n\n", 200), page: "<p>Text.</p>"},
+		limitedPage{name: "a long list", within: strings.Repeat("- Text.\n", 2000), page: "<li>Text.</li>"},
+		limitedPage{name: "a long list with items on six levels", within: sixLevels(12_000), page: "<li>x</li>"},
+		limitedPage{
+			name:   "an image whose text has many levels of emphasis",
+			size:   "512K",
+			within: "![" + strings.Repeat("*a ", 87_000) + strings.Repeat("a* ", 87_000) + "](x.png)",
+			page:   `<img src="x.png" alt="a a a `,
+		},
+	)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{"folder/README.md": tt.within}
+			addr := startSite(t, &Server{Path: newSite(t, files), MarkdownMaxSize: tt.size})
+
+			for _, target := range []string{"/folder/", "/folder/README.md"} {
+				if got := get(t, addr, target); got.status != http.StatusOK || !strings.Contains(got.body, tt.page) {
+					t.Errorf("GET %s = %d with %d bytes, want 200 with the page rendered", target, got.status, len(got.body))
+				}
+			}
+		})
+	}
+}
+
+func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
+	tests := append(slices.Clone(limitedPages),
+		// Drawing these images takes far longer than the limit and leaves little in the page
+		limitedPage{
+			name:   "time",
+			over:   "[a]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" + strings.Repeat("![a]", 15_000),
+			reason: "longer than 3s",
+		},
+		// Each of these looks for the end of its address in the whole file, which
+		// takes a minute without a look at the time
+		limitedPage{
+			name:   "time, with links that never end",
+			size:   "1M",
+			over:   strings.Repeat("[a](", 256<<10),
+			reason: "longer than 3s",
+		},
+		// Each mark that could end an emphasis is compared with all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis that never match",
+			size:   "256K",
+			over:   strings.Repeat("*a_ ", 64<<10),
+			reason: "longer than 3s",
+		},
+		// Each mark that ends nothing is dropped after a look at all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis that end nothing",
+			size:   "256K",
+			over:   "a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
+			reason: "longer than 3s",
+		},
+		// Each mark that could end the first one, but for its length, is kept and
+		// compared with all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis of lengths that don't match",
+			size:   "256K",
+			over:   "a**a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
+			reason: "longer than 3s",
+		},
+		// Each of these has an escaped backtick, and a real one that looks for its
+		// end in the rest of the paragraph
+		limitedPage{
+			name:   "time, with escaped backticks followed by a real one",
+			size:   "256K",
+			over:   strings.Repeat(strings.Repeat("\\``\n", 9_999)+"\n", 6),
+			reason: "longer than 3s",
+		},
+		limitedPage{
+			name:   "time, with escaped backticks followed by a real one on a single line",
+			size:   "256K",
+			over:   strings.Repeat("\\`` ", 64<<10),
+			reason: "longer than 3s",
+		},
+		// At each of these the parser reads the rest of them
+		limitedPage{
+			name:   "time, with a long run of tildes",
+			size:   "256K",
+			over:   "a" + strings.Repeat("~", 256<<10-1),
+			reason: "longer than 3s",
+		},
+		// Each of these could start the address of a site, which is looked for in
+		// the next 260 bytes
+		limitedPage{
+			name:   "time, with underscores before what looks like the address of a site",
+			size:   "8M",
+			over:   strings.Repeat("_www.", 8<<20/5),
+			reason: "longer than 3s",
+		},
+		limitedPage{
+			name:   "time, with HTML tags that never end",
+			size:   "48M",
+			over:   "a" + strings.Repeat("<a b=\"", 8<<20-1),
+			reason: "longer than 3s",
+		},
+		// Each link definition taken out of a paragraph moves all the lines under it,
+		// which the parser does for the whole paragraph at once
+		limitedPage{
+			name:   "link definitions that fill a paragraph",
+			size:   "1M",
+			over:   strings.Repeat("[a]: x\n", 149_000),
+			reason: "more than 10000 lines",
+		},
+	)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged serverLog
+			files := map[string]string{"folder/README.md": tt.over, "folder/notes.txt": "notes"}
+			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
+
+			start := time.Now()
+			got := get(t, addr, "/folder/README.md")
+			if took := time.Since(start); took > 8*time.Second {
+				t.Errorf("GET /folder/README.md took %s, want little more than 3s", took)
+			}
+			if got.status != http.StatusOK || got.body != tt.over {
+				t.Errorf("GET /folder/README.md = %d with %d bytes, want 200 with the %d bytes of the file", got.status, len(got.body), len(tt.over))
+			}
+			if contentType := got.header.Get("Content-Type"); contentType != "text/markdown; charset=utf-8" {
+				t.Errorf("GET /folder/README.md Content-Type = %q, want Markdown text", contentType)
+			}
+			// Only the time depends on how busy the computer is
+			cacheControl := ""
+			if tt.reason == "longer than 3s" {
+				cacheControl = "no-store"
+			}
+			if got := got.header.Get("Cache-Control"); got != cacheControl {
+				t.Errorf("GET /folder/README.md Cache-Control = %q, want %q", got, cacheControl)
+			}
+			wantLimitWarnings(t, logged.String(), tt.reason, 1)
+
+			got = get(t, addr, "/folder/")
+			if got.status != http.StatusOK || !strings.Contains(got.body, `href="/folder/notes.txt"`) || !strings.Contains(got.body, `href="/folder/README.md"`) {
+				t.Errorf("GET /folder/ = %d with %d bytes, want 200 with the files listed", got.status, len(got.body))
+			}
+			if strings.Contains(got.body, `class="markdown-body"`) {
+				t.Errorf("GET /folder/ shows the README, want only the files")
+			}
+			wantLimitWarnings(t, logged.String(), tt.reason, 2)
+		})
+	}
+}
+
+// A client can close its sending side as soon as it has sent its request, and
+// the server can't tell it from one that left.
+func TestVisitorsWhoStopSendingGetTheirPage(t *testing.T) {
+	// Drawing this page takes longer than it takes to notice
+	files := map[string]string{"folder/README.md": strings.Repeat("#\n", 60_000)}
+	addr := startSite(t, &Server{Path: newSite(t, files)})
+
+	for _, target := range []string{"/folder/", "/folder/README.md"} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+		if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		answer, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(answer), "HTTP/1.1 200 ") || !strings.Contains(string(answer), `id="heading-59999"`) {
+			t.Errorf("GET %s from a client that stopped sending = %d bytes that start with %.40q, want the page", target, len(answer), answer)
+		}
+	}
+}
+
+func TestMarkdownPageIsNeverOutOfDate(t *testing.T) {
+	dir := newSite(t, map[string]string{"README.md": "one *day* <b>x</b>\n"})
+	addr := startSite(t, &Server{Path: dir})
+	withHTML := startSite(t, &Server{Path: dir, MarkdownAllowHTML: true})
+	smaller := startSite(t, &Server{Path: dir, MarkdownMaxSize: "10"})
+
+	location := filepath.Join(dir, "README.md")
+	info, err := os.Stat(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, word := range []string{"one", "two", "one"} {
+		// Neither the size nor the time of the file tells the versions apart
+		if err := os.WriteFile(location, []byte(word+" *day* <b>x</b>\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(location, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+
+		for range 2 {
+			for _, target := range []string{"/", "/README.md"} {
+				want := word + " <em>day</em> <!-- raw HTML omitted -->x"
+				if got := get(t, addr, target); !strings.Contains(got.body, want) {
+					t.Errorf("GET %s after the file changed to %q = %d without %q", target, word, got.status, want)
+				}
+				want = word + " <em>day</em> <b>x</b>"
+				if got := get(t, withHTML, target); !strings.Contains(got.body, want) {
+					t.Errorf("GET %s from a server that allows HTML = %d without %q", target, got.status, want)
+				}
+			}
+			wantBody(t, smaller, "/README.md", word+" *day* <b>x</b>\n")
+		}
+	}
+}
+
+// The clock of this test jumps ahead when it sleeps.
+func TestMarkdownPageLeavesTheMemoryAMinuteAfterItsVisit(t *testing.T) {
+	s := &Server{Path: newSite(t, map[string]string{"README.md": strings.Repeat("#\n", 60_000)})} // 7 MB
+	startSite(t, s)
+	site := s.router()
+
+	memory := func() uint64 {
+		// Pools let go of what they hold the second time
+		runtime.GC()
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		answer := httptest.NewRecorder()
+		site.ServeHTTP(answer, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+		if answer.Code != http.StatusOK || !strings.Contains(answer.Body.String(), `id="heading-59999"`) {
+			t.Fatalf("GET / = %d with %d bytes, want 200 with the page", answer.Code, answer.Body.Len())
+		}
+		answer = nil
+
+		kept := memory()
+		time.Sleep(time.Minute + time.Second)
+		if left := memory(); left+5<<20 > kept {
+			t.Errorf("the memory in use went from %d to %d kB a minute after the visit, want 7 MB less", kept>>10, left>>10)
+		}
+	})
+}
+
+func TestLargeMarkdownPagesHaveAnETagUpToItsLimit(t *testing.T) {
+	files := map[string]string{
+		"tagged/README.md":   strings.Repeat("#\n", 20_000), // 2 MB
+		"untagged/README.md": strings.Repeat("#\n", 60_000), // 7 MB, over the 5 MB that get one
+	}
+
+	for _, disabled := range []bool{false, true} {
+		addr := startSite(t, &Server{Path: newSite(t, files), ETagDisabled: disabled, GzipEnabled: true})
+
+		for _, target := range []string{"/tagged/", "/tagged/README.md", "/untagged/", "/untagged/README.md"} {
+			page := get(t, addr, target)
+			if page.status != http.StatusOK || !strings.Contains(page.body, `id="heading-19999"`) || !strings.HasSuffix(page.body, "</html>\n") {
+				t.Fatalf("GET %s = %d with %d bytes, want 200 with the whole page", target, page.status, len(page.body))
+			}
+
+			var want []string
+			if !disabled && strings.HasPrefix(target, "/tagged/") {
+				want = []string{fmt.Sprintf(`"%x"`, sha1.Sum([]byte(page.body)))}
+			}
+			if got := page.header.Values("ETag"); !slices.Equal(got, want) {
+				t.Errorf("GET %s with ETags disabled %v has the ETags %q, want %q", target, disabled, got, want)
+			}
+			if got := request(t, addr, http.MethodHead, target); got.status != http.StatusOK || !slices.Equal(got.header.Values("ETag"), want) || got.body != "" {
+				t.Errorf("HEAD %s = %d with the ETags %q and %d bytes, want 200 with %q alone", target, got.status, got.header.Values("ETag"), len(got.body), want)
+			}
+			for _, etag := range want {
+				if got := get(t, addr, target, "If-None-Match: "+etag); got.status != http.StatusNotModified || got.body != "" || got.header.Get("ETag") != etag {
+					t.Errorf("GET %s with its ETag = %d with %d bytes, want 304 alone", target, got.status, len(got.body))
+				}
+			}
+		}
+	}
+}
+
+func TestReadmeOfAnySizeIsReadOnlyUpToTheLimit(t *testing.T) {
+	dir := newSite(t, map[string]string{"folder/README.md": "", "folder/notes.txt": "notes"})
+	// The file takes no space on the disk where the file system allows that
+	if err := os.Truncate(filepath.Join(dir, "folder", "README.md"), 512<<20); err != nil {
+		t.Fatal(err)
+	}
+	addr := startSite(t, &Server{Path: dir})
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := get(t, addr, "/folder/")
+	runtime.ReadMemStats(&after)
+
+	if got.status != http.StatusOK || !strings.Contains(got.body, `href="/folder/notes.txt"`) {
+		t.Errorf("GET /folder/ = %d with %d bytes, want 200 with the files listed", got.status, len(got.body))
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 32<<20 {
+		t.Errorf("GET /folder/ took %d MB of memory for a README of 512 MB, want less than 32 MB", used>>20)
+	}
+}
+
+// wantLimitWarnings checks that the log has this many warnings, and that each
+// one names the file and the limit.
+func wantLimitWarnings(t *testing.T, logged, reason string, want int) {
+	t.Helper()
+
+	var warnings []string
+	for line := range strings.Lines(logged) {
+		if strings.HasPrefix(line, "[WARNING]") {
+			warnings = append(warnings, line)
+		}
+	}
+
+	if len(warnings) != want {
+		t.Errorf("the log has %d warnings, want %d: %q", len(warnings), want, warnings)
+	}
+	for _, line := range warnings {
+		if !strings.Contains(line, "README.md") || !strings.Contains(line, reason) {
+			t.Errorf("the log says %q, want README.md and %q in it", line, reason)
+		}
 	}
 }
 

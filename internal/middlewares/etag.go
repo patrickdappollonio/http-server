@@ -22,8 +22,8 @@ func FormatEtag(sum []byte) string {
 }
 
 // Etag returns a middleware that holds generated pages of up to maxBodySize in
-// memory to give them an ETag. Answers that come with an ETag or a length pass
-// straight through, and so does everything if enabled is false.
+// memory to give them an ETag. Answers that come with a length or an ETag, even
+// an empty one, pass straight through, as does everything if enabled is false.
 func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 	if !enabled {
 		// Middleware is disabled; return the next handler as-is.
@@ -73,7 +73,7 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 				rw.Header().Set("ETag", etag)
 
 				// Check If-None-Match header.
-				if matchesEtag(r.Header.Get("If-None-Match"), etag) {
+				if MatchesEtag(r.Header.Get("If-None-Match"), etag) {
 					// Return 304 Not Modified.
 					rw.statusCode = http.StatusNotModified
 					rw.Header().Del("Content-Type")
@@ -89,9 +89,9 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 	}
 }
 
-// matchesEtag reports whether known, the value of an If-None-Match header,
+// MatchesEtag reports whether known, the value of an If-None-Match header,
 // names etag or accepts any version.
-func matchesEtag(known, etag string) bool {
+func MatchesEtag(known, etag string) bool {
 	for value := range strings.SplitSeq(known, ",") {
 		value = strings.TrimSpace(value)
 		if value == "*" || strings.TrimPrefix(value, "W/") == etag {
@@ -133,7 +133,8 @@ func (w *etagResponseWriter) WriteHeader(statusCode int) {
 
 	// Answers that are not kept go out as they come
 	h := w.Header()
-	if w.buf == nil && (!w.isSuccessful() || h.Get("ETag") != "" || h.Get("Content-Length") != "") {
+	_, tagged := h["Etag"]
+	if w.buf == nil && (!w.isSuccessful() || tagged || h.Get("Content-Length") != "") {
 		w.writeHeader()
 	}
 }

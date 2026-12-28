@@ -26,7 +26,9 @@ In the request, sign-in and redirection lines of the logs, and in warnings about
 
 Copies are hidden only for a value with the shape of a signed token: three base64url parts separated by dots, the first of which decodes to a JSON object that names an algorithm (`alg`). Copies of any other value stay readable, so a visitor can't remove part of a URL from the logs by also sending it as a token. Every value with that shape anywhere after `token=` in the path of a URL is also hidden, as in a link whose question mark was sent encoded, and so are its copies in the rest of the URL.
 
-If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is never sent to other sites.
+If you use [redirections](redirections.md#redirections-and-jwt-authentication), the token is not sent to other sites.
+
+There is one exception to all of the above. A token copied into an address in a deliberately odd spelling, for example with `%4` right before it or a line break inside it, can stay readable in the log and, in rare cases, reach another site through a redirection rule.
 
 ### Authentication and CORS
 

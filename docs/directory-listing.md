@@ -97,7 +97,7 @@ When file highlighting is in use, Markdown title anchors are not supported, and 
 
 When working as a directory listing tool, if the directory contains a `README.md`, `readme.md` or `index.md` file (either with `.md` or `.markdown` extension), it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it will render _after_ the directory listing. To render it _before_ you can use `--markdown-before-dir`.
 
-Those same files also render when a visitor opens them by their own address, such as `/docs/README.md`. Any other Markdown file is served as plain Markdown text, unless `--render-all-markdown` is set, which renders every `.md` and `.markdown` file opened by its address.
+Those same files also render when a visitor opens them by their own address, such as `/docs/README.md`. Any other Markdown file is served as plain Markdown text, unless `--render-all-markdown` is set, which renders every `.md` and `.markdown` file opened by its address. Files that are too large or too complex are not rendered: see [Limits](#limits).
 
 `--disable-markdown` turns off all of the above, even when `--render-all-markdown` is also set: Markdown files are then served like any other file.
 
@@ -119,6 +119,31 @@ When using markdown, consider:
   * Code fences' syntax highlighting is not supported
   * Title anchors are not supported when file highlighting is in use, and viceversa
   * Markdown files that render as a page won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+
+#### Limits
+
+A Markdown file is rendered only up to a size of 128 KB. Set another size with `--markdown-max-size` (or `MARKDOWN_MAX_SIZE`, or `markdown-max-size` in the configuration file), as a number alone or followed by `B`, `K`, `M` or `G`, as in `--markdown-max-size 512K`. A bigger size lets a single file use more memory and processor time. With `0`, every Markdown file that isn't empty is served as text.
+
+A small file can also take a lot of work, so there are more limits:
+
+| Limit | With the default size | With another size |
+| --- | --- | --- |
+| Table cells, over all tables | 100,000 | in proportion |
+| Size of the rendered page | 8 MB | in proportion |
+| Lines, counted once for their own text, once more for each quote or footnote they are in, and twice more for each list or callout | 500,000 | in proportion |
+| Lines in one paragraph. Tables with more rows are fine, unless their first line starts with `[` | 10,000 | the same |
+| References to footnotes | 10,000 | the same |
+| Escaped pipes (`\|`) in tables | 2,000 | the same |
+| Levels of nested quotes, lists, callouts or footnotes | 40 | the same |
+| Time to render | 3 seconds | the same |
+
+A file over any of them is served as Markdown text, like any other file, when a visitor opens it by its address. A directory listing leaves it out and shows the files only. With `--hide-files-in-markdown`, which hides the files, such a listing shows neither. Each such request logs a warning that says which limit the file is over.
+
+The time can run over by a second or so, or more on a slow processor. It depends on how busy the computer is, so the server renders a file that ran out of time again when a visitor asks for it more than 10 seconds later. Until then visitors get what they would for a file over any other limit, and browsers are told not to keep the text.
+
+The server keeps a rendered page, or which other limit a file is over, for up to a minute, and shares it among all visitors. A change to the file shows at once.
+
+To keep memory use low, the server renders only a few files at once, and visitors wait up to 5 seconds for the turn of theirs. It also adds no more pages over 256 KB while the ones that visitors are downloading take 64 MB in total, or in proportion with another size. In both cases, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again.
 
 #### Raw HTML
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -114,6 +115,11 @@ func (s *Server) Validate() error {
 	}
 
 	s.etagMaxSizeBytes = size
+
+	s.markdownMaxBytes, err = common.ParseSize(cmp.Or(s.MarkdownMaxSize, DefaultMarkdownMaxSize))
+	if err != nil {
+		return fmt.Errorf("unable to parse the max size for markdown: %w", err)
+	}
 
 	// Attempt to validate the structure, and grab the errors
 	if err := getValidator().Struct(s); err != nil {
