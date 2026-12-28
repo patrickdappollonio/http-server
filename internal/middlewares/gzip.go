@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -143,7 +144,7 @@ type headAnswer struct {
 // Write implements the http.ResponseWriter interface.
 func (w *headAnswer) Write(p []byte) (int, error) {
 	if !w.placeholder || len(p) == 0 {
-		return w.ResponseWriter.Write(p)
+		return w.ResponseWriter.Write(p) //nolint:wrapcheck // passes the write on as it is
 	}
 
 	w.placeholder = false
@@ -151,7 +152,10 @@ func (w *headAnswer) Write(p []byte) (int, error) {
 		return 1, nil
 	}
 	n, err := w.ResponseWriter.Write(p[1:])
-	return n + 1, err
+	if err != nil {
+		return n + 1, fmt.Errorf("failed to write response: %w", err)
+	}
+	return n + 1, nil
 }
 
 // lengthWriter counts down what an answer still owes to its Content-Length.
@@ -179,7 +183,10 @@ func (w *lengthWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.ResponseWriter.Write(p)
 	w.missing -= int64(n)
-	return n, err
+	if err != nil {
+		return n, fmt.Errorf("failed to write response: %w", err)
+	}
+	return n, nil
 }
 
 // cutOff makes the server close the connection of w in place of ending the
@@ -191,6 +198,8 @@ func cutOff(w http.ResponseWriter) {
 }
 
 // Unwrap returns the http.ResponseWriter that the log counts the bytes of.
+//
+//nolint:ireturn // http.ResponseController looks for this method
 func (lrw *logResponseWriter) Unwrap() http.ResponseWriter {
 	return lrw.rw
 }
@@ -204,6 +213,8 @@ type notModifiedWriter struct {
 }
 
 // Unwrap returns the http.ResponseWriter that w writes to.
+//
+//nolint:ireturn // http.ResponseController looks for this method
 func (w *notModifiedWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }

@@ -568,10 +568,10 @@ type steadyContent struct {
 // Read implements the io.Reader interface.
 func (c *steadyContent) Read(p []byte) (int, error) {
 	n, err := c.SectionReader.Read(p)
-	if err := c.check(); err != nil {
-		return 0, err
+	if changed := c.check(); changed != nil {
+		return 0, changed
 	}
-	return n, err
+	return n, err //nolint:wrapcheck // io.EOF goes on as it is
 }
 
 // check returns an error if f no longer has the content.
