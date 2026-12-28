@@ -865,6 +865,59 @@ func TestCustomNotFoundPageSharingAnotherProcessRootRefusesEscapeInServedFolder(
 			}
 		})
 	}
+
+	t.Run("pins served folder across process exit and PID reuse", func(t *testing.T) {
+		if !inOwnMounts(t, "--pid", "--fork", "--mount-proc") {
+			return
+		}
+
+		served := newSite(t, map[string]string{"page.txt": "host page", "404.html": "host 404"})
+		container := t.TempDir()
+		writeFiles(t, filepath.Join(container, served), map[string]string{
+			"page.txt": "container page",
+			"404.html": "container 404",
+		})
+		pid, stop := otherRoot(t, container)
+
+		servedPath := fmt.Sprintf("/proc/%d/root%s", pid, served)
+		s := &Server{
+			Path:               servedPath,
+			CustomNotFoundPage: filepath.Join(servedPath, "404.html"),
+			Port:               5000,
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+
+		// Call findNotFoundPage before any other lookup resolves s.Path so only
+		// findNotFoundPage can pin the served folder in keptLinks.
+		root, inside, release, err := s.findNotFoundPage(true)
+		if err != nil {
+			t.Fatalf("findNotFoundPage(true) returned unexpected error: %v", err)
+		}
+		release()
+		if root == "" || inside != "404.html" {
+			t.Fatalf("findNotFoundPage(true) = (%q, %q), want non-empty root and %q", root, inside, "404.html")
+		}
+
+		templates, err := s.generateTemplates()
+		if err != nil {
+			t.Fatalf("generateTemplates() returned unexpected error: %v", err)
+		}
+		s.templates = templates
+		ts := httptest.NewServer(s.router())
+		t.Cleanup(ts.Close)
+		addr := ts.Listener.Addr().String()
+
+		stop()
+		waitingAs(t, pid, "/")
+
+		if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "host") {
+			t.Errorf("GET /page.txt after PID reuse = %d %q, want a 404 or error without host content", got.status, got.body)
+		}
+		if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "host") {
+			t.Errorf("GET /missing after PID reuse = %d %q, want plain 404 or error without host content", got.status, got.body)
+		}
+	})
 }
 
 // The link to the root of the other process reads "/" and leads to the root
