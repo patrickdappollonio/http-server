@@ -4,7 +4,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -290,6 +293,13 @@ var limitedPages = []limitedPage{
 		reason: "40 levels",
 	},
 	{
+		name:   "nested footnotes",
+		within: "*a*\n\n" + strings.Repeat("[^a]: ", 40) + "deep",
+		page:   "<em>a</em>",
+		over:   "*a*\n\n" + strings.Repeat("[^a]: ", 41) + "deep",
+		reason: "40 levels",
+	},
+	{
 		name:   "quotes, lists and callouts inside each other",
 		within: strings.Repeat("> - ", 20) + "deep",
 		page:   "<li>deep</li>",
@@ -353,6 +363,14 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			over:   "[a]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" + strings.Repeat("![a]", 15_000),
 			reason: "longer than 3s",
 		},
+		// Each of these looks for the end of its address in the whole file, which
+		// takes a minute without a look at the time
+		limitedPage{
+			name:   "time, with links that never end",
+			size:   "1M",
+			over:   strings.Repeat("[a](", 256<<10),
+			reason: "longer than 3s",
+		},
 		// Each mark that could end an emphasis is compared with all the ones before it
 		limitedPage{
 			name:   "time, with marks of emphasis that never match",
@@ -383,7 +401,11 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			files := map[string]string{"folder/README.md": tt.over, "folder/notes.txt": "notes"}
 			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
 
+			start := time.Now()
 			got := get(t, addr, "/folder/README.md")
+			if took := time.Since(start); took > 8*time.Second {
+				t.Errorf("GET /folder/README.md took %s, want little more than 3s", took)
+			}
 			if got.status != http.StatusOK || got.body != tt.over {
 				t.Errorf("GET /folder/README.md = %d with %d bytes, want 200 with the %d bytes of the file", got.status, len(got.body), len(tt.over))
 			}
@@ -407,30 +429,64 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 func TestVisitorsWhoLeaveStopTheWorkForThem(t *testing.T) {
 	const visitors = 5
 
-	var logged serverLog
-	files := map[string]string{"folder/README.md": strings.Repeat("*a_ ", 64<<10)}
-	addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: "256K"})
-
-	for i := range visitors {
-		conn, err := net.Dial("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		target := []string{"/folder/", "/folder/README.md"}[i%2]
-		if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
-			t.Fatal(err)
-		}
-		time.AfterFunc(300*time.Millisecond, func() { conn.Close() })
+	tests := []struct {
+		name    string
+		size    string
+		content string
+	}{
+		{"marks of emphasis", "256K", strings.Repeat("*a_ ", 64<<10)},
+		{"short paragraphs", "16M", strings.Repeat("a\n\n", 5<<20)},
 	}
 
-	// The log has a request once the server is done with it
-	time.Sleep(1500 * time.Millisecond)
-	if got := strings.Count(logged.String(), "served in"); got != visitors {
-		t.Errorf("the server is done with %d requests a second after %d visitors left, want all", got, visitors)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged serverLog
+			files := map[string]string{"folder/README.md": tt.content}
+			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
+
+			for i := range visitors {
+				conn, err := net.Dial("tcp", addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				target := []string{"/folder/", "/folder/README.md"}[i%2]
+				if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				time.AfterFunc(300*time.Millisecond, func() { conn.Close() })
+			}
+
+			// The log has a request once the server is done with it
+			time.Sleep(1500 * time.Millisecond)
+			if got := strings.Count(logged.String(), "served in"); got != visitors {
+				t.Errorf("the server is done with %d requests a second after %d visitors left, want all", got, visitors)
+			}
+			if strings.Contains(logged.String(), "[WARNING]") {
+				t.Errorf("the log warns about visitors who left: %q", logged.String())
+			}
+		})
 	}
-	if strings.Contains(logged.String(), "[WARNING]") {
-		t.Errorf("the log warns about visitors who left: %q", logged.String())
+}
+
+func TestReadmeOfAnySizeIsReadOnlyUpToTheLimit(t *testing.T) {
+	dir := newSite(t, map[string]string{"folder/README.md": "", "folder/notes.txt": "notes"})
+	// The file takes no space on the disk where the file system allows that
+	if err := os.Truncate(filepath.Join(dir, "folder", "README.md"), 512<<20); err != nil {
+		t.Fatal(err)
+	}
+	addr := startSite(t, &Server{Path: dir})
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := get(t, addr, "/folder/")
+	runtime.ReadMemStats(&after)
+
+	if got.status != http.StatusOK || !strings.Contains(got.body, `href="/folder/notes.txt"`) {
+		t.Errorf("GET /folder/ = %d with %d bytes, want 200 with the files listed", got.status, len(got.body))
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 32<<20 {
+		t.Errorf("GET /folder/ took %d MB of memory for a README of 512 MB, want less than 32 MB", used>>20)
 	}
 }
 
