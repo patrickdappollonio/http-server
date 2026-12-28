@@ -70,6 +70,8 @@ func (v *ValidationError) Error() string {
 		humanMsg = fmt.Sprintf("value must be less than %s (for numbers) or smaller than %s characters (for text)", v.Param, v.Param)
 	case "ispathprefix":
 		humanMsg = "must start and end with a forward slash, and include within alphanumeric, dashes or underscores, or additional forward slashes"
+	case "httpstatus":
+		humanMsg = "must be a known HTTP status code"
 	case "excluded_with":
 		humanMsg = fmt.Sprintf("cannot be used in conjunction with %s", v.Param)
 	default:

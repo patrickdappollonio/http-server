@@ -31,6 +31,7 @@ func getValidator() *validator.Validate {
 		_valid = validator.New()
 		// Add custom validation rules
 		_valid.RegisterValidation("ispathprefix", validateIsPathPrefix)
+		_valid.RegisterValidation("httpstatus", validateIsHTTPStatus)
 	}
 
 	return _valid
@@ -95,11 +96,6 @@ func (s *Server) Validate() error {
 
 			return fmt.Errorf("unable to process custom 404 page at %s: %w", page, err)
 		}
-	}
-
-	// Validate custom not found status code if one was set
-	if str := http.StatusText(s.CustomNotFoundStatusCode); s.CustomNotFoundStatusCode != 0 && str == "" {
-		return fmt.Errorf("unsupported custom not found status code: %d", s.CustomNotFoundStatusCode)
 	}
 
 	// Validate max size for ETag
@@ -205,6 +201,11 @@ func validateIsPathPrefix(field validator.FieldLevel) bool {
 	}
 
 	return reIsPathPrefix.MatchString(field.Field().String())
+}
+
+// validateIsHTTPStatus checks if the value is a known HTTP status code
+func validateIsHTTPStatus(field validator.FieldLevel) bool {
+	return http.StatusText(int(field.Field().Int())) != ""
 }
 
 // fileInPath returns the name of file inside basepath, or false if it isn't

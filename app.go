@@ -509,6 +509,8 @@ func acceptedValue(f *pflag.Flag, invalid *server.ValidationError) string {
 		return "must be at most " + invalid.Param
 	case "ispathprefix":
 		return "must start and end with a forward slash, with only letters, digits, dashes, underscores and single slashes in between"
+	case "httpstatus":
+		return "must be a known HTTP status code, such as 404"
 	case "file":
 		return "must be a file that exists"
 	}
