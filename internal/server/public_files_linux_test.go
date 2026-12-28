@@ -985,6 +985,89 @@ func TestRedirectionsLinkInsideAnotherProcessRootIsRefused(t *testing.T) {
 	})
 }
 
+// Loading _redirections at startup and on reload must work when the served
+// folder and _redirections are readable under another process's root even if
+// that root or an ancestor folder above the served folder is execute-only.
+func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing.T) {
+	tests := []struct {
+		name     string
+		relSite  string
+		lockPath func(container string) string
+	}{
+		{
+			name:    "execute-only ancestor above served folder",
+			relSite: "/restricted/site",
+			lockPath: func(container string) string {
+				return filepath.Join(container, "restricted")
+			},
+		},
+		{
+			name:    "execute-only container root",
+			relSite: "/site",
+			lockPath: func(container string) string {
+				return container
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			container := t.TempDir()
+			siteDir := filepath.Join(container, filepath.FromSlash(tt.relSite))
+			writeFiles(t, siteDir, map[string]string{
+				"page.txt":      "page",
+				"_redirections": "/old /first temporary\n",
+			})
+
+			pid, _ := otherRoot(t, container)
+			locked := tt.lockPath(container)
+			if err := os.Chmod(locked, 0o111); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(locked, 0o755) })
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Skip("this user can read a folder without read permission")
+			}
+
+			servedPath := fmt.Sprintf("/proc/%d/root%s", pid, tt.relSite)
+			var logged serverLog
+			load := func(s *Server) error {
+				s.Path, s.Port, s.ETagMaxSize, s.LogOutput = servedPath, 5000, "5M", &logged
+				if err := s.Validate(); err != nil {
+					return err
+				}
+				return s.LoadRedirectionsIfEnabled()
+			}
+
+			first, site := &Server{}, &reloadable{}
+			if err := load(first); err != nil {
+				t.Fatalf("startup load(%q) = %v, want nil", servedPath, err)
+			}
+			if err := site.use(first); err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(site)
+			t.Cleanup(ts.Close)
+			addr := ts.Listener.Addr().String()
+
+			if got := get(t, addr, "/old"); got.header.Get("Location") != "/first" {
+				t.Errorf("GET /old after startup = %d to %q, want /first", got.status, got.header.Get("Location"))
+			}
+
+			writeFiles(t, siteDir, map[string]string{"_redirections": "/old /second temporary\n"})
+			earlier := len(logged.String())
+			site.reload(load, nil)
+			if text := logged.String()[earlier:]; !strings.Contains(text, "Reload applied") {
+				t.Errorf("reload logged %q, want Reload applied", text)
+			}
+			if got := get(t, addr, "/old"); got.header.Get("Location") != "/second" {
+				t.Errorf("GET /old after reload = %d to %q, want /second", got.status, got.header.Get("Location"))
+			}
+		})
+	}
+}
+
 // The link to the root of this process, or of another process with the same
 // files, reads "/" and leads nowhere else: links with full paths on the way to
 // the served folder and inside it are followed, and re-pointing a link in
