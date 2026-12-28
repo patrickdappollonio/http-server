@@ -599,6 +599,55 @@ func TestReloadLetsGoOfTheOldSettings(t *testing.T) {
 	s.wantRedirect(t, "/old", "/second")
 }
 
+// Requests come at the same time, so one that writes to the settings of the
+// server can spoil the answers of the others. A cut-off banner is what a visitor
+// sees of it now and then, and the race detector sees it each time.
+func TestReloadAndStartupGiveEveryVisitorTheWholeBanner(t *testing.T) {
+	if out, err := exec.Command("go", "env", "CGO_ENABLED").Output(); err != nil || strings.TrimSpace(string(out)) != "1" {
+		t.Skipf("the race detector needs a C compiler: CGO_ENABLED is %q (%v)", out, err)
+	}
+
+	const visitors = 12
+
+	settings := func(i int) string {
+		return fmt.Sprintf("path: site\ngzip: true\nbanner: |\n  Banner %d is **open**\n  %s\n  until [late](hours.html)\n", i, strings.Repeat("day and night, ", 50))
+	}
+	banner := func(i int) string {
+		return fmt.Sprintf("<p>Banner %d is <strong>open</strong>%suntil <a href=\"hours.html\">late</a></p>", i, strings.Repeat("day and night, ", 50))
+	}
+
+	s := reloadStart(t, loggingBuild(t, "-race"), map[string]string{
+		".http-server.yaml":  settings(0),
+		"site/_redirections": "/old /new temporary\n",
+		"site/page.txt":      "page",
+		"site/docs/index.md": "# Docs",
+	}, nil)
+
+	for i := range 6 {
+		if i > 0 {
+			s.write(t, ".http-server.yaml", settings(i))
+			s.reload(t, reloadApplied)
+		}
+
+		var group sync.WaitGroup
+		for range visitors {
+			group.Go(func() {
+				for target, want := range map[string]string{"/": banner(i), "/docs/": banner(i), "/page.txt": "page", "/old": "/new"} {
+					answer, err := s.tryVisit(target, "")
+					if err != nil || !strings.Contains(answer.Body, want) {
+						t.Errorf("GET %s = %d %q with error %v, want %q in it", target, answer.Status, answer.Body, err, want)
+					}
+				}
+			})
+		}
+		group.Wait()
+	}
+
+	if _, race, found := strings.Cut(s.log.String(), "WARNING: DATA RACE"); found {
+		t.Errorf("requests at the same time used what one of them was writing:%.1500s", race)
+	}
+}
+
 func TestReloadDoesNotApplyAChangedPort(t *testing.T) {
 	first, second := loggingFreePort(t), loggingFreePort(t)
 	s := reloadStart(t, loggingBuild(t), map[string]string{
