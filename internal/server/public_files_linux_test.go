@@ -1423,3 +1423,95 @@ func TestCustomNotFoundPageMountedAsAFileIsSentAfterItWasReplaced(t *testing.T) 
 		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 	}
 }
+
+// Someone who can write to the served folder keeps pointing a link there at
+// another thing that a process has open. Files that stay open would add up until
+// the server can't open any more.
+func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
+	const links = 40
+	openFiles := func(t *testing.T) int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skipf("the open files of a process can't be listed: %v", err)
+		}
+		return len(entries)
+	}
+
+	openPipe := func() (*os.File, error) {
+		opened, writer, err := os.Pipe()
+		if err == nil {
+			writer.Close()
+		}
+		return opened, err
+	}
+	// The link to something that is gone does not read as its path.
+	openGone := func(create func(string) error) func() (*os.File, error) {
+		return func() (*os.File, error) {
+			gone := filepath.Join(t.TempDir(), "gone")
+			if err := create(gone); err != nil {
+				return nil, err
+			}
+			defer os.Remove(gone)
+			return os.Open(gone)
+		}
+	}
+	openFile := openGone(func(name string) error { return os.WriteFile(name, []byte("gone"), 0o644) })
+	openDir := openGone(func(name string) error { return os.Mkdir(name, 0o755) })
+
+	tests := []struct {
+		name     string
+		replaced string
+		open     func() (*os.File, error)
+		target   string
+	}{
+		{name: "the custom 404 page, as a link to a pipe", replaced: "errors/404.html", open: openPipe, target: "/missing"},
+		{name: "the custom 404 page, as a link to a file", replaced: "errors/404.html", open: openFile, target: "/missing"},
+		{name: "the folder of the custom 404 page, as a link to a folder", replaced: "errors", open: openDir, target: "/missing"},
+		{name: "a file, as a link to a file", replaced: "page.txt", open: openFile, target: "/page.txt"},
+		{name: "a folder, as a link to a folder", replaced: "docs", open: openDir, target: "/docs/page.txt"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"errors/404.html": "custom page", "page.txt": "page", "docs/page.txt": "page"})
+			addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
+
+			other := exec.CommandContext(t.Context(), "sleep", "60")
+			for range links {
+				opened, err := tt.open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer opened.Close()
+				other.ExtraFiles = append(other.ExtraFiles, opened)
+			}
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				other.Process.Kill()
+				other.Wait()
+			})
+
+			if err := os.RemoveAll(filepath.Join(served, filepath.FromSlash(tt.replaced))); err != nil {
+				t.Fatal(err)
+			}
+			before := openFiles(t)
+			for number := range links {
+				// The first files of a process are its input and its two outputs.
+				relink(t, fmt.Sprintf("/proc/%d/fd/%d", other.Process.Pid, 3+number), served, tt.replaced)
+				wantNotFound(t, addr, tt.target)
+			}
+
+			// Connections can take a moment to close.
+			after := openFiles(t)
+			for waited := time.Now(); after > before+links/4 && time.Since(waited) < 2*time.Second; after = openFiles(t) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if after > before+links/4 {
+				t.Errorf("GET %s with %d links, one after the other, left the server with %d open files after %d before, want no file per link", tt.target, links, after, before)
+			}
+		})
+	}
+}
