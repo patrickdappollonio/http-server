@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,6 +422,74 @@ func TestUnreadDownloadsNeedLittleMemory(t *testing.T) {
 				t.Errorf("%d visitors who don't read their answer use %d MB of memory, want at most %d MB", visitors, used, limit)
 			}
 		})
+	}
+}
+
+// A buffer that a request keeps while a slow visitor reads is one that the
+// other requests have to do without, 128 KB for every such visitor. The parts
+// of a multipart answer are also read after the request ended, when a buffer
+// given back would already serve another request.
+func TestSharedBuffersAreFreeWhileAnAnswerIsSent(t *testing.T) {
+	text := strings.Repeat("0123456789abcdef", 64<<10)
+
+	for _, tt := range []struct {
+		name, target string
+		headers      []string
+		status       int
+	}{
+		{name: "large file", target: "/large.txt", status: http.StatusOK},
+		{name: "several parts of a small file", target: "/small.txt", headers: []string{"Range: bytes=0-65535,65536-131071"}, status: http.StatusPartialContent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inUse := countSharedBuffers(t)
+			var logged serverLog
+			addr := startSlowSite(t, &Server{LogOutput: &logged, Path: newSite(t, map[string]string{"large.txt": text, "small.txt": text[:128<<10]})})
+
+			rest := startDownload(t, addr, tt.target, tt.headers...)
+
+			if n := inUse(); n != 0 {
+				t.Errorf("GET %s with %q keeps %d shared buffers while its answer is sent, want none", tt.target, tt.headers, n)
+			}
+			if strings.Contains(logged.String(), `GET "`+tt.target+`"`) {
+				t.Fatalf("GET %s with %q was answered in one go, so nothing was checked while its answer was sent", tt.target, tt.headers)
+			}
+			if got, err := rest(); err != nil || got.status != tt.status {
+				t.Errorf("GET %s with %q = %d with error %v, want %d", tt.target, tt.headers, got.status, err, tt.status)
+			}
+		})
+	}
+}
+
+// countSharedBuffers returns a function that reports how many of the buffers
+// that requests share are in use, out of those made after this call.
+func countSharedBuffers(t *testing.T) func() int64 {
+	t.Helper()
+
+	// The buffers made earlier, which are not counted, go with the second
+	// collection.
+	runtime.GC()
+	runtime.GC()
+
+	var made atomic.Int64
+	create := fileBuffers.New
+	t.Cleanup(func() { fileBuffers.New = create })
+	fileBuffers.New = func() any {
+		buf := new([smallFile]byte)
+		made.Add(1)
+		runtime.AddCleanup(buf, func(made *atomic.Int64) { made.Add(-1) }, &made)
+		return buf
+	}
+
+	return func() int64 {
+		// A buffer that was given back is let go of in the second collection,
+		// and counted out a moment later.
+		for patience := time.Now().Add(3 * time.Second); time.Now().Before(patience); time.Sleep(10 * time.Millisecond) {
+			runtime.GC()
+			if made.Load() == 0 {
+				break
+			}
+		}
+		return made.Load()
 	}
 }
 
