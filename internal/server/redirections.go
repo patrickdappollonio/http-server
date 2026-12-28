@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -32,6 +33,11 @@ func (s *Server) shownRedirectionsFile() string {
 	return strconv.Quote(file)
 }
 
+type loadedContent struct {
+	data   []byte
+	loaded *LoadedFile
+}
+
 // readRedirectionsFile reads the redirections file of the folder that visitors get,
 // which its path may no longer lead to. The LoadedFile is nil if there is no file.
 func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
@@ -39,22 +45,87 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to find the working folder: %w", err)
 	}
-	root, _, err := evalSetting(nil, served, keepForFolder(served))
+
+	result, err := lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (loadedContent, error) {
+		root, boundary, err := evalSetting(nil, served, keepForFolder(served))
+		if err != nil {
+			return loadedContent{}, err
+		}
+
+		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, keepNone)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Having no rules is fine, unlike a folder that is gone by now.
+			_, err = os.Stat(root)
+			return loadedContent{}, err
+		}
+		if err != nil {
+			return loadedContent{}, err
+		}
+
+		dir, base := filepath.Dir(file), filepath.Base(file)
+		if dir == file {
+			return loadedContent{}, errIrregular
+		}
+		if boundary != "" {
+			rel, relErr := filepath.Rel(boundary, file)
+			if relErr != nil || !filepath.IsLocal(rel) {
+				return loadedContent{}, errOtherRoot
+			}
+			dir, base = boundary, rel
+		}
+
+		res, err := useInside(dir, base, readLoadedRegularFile)
+		if errors.Is(err, fs.ErrNotExist) {
+			_, err = os.Stat(root)
+			return loadedContent{}, err
+		}
+		return res, err
+	})
+	return result.data, result.loaded, withPath(err, s.getPathToRedirectionsFile())
+}
+
+// readLoadedRegularFile reads base in folder without following symlinks,
+// returning its bytes and LoadedFile identity from the same open file.
+func readLoadedRegularFile(folder *os.Root, base string) (loadedContent, error) {
+	found, err := folder.Lstat(base)
 	if err != nil {
-		return nil, nil, withPath(err, s.getPathToRedirectionsFile())
+		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
+	}
+	if found.Mode()&fs.ModeSymlink != 0 {
+		return loadedContent{}, errReplaced
+	}
+	if !isRegular(found) {
+		return loadedContent{}, errIrregular
 	}
 
-	file := filepath.Join(root, redirectionsPath)
-	if info, err := os.Stat(file); err == nil && !isRegular(info) {
-		return nil, nil, errIrregular
+	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(base, flag, 0) })
+	if err != nil {
+		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
 	}
 
-	b, loaded, err := ReadLoadedFile(file)
-	if errors.Is(err, fs.ErrNotExist) {
-		// Having no rules is fine, unlike a folder that is gone by now.
-		_, err = os.Stat(root)
+	opened, err := f.Stat()
+	if err == nil && !isRegular(opened) {
+		err = errIrregular
 	}
-	return b, loaded, withPath(err, s.getPathToRedirectionsFile())
+	if err == nil && !os.SameFile(found, opened) {
+		err = errReplaced
+	}
+	if err != nil {
+		f.Close()
+		return loadedContent{}, err
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		f.Close()
+		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
+	}
+
+	loaded, err := newLoadedFile(f)
+	if err != nil {
+		return loadedContent{}, err
+	}
+	return loadedContent{data: data, loaded: loaded}, nil
 }
 
 // LoadRedirectionsIfEnabled loads the redirections file if redirections are enabled
