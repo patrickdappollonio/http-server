@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"crypto/sha1"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -554,9 +556,15 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		return os.Rename(location+".new", location)
 	}
 
+	// The server hides in its log what looks like the signed token of a visitor.
+	const token = "eyJhbGciOiJIUzI1NiJ9.e30.c2ln"
+
 	for _, tt := range []struct {
 		name     string
 		target   string // "/missing" makes the file the custom 404 page
+		file     string // within the site, "file.txt" if empty
+		logged   string // how the log writes target, if not as it is
+		named    string // how the log writes file, if not as it is
 		size     int
 		status   int // of the custom 404 page
 		known    string
@@ -570,6 +578,10 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten},
 		{name: "file rewritten in place", target: "/file.txt", size: 1 << 20, change: rewrite},
 		{name: "custom 404 page sent as found rewritten in place", target: "/missing", size: 1 << 20, status: http.StatusOK, change: rewrite},
+		{
+			name: "file with a token and a line break in its path made shorter", target: "/docs/" + token + "/new%0Aline.txt?token=" + token, file: "docs/" + token + "/new\nline.txt",
+			logged: `/docs/REDACTED/new\nline.txt?token=REDACTED`, named: "docs/REDACTED/new\nline.txt", size: 1 << 20, change: shorten,
+		},
 		{name: "file with data added at its end", target: "/file.txt", size: 1 << 20, change: extend, complete: true},
 		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
 	} {
@@ -579,6 +591,10 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 			// Content-Length, as compressed answers do: reverse proxies often ask so.
 			for _, proto := range []string{"HTTP/1.1", "HTTP/1.0"} {
 				t.Run(strings.TrimSpace(tt.name+" "+coding)+" over "+proto, func(t *testing.T) {
+					if tt.file != "" && runtime.GOOS == "windows" {
+						t.Skip("a file name can't have a line break here")
+					}
+
 					var logged serverLog
 					s := &Server{GzipEnabled: coding != "", LogOutput: &logged}
 					var headers []string
@@ -595,10 +611,12 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					log.SetOutput(&alsoLogged)
 					defer log.SetOutput(os.Stderr)
 
-					s.Path = newSite(t, map[string]string{"file.txt": ""})
-					location := filepath.Join(s.Path, "file.txt")
+					file := cmp.Or(tt.file, "file.txt")
+					s.Path = newSite(t, map[string]string{file: ""})
+					location, named := filepath.Join(s.Path, file), filepath.Join(s.Path, cmp.Or(tt.named, file))
 					if tt.target == "/missing" {
 						location = filepath.Join(filepath.Dir(s.Path), "404.html")
+						named = location
 						s.CustomNotFoundPage, s.CustomNotFoundStatusCode = location, tt.status
 					}
 					content := text[:tt.size]
@@ -617,6 +635,28 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					}
 					got, err := rest()
 
+					// The server can end the answer a moment before it logs.
+					line := `GET "` + cmp.Or(tt.logged, tt.target) + `" -- ` + proto + " "
+					for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
+						time.Sleep(time.Millisecond)
+					}
+					if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") || strings.Contains(log, token) {
+						t.Errorf("the server logged %q, want the line of the request, no panic and no token", log)
+					}
+
+					var warnings, wantWarnings []string
+					for line := range strings.Lines(logged.String()) {
+						if strings.HasPrefix(line, "[WARNING]") && !strings.Contains(line, "non-existent path") {
+							warnings = append(warnings, line)
+						}
+					}
+					if !tt.complete {
+						wantWarnings = []string{"[WARNING] >>> stopped sending " + strconv.Quote(named) + ": the file changed while it was sent\n"}
+					}
+					if !slices.Equal(warnings, wantWarnings) {
+						t.Errorf("the server warned %q about the download, want %q", warnings, wantWarnings)
+					}
+
 					if tt.complete {
 						etag := etagOf(content)
 						if coding == "gzip" || coding == "zstd" {
@@ -630,14 +670,6 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 
 					if err == nil {
 						t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
-					}
-					// The server can close the connection a moment before it logs.
-					line := `GET "` + tt.target + `" -- ` + proto + " "
-					for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
-						time.Sleep(time.Millisecond)
-					}
-					if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") {
-						t.Errorf("the server logged %q, want the line of the request and no panic", log)
 					}
 					for line := range strings.Lines(alsoLogged.String()) {
 						if !strings.Contains(line, "Gzip enabled for all requests") {
@@ -659,12 +691,14 @@ func TestDownloadThatItsVisitorLeavesIsLoggedWithoutWarning(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		size    int
+		proto   string
 		headers []string
 	}{
-		{name: "file", size: 1 << 20},
-		{name: "file compressed", size: 1 << 20, headers: []string{"Accept-Encoding: gzip"}},
-		{name: "file above the ETag limit", size: 6 << 20},
-		{name: "file above the ETag limit compressed", size: 6 << 20, headers: []string{"Accept-Encoding: gzip"}},
+		{name: "file", size: 1 << 20, proto: "HTTP/1.1"},
+		{name: "file compressed", size: 1 << 20, proto: "HTTP/1.1", headers: []string{"Accept-Encoding: gzip"}},
+		{name: "file compressed over HTTP/1.0", size: 1 << 20, proto: "HTTP/1.0", headers: []string{"Accept-Encoding: gzip"}},
+		{name: "file above the ETag limit", size: 6 << 20, proto: "HTTP/1.1"},
+		{name: "file above the ETag limit compressed", size: 6 << 20, proto: "HTTP/1.1", headers: []string{"Accept-Encoding: gzip"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var logged serverLog
@@ -679,14 +713,14 @@ func TestDownloadThatItsVisitorLeavesIsLoggedWithoutWarning(t *testing.T) {
 			if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
 				t.Fatal(err)
 			}
-			lines := append([]string{"GET /file.txt HTTP/1.1", "Host: example.com"}, tt.headers...)
+			lines := append([]string{"GET /file.txt " + tt.proto, "Host: example.com"}, tt.headers...)
 			fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
 			if _, err := conn.Read(make([]byte, 1)); err != nil {
 				t.Fatalf("GET /file.txt got no answer: %v", err)
 			}
 			conn.Close()
 
-			const line = `GET "/file.txt" -- HTTP/1.1 200 OK`
+			line := `GET "/file.txt" -- ` + tt.proto + " 200 OK"
 			for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
 				time.Sleep(time.Millisecond)
 			}
