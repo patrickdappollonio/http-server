@@ -385,6 +385,14 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			over:   "a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
 			reason: "longer than 3s",
 		},
+		// Each mark that could end the first one, but for its length, is kept and
+		// compared with all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis of lengths that don't match",
+			size:   "256K",
+			over:   "a**a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
+			reason: "longer than 3s",
+		},
 		// Each link definition taken out of a paragraph moves all the lines under it,
 		// which the parser does for the whole paragraph at once
 		limitedPage{
