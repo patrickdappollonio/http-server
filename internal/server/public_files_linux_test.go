@@ -909,6 +909,36 @@ func TestCustomNotFoundPageInAFolderMountedOverIsTheOneNamed(t *testing.T) {
 	}
 }
 
+// The folder of the page is mounted beside the served folder too, and another
+// mount covers it there: the page by the same path in the served folder is
+// another file. Linux describes some network file systems so that folders that
+// have nothing to do with each other look like this as well.
+func TestCustomNotFoundPageIsNotMixedUpWithOneThatCoversIt(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{"site/errors/404.html": "custom page", "errors/empty.txt": ""})
+	mountAt(t, filepath.Join(parent, "errors"), "--bind", filepath.Join(parent, "site", "errors"))
+	s := &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "errors", "404.html")}
+	addr := startSite(t, s)
+	if got := get(t, addr, "/missing"); got.body != "custom page" {
+		t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+
+	covering := filepath.Join(parent, "site", "errors")
+	mountAt(t, covering, "-t", "tmpfs", "none")
+	writeFiles(t, covering, map[string]string{"404.html": "another page"})
+
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+		t.Errorf("GET /missing with the folder covered = %d %q, want the plain 404", got.status, got.body)
+	}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
+		t.Errorf("Validate() = %v, want an error that the server can't tell whether visitors are shown the folder of the page", err)
+	}
+}
+
 // The page is on a volume of its own, as a Kubernetes ConfigMap is, behind
 // links there that lead to the version in use.
 func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
