@@ -958,12 +958,21 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 
 		for number := n.Line + 1; number <= last; number++ {
 			written := strings.TrimLeft(lines[number-1], " \t")
-			if name := settingAtStart(written, known); name != "" {
-				problems = append(problems, fmt.Errorf(
-					"line %d of the settings file %q begins with the name of the %q setting, without a colon after it, so it is read as more text of the value above it: add the colon, or put that value in quotes if the line is part of its text",
-					number, settingsFile, name,
-				))
+
+			name, colon := settingAtStart(written, known)
+			if name == "" {
+				continue
 			}
+
+			mistake, advice := "without a colon after it", "add the colon"
+			if colon {
+				mistake, advice = "with no space after its colon", "add the space"
+			}
+
+			problems = append(problems, fmt.Errorf(
+				"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as more text of the value above it: %s, or put that value in quotes if the line is part of its text",
+				number, settingsFile, name, mistake, advice,
+			))
 		}
 	}
 
@@ -1017,19 +1026,20 @@ func startsLine(lines []string, n *yaml.Node) bool {
 	return len(line)-len(strings.TrimLeft(line, " \t")) == n.Column-1
 }
 
-// settingAtStart returns the known setting that text begins with, in any letter case
-// and with "_" for "-", when a space, a tab, "=" or nothing follows it.
-func settingAtStart(text string, known []string) string {
-	if i := strings.IndexAny(text, " \t="); i >= 0 {
+// settingAtStart returns the known setting that text begins with, in any letter case and
+// with "_" for "-", when a space, a tab, "=", ":" or nothing follows it, and whether ":" does.
+func settingAtStart(text string, known []string) (name string, colon bool) {
+	if i := strings.IndexAny(text, " \t=:"); i >= 0 {
+		colon = text[i] == ':'
 		text = text[:i]
 	}
 
-	name := strings.ReplaceAll(strings.ToLower(text), "_", "-")
+	name = strings.ReplaceAll(strings.ToLower(text), "_", "-")
 	if slices.Contains(known, name) {
-		return name
+		return name, colon
 	}
 
-	return ""
+	return "", false
 }
 
 // settingsEntry is a name in the settings file and what was written for it.
