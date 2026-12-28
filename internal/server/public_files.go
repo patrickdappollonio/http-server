@@ -82,7 +82,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, err := evalLinks(nil, served)
+	root, err := evalSetting(nil, served, keepForFolder(served))
 	if err != nil {
 		return "", "", err
 	}
@@ -446,7 +446,7 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 
 	// The copy keeps the links that lead to the served folder alone out of
 	// those on the way to the page.
-	root, err := evalLinks(maps.Clone(links), served)
+	root, err := evalSetting(maps.Clone(links), served, keepForFolder(served))
 	var folder os.FileInfo
 	if err == nil {
 		folder, err = os.Stat(root)
@@ -911,6 +911,18 @@ const (
 	keepAll                  // All, and those that are missing are added.
 )
 
+// ledFromInside has the paths of served folders that went through a link in the
+// folder itself at startup. Visitors' files hold that link.
+var ledFromInside sync.Map
+
+// keepForFolder returns what a request keeps on the way to a served folder.
+func keepForFolder(served string) keeping {
+	if _, ok := ledFromInside.Load(served); ok {
+		return keepKnown
+	}
+	return keepAll
+}
+
 // keepLink returns the keptLink for the link at location, in folder, and opens
 // folder to make it if there is none.
 func keepLink(folder, location string) (keptLink, error) {
@@ -996,6 +1008,16 @@ type linkTargets map[string]string
 func (l linkTargets) followed() bool {
 	for _, target := range l {
 		if target != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// anyIn returns true if a path resolved with l went through a link in folder.
+func (l linkTargets) anyIn(folder string) bool {
+	for link, target := range l {
+		if _, inside := localPath(folder, filepath.Dir(link)); inside && target != "" {
 			return true
 		}
 	}

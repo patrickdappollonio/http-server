@@ -187,12 +187,16 @@ func (s *Server) Validate() error {
 // folder of the process it is taken from, if any.
 func (s *Server) validateServedFolder() error {
 	served, err := filepath.Abs(s.Path)
+	links, root := linkTargets{}, ""
 	if err == nil {
-		served, err = evalLinks(nil, served)
+		root, err = evalLinks(links, served)
 	}
 	var folder *os.File
 	if err == nil {
-		folder, err = os.Open(served)
+		if links.anyIn(root) {
+			ledFromInside.Store(served, nil)
+		}
+		folder, err = os.Open(root)
 	}
 	if err == nil {
 		defer folder.Close()
