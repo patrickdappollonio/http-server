@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -161,11 +162,12 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 	flags.BoolVar(&srv.DisableMarkdown, "disable-markdown", false, "disable the markdown rendering feature")
 	flags.BoolVar(&srv.MarkdownBeforeDir, "markdown-before-dir", false, "render markdown content before the directory listing")
 	flags.BoolVar(&srv.MarkdownAllowHTML, "markdown-allow-html", false, "keep raw HTML and script links in rendered markdown: use only if everyone who can write markdown files there is trusted")
+	flags.StringVar(&srv.MarkdownMaxSize, "markdown-max-size", server.DefaultMarkdownMaxSize, "maximum size of a markdown file to render, where bigger size = more memory and processor usage: larger or too complex files are served as plain text")
 	flags.StringVar(&srv.JWTSigningKey, "jwt-key", "", "signing key for JWT authentication")
 	flags.BoolVar(&srv.ValidateTimedJWT, "ensure-unexpired-jwt", false, "require JWT tokens to carry the claims \"exp\" and \"iat\", and check them and \"nbf\", if present, against the current time")
 	flags.StringVar(&srv.BannerMarkdown, "banner", "", "markdown text to be rendered at the top of the directory listing page")
 	flags.BoolVar(&srv.ETagDisabled, "disable-etag", false, "disable etag header generation")
-	flags.StringVar(&srv.ETagMaxSize, "etag-max-size", "5M", "maximum size for etag header generation, where bigger size = more memory usage")
+	flags.StringVar(&srv.ETagMaxSize, "etag-max-size", "5M", "maximum size for etag header generation, where bigger size = more processor usage")
 	flags.BoolVar(&srv.GzipEnabled, "gzip", false, "enable gzip compression for supported content-types")
 	flags.BoolVar(&srv.DisableRedirects, "disable-redirects", false, "disable redirection file handling")
 	flags.BoolVar(&srv.DisableDirectoryList, "disable-directory-listing", false, "disable the directory listing feature and return 404s for directories without index")
@@ -456,7 +458,12 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
-	if size := flags.Lookup(etagSizeSetting); size != nil {
+	for _, name := range []string{etagSizeSetting, markdownSizeSetting} {
+		size := flags.Lookup(name)
+		if size == nil {
+			continue
+		}
+
 		if _, err := common.ParseSize(size.Value.String()); err != nil {
 			problems = append(problems, unusableValue(size, size.Value.String(), err.Error()))
 		}
@@ -825,12 +832,13 @@ func settingEnvNames(f *pflag.Flag) []string {
 }
 
 const (
-	pathSetting       = "path"
-	usernameSetting   = "username"
-	passwordSetting   = "password"
-	jwtKeySetting     = "jwt-key"
-	tokenDatesSetting = "ensure-unexpired-jwt"
-	etagSizeSetting   = "etag-max-size"
+	pathSetting         = "path"
+	usernameSetting     = "username"
+	passwordSetting     = "password"
+	jwtKeySetting       = "jwt-key"
+	tokenDatesSetting   = "ensure-unexpired-jwt"
+	etagSizeSetting     = "etag-max-size"
+	markdownSizeSetting = "markdown-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -1001,7 +1009,7 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 		}
 
 		for number := first; number <= last; number++ {
-			written := strings.TrimLeft(lines[number-1], " \t")
+			written := strings.TrimLeftFunc(lines[number-1], looksBlank)
 
 			name, colon := settingAtStart(written, known)
 			if name == "" {
@@ -1071,10 +1079,10 @@ func startsLine(lines []string, n *yaml.Node) bool {
 }
 
 // settingAtStart returns the known setting that text begins with, in any letter case and
-// with "_" for "-", when a space, a tab, "=", ":" or nothing follows it, and whether ":" does.
+// with "_" for "-", when a blank, "=", ":" or nothing follows it, and whether ":" does.
 func settingAtStart(text string, known []string) (string, bool) {
 	colon := false
-	if i := strings.IndexAny(text, " \t=:"); i >= 0 {
+	if i := strings.IndexFunc(text, func(r rune) bool { return r == '=' || r == ':' || looksBlank(r) }); i >= 0 {
 		colon = text[i] == ':'
 		text = text[:i]
 	}
@@ -1085,6 +1093,15 @@ func settingAtStart(text string, known []string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// looksBlank reports whether r shows as a space or as nothing at all, as some
+// characters in text copied from a web page do.
+func looksBlank(r rune) bool {
+	const blankBraille = '\u2800' // Unicode files it under symbols
+
+	return r == blankBraille || unicode.IsSpace(r) || !unicode.IsGraphic(r) ||
+		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // settingsEntry is a name in the settings file and what was written for it.

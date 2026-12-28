@@ -166,7 +166,7 @@ A captured value goes where its name is in the new location:
 
 ## Redirections and JWT authentication
 
-When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself:
+When [JWT authentication](authentication.md#jwt-authentication) is enabled, a visitor's token is only sent to `http-server` itself, except for [a copy in a deliberately odd spelling](authentication.md#jwt-authentication):
 
 * A redirection to a location that starts with a single `/` stays on the site. If the new location starts with a captured value, that value decides. A redirection that stays on the site keeps the `token` querystring parameter if the rule carries it, for example with `?!`, so the visitor stays signed in.
 * Any other redirection leaves the site, and every token of the request is removed from it: the one in the `Authorization` header and the value of each `token` querystring parameter. This includes full URLs that name the site's own domain, such as `https://example.com/new`: use `/new` instead to keep visitors signed in. A captured value or another querystring parameter that contains a copy of one of those tokens is removed as a whole, if the token has [the shape of a signed token](authentication.md#jwt-authentication); a copy of any other value is kept. If the new location would still contain a token, because captured values make one up together, all captured values and maintained querystring parameters are removed. What the rule itself writes in the new location is never changed.
