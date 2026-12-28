@@ -2543,6 +2543,10 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key under lines that end in a line separator", "cors: true\u2028title: My site\u2028  jwt-key my-secret-fake\u2028", "line 3", "jwt-key"},
 		{"a JWT key under lines that end in a paragraph separator", "cors: true\u2029title: My site\u2029  jwt-key my-secret-fake\u2029", "line 3", "jwt-key"},
 		{"a JWT key under UTF-8 text that begins with a byte order mark", "\ufeffcors: true\ntitle: My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, low byte first", settingsUTF16(binary.LittleEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, high byte first", settingsUTF16(binary.BigEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, low byte first, with Windows line ends", settingsUTF16(binary.LittleEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, high byte first, with Windows line ends", settingsUTF16(binary.BigEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
 	}
 
 	for _, tt := range joined {
