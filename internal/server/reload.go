@@ -68,7 +68,7 @@ func (a *reloadable) reload(load func(next *Server) error, stopping <-chan struc
 	if err != nil {
 		// The same settings go on in a server that also keeps the rejected files private
 		same := *before
-		same.earlierFiles = next.loadedFiles()
+		same.earlierFiles = withPaths(next.loadedFiles(), slices.Concat(before.privatePaths(), next.privatePaths()))
 		err = errors.Join(err, a.use(&same))
 
 		for line := range strings.Lines(err.Error()) {

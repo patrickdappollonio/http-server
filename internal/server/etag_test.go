@@ -690,10 +690,8 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					if err == nil {
 						t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
 					}
-					for line := range strings.Lines(alsoLogged.String()) {
-						if !strings.Contains(line, "Gzip enabled for all requests") {
-							t.Errorf("the server also logged %q, want nothing else about the download", line)
-						}
+					if log := alsoLogged.String(); log != "" {
+						t.Errorf("the server also logged %q, want nothing else about the download", log)
 					}
 				})
 			}
