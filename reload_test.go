@@ -1,0 +1,598 @@
+//go:build !windows
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// reloadSite is the built program running in a folder of its own, which holds
+// its settings file and is the one it serves unless a flag says otherwise.
+type reloadSite struct {
+	*loggingProgram
+	dir string
+	log *loggingBuffer
+}
+
+// reloadCommand is the program about to run in dir, with nothing in its
+// environment but env.
+func reloadCommand(bin, dir string, env []string, args ...string) *exec.Cmd {
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = dir
+	cmd.Env = append([]string{"HOME=" + dir}, env...)
+	return cmd
+}
+
+// reloadStart runs the program in a folder with files, and returns once it
+// answers requests. Without a port in args, it gets a free one.
+func reloadStart(t *testing.T, bin string, files map[string]string, env []string, args ...string) *reloadSite {
+	t.Helper()
+
+	s := &reloadSite{dir: t.TempDir(), log: &loggingBuffer{}}
+	for name, content := range files {
+		s.write(t, name, content)
+	}
+
+	port := loggingFreePort(t)
+	if i := slices.Index(args, "--port"); i >= 0 {
+		port, _ = strconv.Atoi(args[i+1])
+	} else if !strings.Contains(files[".http-server.yaml"], "port:") {
+		args = append(args, "--port", strconv.Itoa(port))
+	} else if _, err := fmt.Sscanf(files[".http-server.yaml"], "port: %d", &port); err != nil {
+		t.Fatalf("the settings file does not begin with the port: %v", err)
+	}
+
+	cmd := reloadCommand(bin, s.dir, env, args...)
+	cmd.Stdout, cmd.Stderr = s.log, s.log
+	s.loggingProgram = &loggingProgram{cmd: cmd, addr: fmt.Sprintf("127.0.0.1:%d", port), done: make(chan struct{})}
+	s.run(t)
+
+	if !loggingWaitFor(func() bool {
+		status, err := loggingGet(s.addr, "/_/health", time.Second)
+		return err == nil && status == http.StatusOK
+	}) {
+		t.Fatalf("the program never answered requests; it printed:\n%s", s.log)
+	}
+	return s
+}
+
+// run starts the program, and ends it with the test.
+func (s *reloadSite) run(t *testing.T) {
+	t.Helper()
+
+	if err := s.cmd.Start(); err != nil {
+		t.Fatalf("starting the program: %v", err)
+	}
+	go func() {
+		s.cmd.Wait()
+		close(s.done)
+	}()
+	t.Cleanup(func() {
+		s.cmd.Process.Kill()
+		<-s.done
+	})
+}
+
+// write gives a file of the site new content the way many editors do: with a
+// new file that takes its name.
+func (s *reloadSite) write(t *testing.T, name, content string) {
+	t.Helper()
+
+	location := filepath.Join(s.dir, name)
+	if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(location+".new", []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(location+".new", location); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	reloadAsked    = "Reload requested"
+	reloadApplied  = "Reload applied"
+	reloadRejected = "Reload not applied"
+)
+
+// signal asks the program to read its settings again.
+func (s *reloadSite) signal(t *testing.T) {
+	t.Helper()
+
+	if err := s.cmd.Process.Signal(syscall.SIGUSR1); err != nil {
+		t.Fatalf("sending SIGUSR1 to the program: %v", err)
+	}
+}
+
+// reload sends the signal, and returns what the program logged up to the line
+// that ends with outcome, which it fails without.
+func (s *reloadSite) reload(t *testing.T, outcome string) string {
+	t.Helper()
+
+	before := len(s.log.String())
+	s.signal(t)
+
+	logged := func() string { return s.log.String()[before:] }
+	ended := loggingWaitFor(func() bool {
+		return strings.Contains(logged(), reloadApplied) || strings.Contains(logged(), reloadRejected)
+	})
+	if text := logged(); !ended || !strings.Contains(text, reloadAsked) || !strings.Contains(text, outcome) {
+		t.Errorf("after SIGUSR1 the program logged %q, want %q and %q", text, reloadAsked, outcome)
+	}
+	return logged()
+}
+
+// visit asks for target, as the fake user "ada" when password is not empty.
+func (s *reloadSite) visit(t *testing.T, target, password string) settingsResponse {
+	t.Helper()
+
+	answer, err := s.tryVisit(target, password)
+	if err != nil {
+		t.Fatalf("GET %s: %v; the program printed:\n%s", target, err, s.log)
+	}
+	return answer
+}
+
+// tryVisit is visit for other goroutines than the one of the test. Every visit
+// has a connection of its own.
+func (s *reloadSite) tryVisit(target, password string) (settingsResponse, error) {
+	conn, err := net.DialTimeout("tcp", s.addr, 5*time.Second)
+	if err != nil {
+		return settingsResponse{}, err
+	}
+	defer conn.Close()
+
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return settingsResponse{}, err
+	}
+	headers := "Host: localhost\r\nConnection: close\r\n"
+	if password != "" {
+		headers += "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("ada:"+password)) + "\r\n"
+	}
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\n%s\r\n", target, headers)
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		return settingsResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	return settingsResponse{Status: resp.StatusCode, Body: string(body), Header: resp.Header}, err
+}
+
+// wantVisit fails the test unless target answers with status and text.
+func (s *reloadSite) wantVisit(t *testing.T, target, password string, status int, text string) {
+	t.Helper()
+
+	if got := s.visit(t, target, password); got.Status != status || !strings.Contains(got.Body, text) {
+		t.Errorf("GET %s with the password %q = %d %.3000q, want %d with %q", target, password, got.Status, got.Body, status, text)
+	}
+}
+
+// wantRedirect fails the test unless target sends the visitor to location.
+func (s *reloadSite) wantRedirect(t *testing.T, target, location string) {
+	t.Helper()
+
+	if got := s.visit(t, target, ""); got.Header.Get("Location") != location {
+		t.Errorf("GET %s = %d to %q, want a redirect to %q", target, got.Status, got.Header.Get("Location"), location)
+	}
+}
+
+func TestReloadReadsTheSettingsAndRulesAgain(t *testing.T) {
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": "title: First title\nforce-download-extensions: [txt]\n",
+		"_redirections":     "/old /first temporary\n",
+		"page.txt":          "page",
+		"inner/deep.txt":    "deep",
+	}, []string{"CORS=true"}, "--banner", "banner of the command line")
+
+	s.wantVisit(t, "/", "", http.StatusOK, "First title")
+	s.wantRedirect(t, "/old", "/first")
+
+	s.write(t, ".http-server.yaml", "title: Second title\nbanner: banner of the file\ncors: false\npath: inner\nusername: ada\npassword: fake-pass-1\n")
+	s.write(t, "_redirections", "/old /second temporary\n")
+	s.write(t, "inner/_redirections", "/old /inner temporary\n")
+
+	// Nothing but the signal makes the program read them.
+	time.Sleep(300 * time.Millisecond)
+	s.wantVisit(t, "/", "", http.StatusOK, "First title")
+	s.wantRedirect(t, "/old", "/first")
+
+	logged := s.reload(t, reloadApplied)
+
+	s.wantVisit(t, "/", "", http.StatusUnauthorized, "")
+	s.wantVisit(t, "/", "fake-pass-1", http.StatusOK, "Second title")
+	s.wantVisit(t, "/", "fake-pass-1", http.StatusOK, "banner of the command line")
+	s.wantRedirect(t, "/old", "/inner")
+
+	page := s.visit(t, "/deep.txt", "fake-pass-1")
+	if page.Status != http.StatusOK || page.Body != "deep" {
+		t.Errorf("GET /deep.txt = %d %q, want the file of the folder served now", page.Status, page.Body)
+	}
+	if got := page.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Errorf("GET /deep.txt has Access-Control-Allow-Origin %q, want the \"*\" set in the environment", got)
+	}
+	if got := page.Header.Get("Content-Disposition"); got != "" {
+		t.Errorf("GET /deep.txt has Content-Disposition %q, want none: the file has no such setting any more", got)
+	}
+
+	settingsExpectAbsent(t, logged, "fake-pass-1")
+}
+
+func TestReloadOfSettingsThatCannotBeUsedKeepsTheRunningOnes(t *testing.T) {
+	bin := loggingBuild(t)
+
+	const running = "title: Running title\nusername: ada\npassword: fake-pass-1\n"
+
+	for name, files := range map[string]map[string]string{
+		"invalid YAML":                       {".http-server.yaml": "title: \"New title\npassword: fake-pass-2\n"},
+		"an unknown setting":                 {".http-server.yaml": "title: New title\npasswrd: fake-pass-2\n"},
+		"half a login":                       {".http-server.yaml": "title: New title\npassword: fake-pass-2\n"},
+		"a value that does not fit":          {".http-server.yaml": running + "gzip: fake-pass-2\n"},
+		"a folder that is not there":         {".http-server.yaml": running + "path: missing\n"},
+		"a stylesheet that is not there":     {".http-server.yaml": running + "custom-css-file: missing.css\n"},
+		"several mistakes":                   {".http-server.yaml": "gzip: fake-pass-2\ncors: fake-pass-2\nport: fake-pass-2\n"},
+		"a folder in place of the file":      {".http-server.yaml/inside.txt": ""},
+		"rules that cannot be read as rules": {".http-server.yaml": "title: New title\n", "_redirections": "/old /new\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := reloadStart(t, bin, map[string]string{
+				".http-server.yaml": running,
+				"_redirections":     "/old /running temporary\n",
+			}, nil)
+
+			if err := os.Remove(filepath.Join(s.dir, ".http-server.yaml")); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range files {
+				s.write(t, name, content)
+			}
+
+			// The same folder tells what the program says when it starts with it.
+			var said bytes.Buffer
+			start := reloadCommand(bin, s.dir, nil, s.cmd.Args[1:]...)
+			start.Stderr = &said
+			if err := start.Run(); err == nil {
+				t.Fatal("the program started with the new settings, want a mistake in them")
+			}
+			mistake := strings.TrimPrefix(strings.TrimSpace(said.String()), "Error: ")
+
+			logged := s.reload(t, reloadRejected)
+
+			settingsExpectContains(t, logged, strings.Split(mistake, "\n")...)
+			settingsExpectAbsent(t, logged, "fake-pass", reloadApplied)
+			s.wantVisit(t, "/", "", http.StatusUnauthorized, "")
+			s.wantVisit(t, "/", "fake-pass-1", http.StatusOK, "Running title")
+			s.wantRedirect(t, "/old", "/running")
+
+			// Once the mistake is gone, the next signal is as good as the first.
+			if err := os.RemoveAll(filepath.Join(s.dir, ".http-server.yaml")); err != nil {
+				t.Fatal(err)
+			}
+			s.write(t, ".http-server.yaml", "title: Right title\nusername: ada\npassword: fake-pass-3\n")
+			s.write(t, "_redirections", "/old /right temporary\n")
+			s.reload(t, reloadApplied)
+			s.wantVisit(t, "/", "fake-pass-1", http.StatusUnauthorized, "")
+			s.wantVisit(t, "/", "fake-pass-3", http.StatusOK, "Right title")
+			s.wantRedirect(t, "/old", "/right")
+		})
+	}
+}
+
+// reloadDownload asks for /big.bin on a slow line, and returns once the answer
+// begins. The function it returns reads the rest and the number of its bytes.
+func reloadDownload(t *testing.T, s *reloadSite) func() (int64, error) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+s.addr+"/big.bin", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line *net.TCPConn
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := new(net.Dialer).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			line = conn.(*net.TCPConn)
+			return conn, line.SetReadBuffer(4096)
+		},
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /big.bin: %v", err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /big.bin = %d, want 200", resp.StatusCode)
+	}
+
+	return func() (int64, error) {
+		if err := line.SetReadBuffer(1 << 20); err != nil {
+			return 0, err
+		}
+		return io.Copy(io.Discard, resp.Body)
+	}
+}
+
+func TestReloadLeavesRequestsInProgressAlone(t *testing.T) {
+	const size = 32 << 20
+
+	pages := map[string]string{}
+	for _, name := range []string{"one", "two"} {
+		pages[name] = fmt.Sprintf("title: title %[1]s\nbanner: banner %[1]s\n", name)
+	}
+
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": pages["one"],
+		"big.bin":           strings.Repeat("0123456789abcdef", size/16),
+		"small/page.txt":    "page",
+	}, nil)
+
+	rest := reloadDownload(t, s)
+
+	// The visitors come one after another, some on a connection that stays open.
+	var visitors sync.WaitGroup
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	answers := map[string]int{}
+	report := func(text string) {
+		mu.Lock()
+		defer mu.Unlock()
+		answers[text]++
+	}
+	visitors.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			answer, err := s.tryVisit("/", "")
+			report(reloadPage(answer, err))
+		}
+	})
+	visitors.Go(func() {
+		client := &http.Client{Timeout: 10 * time.Second}
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			resp, err := client.Get("http://" + s.addr + "/")
+			if err != nil {
+				report(reloadPage(settingsResponse{}, err))
+				continue
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			report(reloadPage(settingsResponse{Status: resp.StatusCode, Body: string(body)}, err))
+		}
+	})
+
+	for i := range 20 {
+		s.write(t, ".http-server.yaml", pages[[]string{"two", "one"}[i%2]])
+		s.reload(t, reloadApplied)
+		if t.Failed() {
+			break
+		}
+	}
+	close(stop)
+	visitors.Wait()
+
+	for text := range answers {
+		if text != "title one, banner one" && text != "title two, banner two" {
+			t.Errorf("a visitor got %s, want a page with all of one set of settings", text)
+		}
+	}
+	if len(answers) < 2 {
+		t.Errorf("the visitors got %v, want pages from before and after a reload", answers)
+	}
+
+	// The folder served now has no such file, and visitors need a login.
+	s.write(t, ".http-server.yaml", "path: small\nusername: ada\npassword: fake-pass-1\n")
+	s.reload(t, reloadApplied)
+	s.wantVisit(t, "/big.bin", "", http.StatusUnauthorized, "")
+	s.wantVisit(t, "/big.bin", "fake-pass-1", http.StatusNotFound, "")
+
+	if n, err := rest(); err != nil || n != size {
+		t.Errorf("the download begun before the reloads ended after %d bytes with error %v, want all %d", n, err, size)
+	}
+}
+
+var reloadSettingsShown = regexp.MustCompile(`(title|banner) (one|two)`)
+
+// reloadPage says which settings a listing was made with.
+func reloadPage(answer settingsResponse, err error) string {
+	if err != nil || answer.Status != http.StatusOK {
+		return fmt.Sprintf("the status %d and the error %v", answer.Status, err)
+	}
+
+	shown := reloadSettingsShown.FindAllString(answer.Body, -1)
+	slices.Sort(shown)
+	shown = slices.Compact(shown)
+	slices.Reverse(shown)
+	return strings.Join(shown, ", ")
+}
+
+func TestReloadSignalsAtAnyTimeAreSafe(t *testing.T) {
+	bin := loggingBuild(t)
+
+	t.Run("many in a row", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{".http-server.yaml": "title: title 0\n"}, nil)
+
+		for i := range 200 {
+			s.write(t, ".http-server.yaml", fmt.Sprintf("title: title %d\n", i+1))
+			s.signal(t)
+		}
+
+		if !loggingWaitFor(func() bool {
+			answer, err := s.tryVisit("/", "")
+			return err == nil && strings.Contains(answer.Body, "title 200")
+		}) {
+			t.Errorf("the page does not have the last settings asked for; the program printed:\n%s", s.log)
+		}
+	})
+
+	t.Run("during startup", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("reads the open files of the program from /proc")
+		}
+
+		dir := t.TempDir()
+		s := &reloadSite{dir: dir, log: &loggingBuffer{}}
+		s.write(t, ".http-server.yaml", "title: First title\n")
+
+		// The program waits for a reader of its first line, with its settings read.
+		pr, pw, fill := loggingFullPipe(t)
+		fill()
+		port := loggingFreePort(t)
+		cmd := reloadCommand(bin, dir, nil, "--port", strconv.Itoa(port))
+		cmd.Stdout, cmd.Stderr = pw, s.log
+		s.loggingProgram = &loggingProgram{cmd: cmd, addr: fmt.Sprintf("127.0.0.1:%d", port), done: make(chan struct{})}
+		s.run(t)
+		if !loggingWaitFor(func() bool {
+			return slices.ContainsFunc(s.openFiles(t), func(name string) bool { return strings.HasSuffix(name, ".http-server.yaml") })
+		}) {
+			t.Fatal("the program never read its settings file")
+		}
+		time.Sleep(200 * time.Millisecond)
+
+		s.write(t, ".http-server.yaml", "title: Second title\n")
+		s.signal(t)
+		time.Sleep(200 * time.Millisecond)
+		go io.Copy(s.log, pr)
+
+		if !loggingWaitFor(func() bool {
+			answer, err := s.tryVisit("/", "")
+			return err == nil && strings.Contains(answer.Body, "Second title")
+		}) {
+			answer, err := s.tryVisit("/", "")
+			t.Errorf("GET / = %d %q with error %v, want the settings of the signal sent during startup", answer.Status, answer.Body, err)
+		}
+	})
+
+	t.Run("during shutdown", func(t *testing.T) {
+		const size = 32 << 20
+		s := reloadStart(t, bin, map[string]string{
+			".http-server.yaml": "title: First title\n",
+			"big.bin":           strings.Repeat("0123456789abcdef", size/16),
+		}, nil)
+		rest := reloadDownload(t, s)
+
+		if s.loggingStop(300 * time.Millisecond) {
+			t.Fatal("the program ended with a download in progress")
+		}
+		for range 5 {
+			if s.reload(t, reloadRejected); t.Failed() {
+				break
+			}
+		}
+
+		if n, err := rest(); err != nil || n != size {
+			t.Errorf("the download ended after %d bytes with error %v, want all %d", n, err, size)
+		}
+		select {
+		case <-s.done:
+			if code := s.cmd.ProcessState.ExitCode(); code != 0 {
+				t.Errorf("the program ended with code %d, want 0", code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the program did not end once its last download was over")
+		}
+		settingsExpectContains(t, s.log.String(), "Server closed. Bye!")
+	})
+}
+
+// openFiles returns the names of the files that the program holds open.
+func (s *reloadSite) openFiles(t *testing.T) []string {
+	t.Helper()
+
+	folder := fmt.Sprintf("/proc/%d/fd", s.cmd.Process.Pid)
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatalf("listing the open files of the program: %v", err)
+	}
+
+	var names []string
+	for _, entry := range entries {
+		name, err := os.Readlink(filepath.Join(folder, entry.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // closed since
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// reloadLiveMemory finds the memory in use after a collection, in MiB, in the
+// lines that GODEBUG=gctrace=1 makes the program print.
+var reloadLiveMemory = regexp.MustCompile(`(?m)^gc \d+ .* \d+->\d+->(\d+) MB`)
+
+// The settings here are large because of the rules, which are kept with the
+// text they were written in.
+func TestReloadLetsGoOfTheOldSettings(t *testing.T) {
+	const large = 48 // MiB
+
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": "title: First title\n",
+		"_redirections":     "/old /first temporary\n# " + strings.Repeat("x", large<<20) + "\n",
+		"big.bin":           strings.Repeat("0123456789abcdef", 2<<20),
+	}, []string{"GODEBUG=gctrace=1", "GOMEMLIMIT=20MiB"})
+
+	live := func() int {
+		found := reloadLiveMemory.FindAllStringSubmatch(s.log.String(), -1)
+		if found == nil {
+			return 0
+		}
+		size, _ := strconv.Atoi(found[len(found)-1][1])
+		return size
+	}
+
+	rest := reloadDownload(t, s)
+	if got := live(); got < large {
+		t.Fatalf("the program uses %d MiB with its first settings, want the %d MiB of its rules or more", got, large)
+	}
+
+	s.write(t, "_redirections", "/old /second temporary\n")
+	s.reload(t, reloadApplied)
+	if n, err := rest(); err != nil {
+		t.Fatalf("the download ended after %d bytes with error %v", n, err)
+	}
+
+	if !loggingWaitFor(func() bool {
+		s.visit(t, "/", "")
+		return live() < large/2
+	}) {
+		t.Errorf("the program still uses %d MiB once the last request with the old settings is over, want less than %d", live(), large/2)
+	}
+	s.wantRedirect(t, "/old", "/second")
+}
