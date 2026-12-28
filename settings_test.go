@@ -8,7 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -690,41 +693,47 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 
 	// Every path in the command line is checked, also one that a later path replaces
 	folders := []struct {
-		name   string
-		args   []string
-		want   []string
-		absent string
+		name string
+		args []string
+		want []string
 	}{
 		{
 			"the name of a setting after the short path flag, before a folder",
 			[]string{"-d", "disable-directory-listing", "--path", "./site-fake"},
-			[]string{"\"-d\"", "\"--disable-directory-listing\""}, "path \"",
-		},
-		{
-			"a setting and its value after the path flag, before a folder",
-			[]string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
-			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "listing: true",
+			[]string{"\"-d\"", "\"disable-directory-listing\"", "\"--disable-directory-listing\""},
 		},
 		{
 			"a flag joined to the path flag, before a folder",
 			[]string{"--path=--disable-directory-listing", "--path", "./site-fake"},
-			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "path \"",
+			[]string{"\"--path\"", "\"--disable-directory-listing\""},
 		},
-		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\""}, "isable-listing"},
-		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\""}, "missing-fake"},
-		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\""}, "missing-fake"},
-		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\""}, "hello.txt"},
+		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"isable-listing\""}},
+		{"a folder that does not exist", []string{"--path", "./missing-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\"", "\"./missing-fake\""}},
+		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\"", "\"./hello.txt\""}},
 	}
+
+	site := map[string]string{"site-fake/inside.txt": "inside the fake site"}
 
 	for _, tt := range folders {
-		t.Run(tt.name+" stops startup naming the flag and not the path", func(t *testing.T) {
-			out := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/inside.txt": "inside the fake site"}}.start(t, bin).refused(t)
+		t.Run(tt.name+" stops startup naming the flag and the path", func(t *testing.T) {
+			out := settingsRun{Args: tt.args, Files: site}.start(t, bin).refused(t)
 
-			settingsExpectContains(t, out, "not a directory", "not shown")
-			settingsExpectContains(t, out, tt.want...)
-			settingsExpectAbsent(t, out, tt.absent)
+			settingsExpectContains(t, out, append([]string{"not a directory"}, tt.want...)...)
+			settingsExpectAbsent(t, out, "not shown")
 		})
 	}
+
+	t.Run("a setting and its value after the path flag, before a folder, stops startup naming the flag and not the path", func(t *testing.T) {
+		out := settingsRun{
+			Args:  []string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
+			Files: site,
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "not a directory", "not shown", "\"--path\"", "\"--disable-directory-listing\"")
+		settingsExpectAbsent(t, out, "listing: true")
+	})
 
 	// Command lines that look close to the mistakes above and are not one
 	starts := []struct {
@@ -915,8 +924,9 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectAbsent(t, out, secrets...)
 	})
 
-	// A setting typed where a path goes can bring its secret along. Such a value
-	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
+	// A setting typed where a path goes can bring its secret along, and a line of the
+	// settings file without its colon joins the line above. Such a value has a space,
+	// an equals sign, a colon, or "pass" or "jwt" in any capitals.
 	withheld := []struct {
 		name    string
 		run     settingsRun
@@ -946,6 +956,19 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 			Args:  []string{"--path", "jwt=hunter2-fake", "--custom-css-file", "style.css"},
 			Files: map[string]string{"jwt=hunter2-fake/": "", "style.css": "body {}"},
 		}, "path"},
+		{"a path joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "path: ./site\n  jwt-key hunter2-fake\n"}}, "path"},
+		{"a true or false setting joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "gzip: true\n  jwt-key hunter2-fake\n"}}, "gzip"},
+		{"a custom 404 page joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "custom-404: ./404.html\n  hunter2-fake\n"}}, "custom-404"},
+		{"a custom 404 page of several lines in the settings file", settingsRun{Files: map[string]string{file: "custom-404: |\n  404.html\n  hunter2-fake\n"}}, "custom-404"},
+		{"a custom 404 page with a colon", settingsRun{Args: []string{"--custom-404", "404.html:hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page on a Windows drive with another colon", settingsRun{Args: []string{"--custom-404", "C:\\404.html:hunter2-fake"}}, "custom-404"},
+		{"a stylesheet outside the served folder joined to the next line of the settings file", settingsRun{
+			Files: map[string]string{file: "custom-css-file: ../theme.css\n  hunter2-fake\n"},
+		}, "custom-css-file"},
+		{"a served folder with a space that leaves the stylesheet outside", settingsRun{
+			Args:  []string{"--path", "site hunter2-fake", "--custom-css-file", "style.css"},
+			Files: map[string]string{"site hunter2-fake/": "", "style.css": "body {}"},
+		}, "path"},
 		{"a path prefix", settingsRun{Args: []string{"--pathprefix", "password=hunter2-fake"}}, "pathprefix"},
 		{"a path prefix in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH_PREFIX=/jwt=hunter2-fake/"}}, "pathprefix"},
 		{"a path prefix in the settings file", settingsRun{Files: map[string]string{file: "pathprefix: /PassWord hunter2-fake/\n"}}, "pathprefix"},
@@ -957,6 +980,28 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, "\""+tt.setting+"\"", "not shown", "secret")
 			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
+	visible := []struct {
+		name string
+		run  settingsRun
+		want []string
+	}{
+		{"path in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=./sties"}}, []string{"\"./sties\"", "variable FILE_SERVER_PATH", "not a directory"}},
+		{"path in the settings file", settingsRun{Files: map[string]string{file: "path: ./sties\n"}}, []string{"\"./sties\"", file, "not a directory"}},
+		{"path on a Windows drive", settingsRun{Args: []string{"--path", "C:\\sties"}}, []string{`"C:\\sties"`, "not a directory"}},
+		{"path on a Windows drive with plain slashes", settingsRun{Args: []string{"--path", "d:/sties"}}, []string{"\"d:/sties\"", "not a directory"}},
+		{"custom 404 page", settingsRun{Args: []string{"--custom-404", "./404-fake.html"}}, []string{"\"./404-fake.html\"", "does not exist"}},
+		{"stylesheet", settingsRun{Args: []string{"--custom-css-file", "./theme-fake.css"}}, []string{"\"./theme-fake.css\"", "the command line", "a file that exists"}},
+	}
+
+	for _, tt := range visible {
+		t.Run("a mistyped "+tt.name+" stops startup showing it", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "not shown")
 		})
 	}
 
@@ -1021,11 +1066,17 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 			Files: map[string]string{"jwt=hunter2-fake/": ""},
 			Setup: settingsLink("_redirections", "jwt=hunter2-fake/_redirections"),
 		}, "symbolic links"},
+		{"a mistake in the redirect rules next to a space", settingsRun{
+			Args:  []string{"--path", "site hunter2-fake"},
+			Files: map[string]string{"site hunter2-fake/_redirections": "/old\n"},
+		}, "line 1"},
 	}
 
 	for _, tt := range rules {
 		t.Run(tt.name+" in a folder that may hold a secret stops startup without printing the folder", func(t *testing.T) {
-			tt.run.Args = []string{"--path", "jwt=hunter2-fake"}
+			if tt.run.Args == nil {
+				tt.run.Args = []string{"--path", "jwt=hunter2-fake"}
+			}
 
 			out := tt.run.start(t, bin).refused(t)
 
@@ -2467,6 +2518,33 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		s := settingsRun{Files: map[string]string{file: "# nothing to see\n"}}.start(t, bin)
 		s.serving(t)
 	})
+}
+
+func TestEverySettingIsMarkedSensitiveOrHarmless(t *testing.T) {
+	help := settingsRun{Args: []string{"--help"}, NoPortFlag: true}.start(t, settingsBuild(t)).finished(t)
+
+	marks := map[string]string{}
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[server.Server]()) {
+		marks[field.Tag.Get("flagName")] = field.Tag.Get("sensitive")
+	}
+
+	var harmless []string
+	for _, found := range regexp.MustCompile(`(?m)^ +(?:-\w, )?--([\w-]+)`).FindAllStringSubmatch(help, -1) {
+		switch name := found[1]; marks[name] {
+		case "true":
+		case "false":
+			harmless = append(harmless, name)
+		default:
+			if name != "help" && name != "version" {
+				t.Errorf("the setting %q is marked %q, want it marked sensitive (true) or harmless (false) on its Server field", name, marks[name])
+			}
+		}
+	}
+
+	// Startup errors show harmless values, so only files and folders are
+	if want := []string{"custom-404", "custom-css-file", "path"}; !slices.Equal(harmless, want) {
+		t.Errorf("the harmless settings are %q, want %q", harmless, want)
+	}
 }
 
 // TestSettingsFileRecordedOnServer checks the absolute path of the loaded
