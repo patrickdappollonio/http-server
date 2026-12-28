@@ -16,6 +16,11 @@ var walkTemplatesFS embed.FS
 
 // generateTemplates generates the templates used to render the directory listing
 func (s *Server) generateTemplates() (*template.Template, error) {
+	banner, err := s.generateBannerMarkdown()
+	if err != nil {
+		return nil, err
+	}
+
 	tplfuncs := template.FuncMap{
 		"assetpath":      s.assetpath,
 		"rfc1123":        common.RFC1123,
@@ -26,7 +31,7 @@ func (s *Server) generateTemplates() (*template.Template, error) {
 		"unsafeHTML":     func(s string) template.HTML { return template.HTML(s) },
 		"default":        common.DefaultValue[any],
 		"serverVersion":  func() string { return s.version },
-		"bannerMessage":  s.generateBannerMarkdown,
+		"bannerMessage":  func() string { return banner },
 	}
 
 	wtfs, err := template.New("").Funcs(tplfuncs).ParseFS(walkTemplatesFS, "templates/*")

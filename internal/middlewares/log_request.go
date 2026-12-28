@@ -412,7 +412,8 @@ func objectStart(text []byte) int {
 			if quoted {
 				continue
 			}
-			if depth--; depth <= 0 {
+			depth--
+			if depth <= 0 {
 				return i
 			}
 		}
@@ -434,8 +435,8 @@ func FullyDecoded(text string) string {
 // decodeFully undoes the query encoding of text however many times it was
 // applied, and writes the result over buffer. It also returns where in text
 // the decoded bytes at edges, which are in order, start.
-func decodeFully(buffer []byte, text string, edges []int) (decoded []byte, places []int) {
-	decoded, places = buffer[:0], make([]int, len(edges))
+func decodeFully(buffer []byte, text string, edges []int) ([]byte, []int) {
+	decoded, places := buffer[:0], make([]int, len(edges))
 	placed := 0
 
 	for i := range len(text) {

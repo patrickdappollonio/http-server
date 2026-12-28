@@ -2,19 +2,19 @@
 
 The core nature of `http-server` is to be a static file server. You can serve any folder in the node where `http-server` is running. Files are not hidden, which means if the user that's executing `http-server` can see them, then they will be listed, with these exceptions:
 
-* **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup stay hidden until the server stops.
+* **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup or at a [reload](#changing-the-settings-of-a-running-server) stay hidden until the server stops. The same goes for the paths and files of a reload that was rejected, even for a redirections file it did not get to read.
 * **Links leading outside the served folder.** They are not listed and answer `404 Not Found`. This can't be turned off: to serve such files, copy them into the served folder or mount them there. Links between files in the served folder work, and the served folder itself can be a link. If `--path` leads through `/proc/<pid>/root` into another container, or to the folders of a process with its own mounts, links there that give a full path answer `404 Not Found` too: use relative ones. A link with a full path on the way to that folder is followed among the server's own files instead. Once the process that `--path` names by its number ends, requests answer `404 Not Found` or an error until the server is restarted, also if another process gets that number.
 * **Named pipes, devices and broken links.** They are not listed and answer `404 Not Found`.
 * **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
 * **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission. If the served folder itself can't be read, the server stops at startup.
 
-The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't have a name that is hidden from visitors: one that starts with `.http-server`, such as `.http-server-404.html`, or `_redirections` or `_redirects`. A link to such a file can't be used either. A page outside that no link leads to is sent, and links outside the served folder are followed to the page. A link inside the served folder can only lead to a page that visitors could open themselves. On Linux, a folder that is mounted both in the served folder and somewhere else counts as inside by either path, unless the system tells nothing about mounts, as in a container without `/proc`. With any other page behind such a link, or one the server can't tell this about, the server stops at startup; if that happens later, visitors get the plain `404 not found` answer and the log says why. It can't tell for a page outside the served folder if the page's own path leads through `/proc/<pid>/root` into another container, or if `--path` does and a link leads to the page. While the served folder is missing, visitors get the plain answer too, and so they do, until a restart, when `--path` now leads to another folder and a link in the old one leads to the page. The page is always sent whole and with the status code set for it, also when a request asks for a part of it or only for a newer version.
+The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't have a name that is hidden from visitors: one that starts with `.http-server`, such as `.http-server-404.html`, or `_redirections` or `_redirects`. A link to such a file can't be used either, and neither can the configuration and redirections files in use, whatever their names are and also through a link. A page outside that no link leads to is sent, and links outside the served folder are followed to the page. A link inside the served folder can only lead to a page that visitors could open themselves. On Linux, a folder that is mounted both in the served folder and somewhere else counts as inside by either path, unless the system tells nothing about mounts, as in a container without `/proc`. With any other page behind such a link, or one the server can't tell this about, the server stops at startup; if that happens later, visitors get the plain `404 not found` answer and the log says why. It can't tell for a page outside the served folder if the page's own path leads through `/proc/<pid>/root` into another container, or if `--path` does and a link leads to the page. While the served folder is missing, visitors get the plain answer too, and so they do, until a restart, when `--path` now leads to another folder and a link in the old one leads to the page. The page is always sent whole and with the status code set for it, also when a request asks for a part of it or only for a newer version.
 
 The files served are type-hinted and their `Content-Type` header set through this method. File extensions count in any letter case, so `photo.JPG` is served like `photo.jpg`. Every answer carries the header `X-Content-Type-Options: nosniff`, so browsers use that type instead of guessing one: a script or stylesheet only loads in a page if its file has the usual extension. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
 
 ## Who can change the settings
 
-The configuration file (`.http-server.yaml`) is read only at startup, from the folder the server starts in. Whoever can write to that folder can place a configuration file there, and it takes effect at the next start. It can, for example, change which folder is served.
+The configuration file (`.http-server.yaml`) is read only at startup and when you [ask for it](#changing-the-settings-of-a-running-server), from the folder the server starts in. Whoever can write to that folder can place a configuration file there, and it takes effect at the next start or reload. It can, for example, change which folder is served.
 
 If other people can write to the folder you serve, start the server from a folder they cannot write to, and give the served folder with `--path`:
 
@@ -35,6 +35,28 @@ Two settings behave differently with this setup:
 
 * `--custom-404` needs the full path of the page, such as `/html/404.html`.
 * `--custom-css-file` also needs a full path, and the link to the stylesheet comes out wrong: with `/html/theme.css` the pages link to `/html/theme.css` instead of `/theme.css`, so the stylesheet does not load.
+
+## Changing the settings of a running server
+
+After changing the configuration file or the `_redirections` file, send the signal `SIGUSR1` to the server, and it reads both again without a restart:
+
+```bash
+kill -USR1 <process id>
+docker kill --signal=USR1 <container>
+```
+
+Finish saving the file before you send the signal, or replace it in one step, for example by renaming a finished copy over it. The server uses the file as it is at that moment, and a file that is only half written can be valid: an empty one is, and it has no login.
+
+Nothing else makes a running server read them. Windows has no such signal, so there a change needs a restart.
+
+* **What changes.** New requests use the new settings and rules. Requests in progress, downloads included, end with the ones they began with. Flags and environment variables stay as they were at startup, and still take precedence over the configuration file.
+* **What needs a restart.** A new port, new flags and new environment variables. If the port in the configuration file changed, the server applies the other settings, keeps its port and says so in the log.
+* **Mistakes.** The checks are the same as at startup. If something is wrong, or the configuration file that was in use is gone, the log says what, and the server keeps all the settings it had.
+* **Logins.** If the username and password, or the JWT key, are no longer in a valid configuration file, the server goes on without a login, as it would after a restart, and the log warns about it.
+
+The log has a line when a reload is requested, and another one that says whether it was applied. If it was, the log also says how many redirections are in use now, or that there are none: a `_redirections` file that is gone is not a mistake.
+
+With Docker, a configuration file mounted on its own stays the old one in the container if your editor replaces the file when it saves it. Restart the container then, or mount the folder that has the file and start the server in it with `-w`.
 
 ## Slow and idle connections
 

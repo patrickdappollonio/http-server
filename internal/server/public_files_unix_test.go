@@ -96,8 +96,8 @@ func TestCustomNotFoundPageIsNotAPipe(t *testing.T) {
 	pipe(t, parent, "pipe.html")
 
 	s := &Server{Path: served, CustomNotFoundPage: filepath.Join(parent, "pipe.html"), ETagMaxSize: "5M", Port: 5000}
-	if err := s.Validate(); err == nil {
-		t.Error("Validate() accepted a named pipe as the custom 404 page")
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "it is not a regular file") {
+		t.Errorf("Validate() with a named pipe as the custom 404 page = %v, want an error saying it is not a regular file", err)
 	}
 
 	relink(t, "pipe.html", parent, "404.html")
