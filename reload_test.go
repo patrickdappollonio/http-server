@@ -302,8 +302,17 @@ func TestReloadOfSettingsThatCannotBeUsedKeepsTheRunningOnes(t *testing.T) {
 	}
 }
 
-// reloadDownload asks for /big.bin on a slow line, and returns once the answer
-// begins. The function it returns reads the rest and the number of its bytes.
+// reloadDownloadLimit is how long the answer to a download can take to begin,
+// and then its rest to arrive.
+const reloadDownloadLimit = 30 * time.Second
+
+// reloadDownload asks for /big.bin, and returns once the answer begins. The file
+// has to be larger than what the system stores of an answer nobody reads, so
+// that the server is still sending it. The function it returns reads the rest
+// and the number of its bytes.
+//
+// The receive buffer keeps its size: with one made smaller, some systems drop
+// what the server sends, and it then waits up to minutes to send it again.
 func reloadDownload(t *testing.T, s *reloadSite) func() (int64, error) {
 	t.Helper()
 
@@ -311,15 +320,15 @@ func reloadDownload(t *testing.T, s *reloadSite) func() (int64, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var line *net.TCPConn
+	var line net.Conn
 	client := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := new(net.Dialer).DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
-			line = conn.(*net.TCPConn)
-			return conn, line.SetReadBuffer(4096)
+			line = conn
+			return conn, line.SetDeadline(time.Now().Add(reloadDownloadLimit))
 		},
 	}}
 	resp, err := client.Do(req)
@@ -332,10 +341,14 @@ func reloadDownload(t *testing.T, s *reloadSite) func() (int64, error) {
 	}
 
 	return func() (int64, error) {
-		if err := line.SetReadBuffer(1 << 20); err != nil {
+		if err := line.SetDeadline(time.Now().Add(reloadDownloadLimit)); err != nil {
 			return 0, err
 		}
-		return io.Copy(io.Discard, resp.Body)
+		n, err := io.Copy(io.Discard, resp.Body)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			err = fmt.Errorf("the rest of the download did not arrive within %v: %w", reloadDownloadLimit, err)
+		}
+		return n, err
 	}
 }
 
@@ -414,6 +427,10 @@ func TestReloadLeavesRequestsInProgressAlone(t *testing.T) {
 	}
 	if len(answers) < 2 {
 		t.Errorf("the visitors got %v, want pages from before and after a reload", answers)
+	}
+
+	if strings.Contains(s.log.String(), "/big.bin") {
+		t.Error("the server was done with the download before the last reload, want one in progress")
 	}
 
 	// The folder served now has no such file, and visitors need a login.
