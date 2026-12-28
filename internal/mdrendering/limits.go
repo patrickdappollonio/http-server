@@ -27,6 +27,10 @@ const (
 	// The parser works on a paragraph as a whole, with no way to stop it, and
 	// the time that takes grows with the square of the lines.
 	maxParagraphLines = 10_000
+
+	// The parser sorts the footnotes that have a reference, with no way to stop
+	// it, and the time that takes grows with the square of their number.
+	maxFootnoteReferences = 10_000
 )
 
 // ErrOverLimit is returned for Markdown that takes too much to turn into a page.
@@ -112,6 +116,16 @@ func (m *meter) checkTime() {
 func (m *meter) Get(key parser.ContextKey) any {
 	m.checkTime()
 	return m.Context.Get(key)
+}
+
+// Set implements parser.Context. The parser keeps the references to footnotes
+// it has found so far here.
+func (m *meter) Set(key parser.ContextKey, value any) {
+	if references, ok := value.([]*extensionast.FootnoteLink); ok && len(references) > maxFootnoteReferences {
+		panic(overLimit(fmt.Sprintf("it has more than %d references to footnotes", maxFootnoteReferences)))
+	}
+
+	m.Context.Set(key, value)
 }
 
 // OpenedBlocks implements parser.Context. The parser calls it for each line,
