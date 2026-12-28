@@ -131,7 +131,12 @@ func (e *SettingError) Error() string {
 // isSensitive reports whether a setting, named as its flag, keeps its value out
 // of startup errors. All do, but for those with a Server field that says otherwise.
 func isSensitive(setting string) bool {
-	for _, field := range reflect.VisibleFields(reflect.TypeFor[Server]()) {
+	return markedSensitive(reflect.TypeFor[Server](), setting)
+}
+
+// markedSensitive is isSensitive for the settings that the fields of a struct type describe.
+func markedSensitive(settings reflect.Type, setting string) bool {
+	for _, field := range reflect.VisibleFields(settings) {
 		if field.Tag.Get("flagName") == setting {
 			return field.Tag.Get("sensitive") != "false"
 		}
