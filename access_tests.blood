@@ -356,3 +356,26 @@ test "access rejects a replacement directory during symlinked README resolution"
         }
     }
 }
+
+test "access lists directories first and preserves enumeration order for equal lowercase names" {
+    provide { std.sys.MemFs, std.os.Libc } {
+        std.sys.Fs.make_dir_all("site/z")?
+        let long = "a-long-lowercase-filename-for-the-listing.txt"
+        for name in ["Ä.txt", "B.txt", long.clone(), "ä.txt", "b.txt"] {
+            std.sys.write_text("site/$name", name)?
+        }
+        let expected: Vec<str> = ["z", long.clone()]
+        for key in ["b.txt", "ä.txt"] {
+            for entry in std.sys.Fs.list("site")? {
+                if std.text.lower(entry.name) == key { expected.push(entry.name.clone()) }
+            }
+        }
+        let c = Config { path: "site" }
+        let .Ok(files) = listing_files(c, "site", "site", path_stat("site")?) else { assert false; return }
+        assert files.len() == 6 && files[0].directory
+        for i in 0..files.len() {
+            assert files[i].name == expected[i]
+            if i > 0 { assert files[i].size == expected[i].len() }
+        }
+    }
+}

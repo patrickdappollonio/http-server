@@ -66,7 +66,8 @@ priv fn serving_root(c: Config) -> str needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 priv fn entry_meta(dir: std.os.DirFd, name: str) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
-    std.sys.stat_meta(dir.fstatat_bytes(path_bytes(name), std.os.AT_SYMLINK_NOFOLLOW)?)
+    if name.contains("\0") { return std.sys.stat_meta(dir.fstatat_bytes(path_bytes(name), std.os.AT_SYMLINK_NOFOLLOW)?) }
+    std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
 }
 
 priv fn hidden_spelling(root: str, relative: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -235,11 +236,13 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
     let files: Vec<FileEntry> = []
     if std.sys.Fs.native_fd(fd).is_none() {
         defer std.sys.close_quiet(move fd)
-        for entry in std.sys.Fs.list(disk)? {
+        let entries = std.sys.Fs.list(disk)?
+        files.reserve(entries.len())
+        for entry in mut entries {
             if filtered(entry.name) { continue }
             let path = disk_join(disk, entry.name)
             let stat = path_stat(path)?
-            let file = FileEntry { name: entry.name.clone(), stat }
+            let file = FileEntry { name: std.mem.take(mut entry.name), stat }
             if stat.kind is .Symlink {
                 let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
                     std.sys.IoError { kind: .NotFound, .. } => continue,
@@ -259,14 +262,15 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
     let hidden = hidden_ids(dir, entries) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, disk),
     }
-    for name in entries {
+    files.reserve(entries.len() - hidden.len())
+    for name in mut entries {
         if filtered(name) { continue }
         let stat = entry_meta(dir, name) catch {
             std.os.Errno { code } => fail std.sys.io_of(code, disk_join(disk, name)),
         }
         let .Some(id) = stat.file_id() else { continue }
         if hidden.contains(id) { continue }
-        let file = FileEntry { name: name.clone(), stat }
+        let source: Option<PageSource> = .None
         if stat.kind is .Symlink {
             let path = disk_join(disk, name)
             let target = dir.fstatat_bytes(path_bytes(name), 0) catch {
@@ -280,9 +284,9 @@ priv fn read_entries(c: Config, root: str, move fd: std.os.Fd, disk: str) -> Vec
                     fail std.sys.io_of(code, path)
                 },
             }
-            file.target = link_source(c, root, path, stat, std.sys.stat_meta(target))?
+            source = link_source(c, root, path, stat, std.sys.stat_meta(target))?
         }
-        files.push(move file)
+        files.push(FileEntry { name: std.mem.take(mut name), stat, target: source })
     }
     files
 }

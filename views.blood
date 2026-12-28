@@ -80,6 +80,21 @@ priv fn page_io_failure(operation: str, path: str, kind: std.sys.IoKind) -> Page
     page
 }
 
+priv fn listing_sort_key(name: str) -> str {
+    let bytes: [u8] = name
+    for b in bytes {
+        if b == 0 || b >= 128 || std.text.is_ascii_upper(b) {
+            if name.contains("\0") { return std.text.lower(display_path(name)) }
+            return std.text.lower(name)
+        }
+    }
+    ""
+}
+
+priv fn listing_order(entry: ListingEntry) -> view str {
+    if entry.sort_key.is_empty() { entry.name } else { entry.sort_key }
+}
+
 priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Result<Vec<ListingEntry>, Page>
     needs { std.sys.Fs, std.os.Libc } {
     let dir = open_checked(c, root, disk, stat) catch {
@@ -89,7 +104,7 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
         std.sys.IoError { kind, path } => return .Err(page_io_failure("read directory", path, kind)),
     }
     let files: Vec<ListingEntry> = Vec.with_capacity(entries.len())
-    for entry in entries {
+    for entry in mut entries {
         let meta = entry.stat
         if meta.kind is .Other { continue }
         let source_stat = if meta.kind is .Symlink {
@@ -101,13 +116,13 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
         }
         if hidden { continue }
         let markdown: Option<PageSource> = if source_stat.kind is .File && listing_index(entry.name) {
-            if meta.kind is .Symlink { entry.target.clone() }
+            if meta.kind is .Symlink { std.mem.take(mut entry.target) }
             else { .Some(PageSource { path: disk_join(disk, entry.name), stat: meta }) }
         } else { .None }
         files.push(ListingEntry {
             markdown,
-            name: entry.name.clone(),
-            sort_key: if entry.name.contains("\0") { std.text.lower(display_path(entry.name)) } else { std.text.lower(entry.name) },
+            sort_key: listing_sort_key(entry.name),
+            name: std.mem.take(mut entry.name),
             directory: meta.kind is .Dir,
             size: meta.len,
             modified: meta.modified,
@@ -119,7 +134,7 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
     if current.file_id() != stat.file_id() { return .Err(page_io_failure("check directory", disk, .Invalid)) }
     files.sort_by { a, b =>
         if a.directory != b.directory { b.directory.cmp(a.directory) }
-        else { a.sort_key.cmp(b.sort_key) }
+        else { listing_order(a).cmp(listing_order(b)) }
     }
     .Ok(files)
 }
