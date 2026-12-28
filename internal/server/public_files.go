@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -82,7 +83,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", err
 	}
 
-	location, err := evalLinksFrom(nil, root, name)
+	location, err := evalLinksFrom(nil, root, name, false)
 	if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
@@ -679,64 +680,101 @@ func isLink(info os.FileInfo) bool {
 }
 
 // readLink returns the text of the link at location, in folder, or an empty one
-// if there is no link there, or none whose text says where it leads.
-func readLink(folder, location string) (string, error) {
+// and the path to go on from if there is no link there, or none whose text says
+// where it leads. With keep, that path is the one keepLink gives such a link.
+func readLink(folder, location string, keep bool) (string, string, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
-		return "", err //nolint:wrapcheck // the error already names the path
+		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
 	if !isLink(info) {
-		return "", nil
+		return "", location, nil
 	}
 
 	target, err := os.Readlink(location)
 	if err != nil {
 		if info.Mode()&fs.ModeSymlink == 0 {
 			// Windows also reports files that are not links as irregular.
-			return "", nil
+			return "", location, nil
 		}
 
 		// The system says so for what is not a link, which it was a moment ago.
 		if errors.Is(err, syscall.EINVAL) {
-			return "", errReplaced
+			return "", "", errReplaced
 		}
-		return "", err //nolint:wrapcheck // the error already names the path
+		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
 
-	elsewhere, err := readsAsElsewhere(folder, location, info, target)
-	if err != nil || elsewhere {
-		return "", err
+	// The size of a link is the length of its text, except for the links of
+	// /proc to the folders of a process, which can lead elsewhere than they read.
+	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) {
+		return target, location, nil
 	}
-	return target, nil
+	if keep {
+		return keepLink(folder, location)
+	}
+	if readsAsElsewhere(folder, location, target) {
+		return "", location, nil
+	}
+	return target, location, nil
 }
 
-// readsAsElsewhere returns true if link, in folder, leads to something else
-// than its text does, as the links of /proc to the folders of another process
-// can. The size of those is not the length of their text, unlike most links.
-func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool, error) {
-	if runtime.GOOS != "linux" || info.Size() == int64(len(text)) {
-		return false, nil
+// keptLink is the folder that has a link of /proc to the folders of a process,
+// kept open, and the path of the link through it.
+type keptLink struct {
+	folder  *os.File
+	through string
+}
+
+// keptLinks has a keptLink for the path of every link of /proc that led to the
+// folders of another process. Through it the link is gone for good once that
+// process ends, while its path leads to the next process with that number.
+var keptLinks sync.Map
+
+// keepLink is readLink for a link of /proc on the way to what a setting names.
+// It reads the link in its folder, opened first, and keeps that folder open if
+// the link leads elsewhere than it reads.
+func keepLink(folder, location string) (string, string, error) {
+	held, err := os.OpenFile(folder, oPath, 0) //nolint:gosec // only refers to the folder; files are opened through os.Root
+	if err != nil {
+		return "", "", err //nolint:wrapcheck // the error already names the path
+	}
+	kept := keptLink{folder: held, through: "/proc/self/fd/" + strconv.FormatUint(uint64(held.Fd()), 10) + string(filepath.Separator) + filepath.Base(location)}
+
+	target, err := os.Readlink(kept.through)
+	if err != nil || !readsAsElsewhere(folder, kept.through, target) {
+		held.Close()
+		return target, location, err //nolint:wrapcheck // the error already names the path
 	}
 
+	if first, loaded := keptLinks.LoadOrStore(location, kept); loaded {
+		held.Close()
+		kept, _ = first.(keptLink)
+	}
+	return "", kept.through, nil
+}
+
+// readsAsElsewhere returns true unless link, in folder, is seen to lead where
+// its text does: a process with other mounts has other files in the same path.
+func readsAsElsewhere(folder, link, text string) bool {
 	if !filepath.IsAbs(text) {
 		text = folder + string(filepath.Separator) + text
 	}
-	linked, err := os.Stat(link) //nolint:gosec // only compares where links lead; files are opened through os.Root
-	if err != nil {
-		return false, err //nolint:wrapcheck // the error already names the path
-	}
+
 	read, err := os.Stat(text) //nolint:gosec // only compares where links lead; files are opened through os.Root
-	if err != nil || !os.SameFile(linked, read) {
-		return true, nil //nolint:nilerr // a text that leads nowhere does not say where the link leads
+	if err != nil {
+		return true
+	}
+	if linked, err := os.Stat(link); err != nil || !os.SameFile(linked, read) { //nolint:gosec // as above
+		return true
 	}
 
-	// One folder holds other files for a process that has other mounts below it.
-	there, _, err := mountOf(link)
-	if err != nil {
-		return false, err
-	}
 	here, _, err := mountOf(text)
-	return err != nil || there != here, nil //nolint:nilerr // a text that leads nowhere does not say where the link leads
+	if err != nil {
+		return true
+	}
+	there, _, _ := mountOf(link)
+	return there != here
 }
 
 // oPath is O_PATH of Linux, which opens a file only to refer to it. The syscall
@@ -774,16 +812,17 @@ func mountOf(location string) (string, string, error) {
 // if it is re-pointed in between.
 type linkTargets map[string]string
 
-// evalLinks resolves every link in an absolute path. Unlike
-// filepath.EvalSymlinks, it also follows Windows directory junctions. It reads
-// each link once, and remembers it if links is not nil.
+// evalLinks resolves every link in the absolute path that a setting names.
+// Unlike filepath.EvalSymlinks, it also follows Windows directory junctions. It
+// reads each link once, and remembers it if links is not nil.
 func evalLinks(links linkTargets, location string) (string, error) {
 	volume := filepath.VolumeName(location)
-	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):])
+	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):], true)
 }
 
-// evalLinksFrom is evalLinks for name inside folder, a path free of links.
-func evalLinksFrom(links linkTargets, folder, name string) (string, error) {
+// evalLinksFrom is evalLinks for name inside folder, a path free of links. With
+// keep, the path goes through the links that keepLink kept.
+func evalLinksFrom(links linkTargets, folder, name string, keep bool) (string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
@@ -808,14 +847,19 @@ func evalLinksFrom(links linkTargets, folder, name string) (string, error) {
 		}
 
 		next := filepath.Join(resolved, segment)
+		if kept, ok := keptLinks.Load(next); ok && keep {
+			resolved = kept.(keptLink).through //nolint:forcetypeassert // keptLinks has nothing else
+			continue
+		}
+
 		target, known := links[next]
 		if !known {
 			var err error
-			if target, err = readLink(resolved, next); err != nil {
+			if target, next, err = readLink(resolved, next, keep); err != nil {
 				return "", err
 			}
 			if links != nil {
-				links[next] = target
+				links[filepath.Join(resolved, segment)] = target
 			}
 		}
 
