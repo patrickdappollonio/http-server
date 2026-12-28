@@ -488,8 +488,8 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, func(), error)
 	if isInside && !s.hasFiltered(inside) {
 		return root, inside, release, nil
 	}
-	for link, target := range links {
-		if target == "" {
+	for link, entry := range links {
+		if entry.target == "" {
 			continue
 		}
 		switch _, held, err := shown.pathOf(filepath.Dir(link)); {
@@ -927,57 +927,64 @@ func isLink(info os.FileInfo) bool {
 	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0
 }
 
-// readLink returns the link target at location in folder, or an empty target
-// with the path to continue from (and elsewhere true for another root or mount).
-func readLink(folder, location string, lookup *pinLookup) (string, string, bool, error) {
+type linkStep struct {
+	target    string
+	next      string
+	proc      bool
+	elsewhere bool
+}
+
+// readLink resolves location in folder, returning an empty target and the path
+// to continue from when location is not a link or enters another root or mount.
+func readLink(folder, location string, lookup *pinLookup) (linkStep, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
-		return "", "", false, err //nolint:wrapcheck // the error already names the path
+		return linkStep{}, err //nolint:wrapcheck // the error already names the path
 	}
 	if !isLink(info) {
-		return "", location, false, nil
+		return linkStep{next: location}, nil
 	}
 
 	target, err := os.Readlink(location)
 	if err != nil {
 		if info.Mode()&fs.ModeSymlink == 0 {
 			// Windows also reports files that are not links as irregular.
-			return "", location, false, nil
+			return linkStep{next: location}, nil
 		}
 
 		// The system says so for what is not a link, which it was a moment ago.
 		if errors.Is(err, syscall.EINVAL) {
-			return "", "", false, errReplaced
+			return linkStep{}, errReplaced
 		}
-		return "", "", false, err //nolint:wrapcheck // the error already names the path
+		return linkStep{}, err //nolint:wrapcheck // the error already names the path
 	}
 
 	// The size of a link is the length of its text, except for the links of
 	// /proc to the folders of a process, which can lead elsewhere than they read.
 	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) || !hasProc() {
-		return target, location, false, nil
+		return linkStep{target: target, next: location}, nil
 	}
 	through := location
 	if pin, ok := lookup.existing(location); ok {
 		through = pin.through
 		if target, err = os.Readlink(through); err != nil {
-			return "", "", false, err //nolint:wrapcheck // the error already names the path
+			return linkStep{}, err //nolint:wrapcheck // the error already names the path
 		}
 	} else if lookup != nil && lookup.pinNew && filepath.IsAbs(target) {
 		pin, readTarget, err := openPinnedLink(folder, location)
 		if err != nil {
-			return "", "", false, err
+			return linkStep{}, err
 		}
 		lookup.addOwned(location, pin)
 		if pin.elsewhere {
-			return "", pin.through, true, nil
+			return linkStep{next: pin.through, proc: true, elsewhere: true}, nil
 		}
-		return readTarget, location, false, nil
+		return linkStep{target: readTarget, next: location, proc: true}, nil
 	}
 	if readsAsElsewhere(folder, through, target) {
-		return "", through, true, nil
+		return linkStep{next: through, proc: true, elsewhere: true}, nil
 	}
-	return target, location, false, nil
+	return linkStep{target: target, next: location, proc: true}, nil
 }
 
 // hasProc returns true if there is a /proc, also one of other processes only.
@@ -1238,15 +1245,19 @@ func mountOf(location string) (string, string, error) {
 	return "", "", errNoMounts
 }
 
-// linkTargets has the text of links by their path, and an empty one for what is
-// not a link. Paths resolved with the same one agree on where a link leads, also
-// if it is re-pointed in between.
-type linkTargets map[string]string
+type linkEntry struct {
+	target string
+	proc   bool
+}
+
+// linkTargets records link targets by path so lookups sharing it agree across
+// re-points; /proc process links are marked proc and re-evaluated per lookup.
+type linkTargets map[string]linkEntry
 
 // followed returns true if a path resolved with l went through a link.
 func (l linkTargets) followed() bool {
-	for _, target := range l {
-		if target != "" {
+	for _, entry := range l {
+		if entry.target != "" {
 			return true
 		}
 	}
@@ -1329,19 +1340,21 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pin
 			}
 		}
 
-		target, known := links[next]
+		entry, known := links[next]
 		var elsewhere bool
-		if !known {
-			var err error
-			if target, next, elsewhere, err = readLink(resolved, next, lookup); err != nil {
+		if !known || entry.proc {
+			step, err := readLink(resolved, next, lookup)
+			if err != nil {
 				return "", "", err
 			}
+			entry = linkEntry{target: step.target, proc: step.proc}
+			next, elsewhere = step.next, step.elsewhere
 			if links != nil {
-				links[filepath.Join(resolved, segment)] = target
+				links[filepath.Join(resolved, segment)] = entry
 			}
 		}
 
-		if target == "" {
+		if entry.target == "" {
 			resolved = next
 			if elsewhere {
 				boundary = next
@@ -1354,7 +1367,7 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pin
 			return "", "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
 		}
 
-		target = filepath.FromSlash(target)
+		target := filepath.FromSlash(entry.target)
 		volume := filepath.VolumeName(target)
 		if volume != "" || strings.HasPrefix(target, separator) {
 			if boundary != "" {
