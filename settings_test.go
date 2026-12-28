@@ -2145,6 +2145,75 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			run:  settingsRun{Files: map[string]string{file: "custom-404: hello.txt\ncustom-404-code: 40414041\n"}},
 			want: []string{file, "\"custom-404-code\"", "HTTP status code"},
 		},
+		{
+			name: "a custom 404 page that does not exist in the command line",
+			run:  settingsRun{Args: []string{"--custom-404", "nope-fake.html"}},
+			want: []string{"\"custom-404\"", "the command line", "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=nope-fake.html"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: nope-fake.html\n"}},
+			want: []string{"\"custom-404\"", file, "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist and may hold a secret in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "not shown", "does not exist"},
+		},
+		{
+			name: "a custom 404 page with a hidden name in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: .http-server-404.html\n", ".http-server-404.html": "fake page"}},
+			want: []string{"\"custom-404\"", file, "hidden from visitors"},
+		},
+		{
+			name: "a custom 404 page inside a file in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=hello.txt/404-fake.html"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "\"hello.txt/404-fake.html\"", "not a directory"},
+		},
+		{
+			name: "a status code without a custom 404 page in the command line",
+			run:  settingsRun{Args: []string{"--custom-404-code", "410"}},
+			want: []string{"\"custom-404-code\"", "the command line", "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a status code without a custom 404 page in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404_CODE=410"}},
+			want: []string{"\"custom-404-code\"", "variable CUSTOM_404_CODE", "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a status code without a custom 404 page in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404-code: 410\n"}},
+			want: []string{"\"custom-404-code\"", file, "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a stylesheet outside the served folder, both in the environment",
+			run: settingsRun{
+				Files: map[string]string{"site-fake/": "", "theme-fake.css": "body {}"},
+				Env:   []string{"FILE_SERVER_PATH=site-fake", "CUSTOM_CSS_FILE=theme-fake.css"},
+			},
+			want: []string{"\"custom-css-file\"", "variable CUSTOM_CSS_FILE", "outside the server's path", "variable FILE_SERVER_PATH"},
+		},
+		{
+			name: "a stylesheet in the settings file outside a served folder that may hold a secret in the environment",
+			run: settingsRun{
+				Files: map[string]string{"jwt=hunter2-fake/": "", "theme-fake.css": "body {}", file: "custom-css-file: theme-fake.css\n"},
+				Env:   []string{"FILE_SERVER_PATH=jwt=hunter2-fake"},
+			},
+			want: []string{"\"custom-css-file\"", file, "outside the server's path", "\"path\"", "not shown", "variable FILE_SERVER_PATH"},
+		},
+		{
+			name: "a stylesheet that visitors can't get in the environment, in a served folder in the settings file",
+			run: settingsRun{
+				Files: map[string]string{"site-fake/.http-server.css": "body {}", file: "path: site-fake\n"},
+				Env:   []string{"CUSTOM_CSS_FILE=site-fake/.http-server.css"},
+			},
+			want: []string{"\"custom-css-file\"", "variable CUSTOM_CSS_FILE", "can't be served to visitors", "\"path\"", file},
+		},
 	}
 
 	for _, tt := range refusals {
@@ -2152,7 +2221,7 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			out := tt.run.start(t, bin).refused(t)
 
 			settingsExpectContains(t, out, tt.want...)
-			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000", "40414041")
+			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000", "40414041", "hunter")
 		})
 	}
 
@@ -2749,7 +2818,18 @@ func TestServedFolderMustBeReadable(t *testing.T) {
 			Setup: lock("site"),
 		}.start(t, bin).refused(t)
 
-		settingsExpectContains(t, out, `"site"`, "permission denied")
+		settingsExpectContains(t, out, `"site"`, "the command line", "permission denied")
+	})
+
+	t.Run("a folder from the environment whose name may hold a secret is not named, but the variable is", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"password=hunter2-fake/page.txt": "page"},
+			Env:   []string{"FILE_SERVER_PATH=./password=hunter2-fake"},
+			Setup: lock("password=hunter2-fake"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "variable FILE_SERVER_PATH", "permission denied")
+		settingsExpectAbsent(t, out, "hunter2-fake")
 	})
 
 	t.Run("a folder whose name may hold a secret is not named", func(t *testing.T) {
