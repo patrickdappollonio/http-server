@@ -445,6 +445,10 @@ func TestSharedBuffersAreFreeWhileAnAnswerIsSent(t *testing.T) {
 		{name: "several parts of a small file", target: "/small.txt", headers: []string{"Range: bytes=0-65535,65536-131071"}, status: http.StatusPartialContent},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.target == "/small.txt" && runtime.GOOS == "windows" {
+				t.Skip("the whole answer fits in the buffers of the system here, so it is sent in one go")
+			}
+
 			inUse := countSharedBuffers(t)
 			var logged serverLog
 			addr := startSlowSite(t, &Server{LogOutput: &logged, Path: newSite(t, map[string]string{"large.txt": text, "small.txt": text[:128<<10]})})
@@ -580,6 +584,7 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		known    string
 		change   func(location string) error
 		complete bool // the visitor gets the whole file as it was
+		replaced bool // change gives the name of the file to another one
 	}{
 		{name: "file made shorter", target: "/file.txt", size: 1 << 20, change: shorten},
 		{name: "file made shorter for a visitor with an older compressed copy", target: "/file.txt", size: 1 << 20, known: `"0-gzip"`, change: shorten},
@@ -594,7 +599,7 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		},
 		{name: "file with data added at its end", target: "/file.txt", size: 1 << 20, change: extend, complete: true},
 		{name: "file with data added at its end a moment after its time moved", target: "/file.txt", size: 1 << 20, change: extendSlowly, complete: true},
-		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
+		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true, replaced: true},
 	} {
 		// With "identity", the server compresses and the visitor asks it not to.
 		for _, coding := range []string{"", "identity", "gzip", "zstd"} {
@@ -604,6 +609,9 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 				t.Run(strings.TrimSpace(tt.name+" "+coding)+" over "+proto, func(t *testing.T) {
 					if tt.file != "" && runtime.GOOS == "windows" {
 						t.Skip("a file name can't have a line break here")
+					}
+					if tt.replaced && runtime.GOOS == "windows" {
+						t.Skip("a file can't take the name of one that is open here")
 					}
 
 					var logged serverLog
