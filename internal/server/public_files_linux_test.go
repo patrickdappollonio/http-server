@@ -753,6 +753,98 @@ func TestCustomNotFoundPageThroughAMountOfAnotherProcessIsNotSent(t *testing.T) 
 	}
 }
 
+// When --path and --custom-404 share a path or re-pointed link entering
+// another process's root, resolving the custom 404 page first must not drop
+// that root boundary or skip pinning the served folder.
+func TestCustomNotFoundPageSharingAnotherProcessRootRefusesEscapeInServedFolder(t *testing.T) {
+	const private = "private host content"
+
+	climbToHost := func(abs string) string {
+		return strings.Repeat("../", 12) + strings.TrimPrefix(abs, "/")
+	}
+
+	escapes := []struct {
+		name  string
+		setup func(t *testing.T, container, hostPrivate string)
+	}{
+		{
+			name: "full-path link in served folder",
+			setup: func(t *testing.T, container, hostPrivate string) {
+				link(t, hostPrivate, container, "site")
+			},
+		},
+		{
+			name: "relative link stepping back past the container root",
+			setup: func(t *testing.T, container, hostPrivate string) {
+				link(t, climbToHost(hostPrivate), container, "site")
+			},
+		},
+	}
+
+	for _, tt := range escapes {
+		t.Run("at runtime after re-pointing shared link with "+tt.name, func(t *testing.T) {
+			hostDir := t.TempDir()
+			hostPrivate := filepath.Join(hostDir, "private")
+			writeFiles(t, hostPrivate, map[string]string{"404.html": private})
+
+			initial := filepath.Join(hostDir, "initial")
+			writeFiles(t, initial, map[string]string{
+				"site/page.txt":  "ok",
+				"other/404.html": "initial 404",
+			})
+			link(t, initial, hostDir, "current")
+
+			addr := startSite(t, &Server{
+				Path:               filepath.Join(hostDir, "current", "site"),
+				CustomNotFoundPage: filepath.Join(hostDir, "current", "other", "404.html"),
+			})
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "initial 404" {
+				t.Fatalf("GET /missing before re-pointing = %d %q, want 404 %q", got.status, got.body, "initial 404")
+			}
+
+			container := t.TempDir()
+			tt.setup(t, container, hostPrivate)
+			link(t, filepath.Join("old", strings.TrimPrefix(hostPrivate, "/")), container, "other")
+			pid, _ := otherRoot(t, container)
+			if _, err := os.Stat(fmt.Sprintf("/proc/%d/root/other/404.html", pid)); err != nil {
+				t.Skipf("the container's old root is not reachable here: %v", err)
+			}
+
+			relink(t, fmt.Sprintf("/proc/%d/root", pid), hostDir, "current")
+
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /missing = %d %q, want plain 404 %q", got.status, got.body, "404 not found")
+			}
+		})
+
+		t.Run("at startup with "+tt.name, func(t *testing.T) {
+			hostPrivate := filepath.Join(t.TempDir(), "private")
+			writeFiles(t, hostPrivate, map[string]string{"404.html": private})
+
+			container := t.TempDir()
+			tt.setup(t, container, hostPrivate)
+			link(t, filepath.Join("old", strings.TrimPrefix(hostPrivate, "/")), container, "other")
+			pid, _ := otherRoot(t, container)
+			if _, err := os.Stat(fmt.Sprintf("/proc/%d/root/other/404.html", pid)); err != nil {
+				t.Skipf("the container's old root is not reachable here: %v", err)
+			}
+
+			s := &Server{
+				Path:               fmt.Sprintf("/proc/%d/root/site", pid),
+				CustomNotFoundPage: fmt.Sprintf("/proc/%d/root/other/404.html", pid),
+				Port:               5000,
+				ETagMaxSize:        "5M",
+				LogOutput:          io.Discard,
+			}
+
+			served, location, err := s.resolveNotFoundPage()
+			if !errors.Is(err, errOtherRoot) {
+				t.Errorf("resolveNotFoundPage() = (%q, %q, %v), want error wrapping errOtherRoot", served, location, err)
+			}
+		})
+	}
+}
+
 // The link to the root of the other process reads "/" and leads to the root
 // folder of this one, where the other process has another folder mounted.
 func TestFolderOfAProcessWithItsOwnMountsIsTheOneServed(t *testing.T) {
