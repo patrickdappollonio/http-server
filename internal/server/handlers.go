@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -432,7 +433,8 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	}
 
 	var (
-		content io.ReadSeeker = f
+		sent                  = &watchedContent{ReadSeeker: f, size: fi.Size()}
+		content io.ReadSeeker = sent
 		etag    string
 	)
 	if inMemory {
@@ -440,8 +442,13 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		etag = middlewares.EtagOf(data[:n])
 		n = min(n, sniffSize)
 	} else if tagged {
-		content, etag = fingerprint(f, fi)
+		sent.ReadSeeker, etag = fingerprint(f, fi)
 	}
+	defer func() {
+		if sent.changed.Load() {
+			s.printRequestWarningf(r, "stopped sending %q: the file changed while it was sent", location)
+		}
+	}()
 
 	// Only detect content type if we have content to examine
 	if contentType == "" && n > 0 {
@@ -591,6 +598,28 @@ func (c *steadyContent) check() error {
 		}
 		time.Sleep(growCheck)
 	}
+}
+
+// watchedContent is the content of a file of that size while it is sent. It
+// notes when reading stops early because the file changed.
+type watchedContent struct {
+	io.ReadSeeker
+	size    int64
+	changed atomic.Bool // several ranges are read by a goroutine of their own
+}
+
+// Read implements the io.Reader interface.
+func (c *watchedContent) Read(p []byte) (int, error) {
+	n, err := c.ReadSeeker.Read(p)
+	switch {
+	case errors.Is(err, errFileChanged):
+		c.changed.Store(true)
+	case errors.Is(err, io.EOF):
+		if at, err := c.Seek(0, io.SeekCurrent); err == nil && at < c.size {
+			c.changed.Store(true)
+		}
+	}
+	return n, err //nolint:wrapcheck // io.EOF goes on as it is
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK
