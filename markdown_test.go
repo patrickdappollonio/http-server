@@ -62,7 +62,9 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 	bin := settingsBuild(t)
 
 	sized := func(size int) string { return "*a*" + strings.Repeat("\n", size-3) }
-	cells := func(count int) string { return "a|b\n-|-\n" + strings.Repeat("|\n", count/2-1) }
+	cells := func(count int) string {
+		return strings.Repeat("a|", 50) + "\n" + strings.Repeat("-|", 50) + "\n" + strings.Repeat("|\n", count/50-1)
+	}
 	drawn := func(megabytes int) string {
 		// Each link is drawn as a little over 5,000 bytes
 		return "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a] ", megabytes*200)
@@ -87,7 +89,7 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 			name: "twice the default", args: []string{"--markdown-max-size", "256K"},
 			pages: map[string]bool{
 				sized(256 << 10): true, sized(256<<10 + 1): false,
-				cells(200_000): true, cells(200_002): false,
+				cells(200_000): true, cells(200_050): false,
 				drawn(14): true, drawn(18): false,
 				strings.Repeat("> ", 40) + "a": true, strings.Repeat("> ", 41) + "a": false,
 			},
@@ -95,7 +97,7 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 		{
 			name: "half the default", args: []string{"--markdown-max-size", "64K"},
 			pages: map[string]bool{
-				cells(50_000): true, cells(50_002): false,
+				cells(50_000): true, cells(50_050): false,
 				drawn(3): true, drawn(5): false,
 				strings.Repeat("> ", 40) + "a": true, strings.Repeat("> ", 41) + "a": false,
 			},

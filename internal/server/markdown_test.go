@@ -194,6 +194,11 @@ type limitedPage struct {
 	reason string // part of the warning about it
 }
 
+// wideTable returns a table of 25 columns with that many rows under its title.
+func wideTable(rows int) string {
+	return strings.Repeat("a|", 25) + "\n" + strings.Repeat("-|", 25) + "\n" + strings.Repeat("|\n", rows)
+}
+
 var limitedPages = []limitedPage{
 	{
 		name:   "size",
@@ -204,17 +209,31 @@ var limitedPages = []limitedPage{
 	},
 	{
 		name:   "table cells",
-		within: "a|b\n-|-\n" + strings.Repeat("|\n", 49_999),
-		page:   "<th>b</th>",
-		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 50_000),
+		within: wideTable(3_999),
+		page:   "<th>a</th>",
+		over:   wideTable(4_000),
 		reason: "100000 table cells",
 	},
 	{
 		name:   "cells of all tables together",
-		within: strings.Repeat("a|b\n-|-\n"+strings.Repeat("|\n", 24_999)+"\n", 2),
-		page:   "<th>b</th>",
-		over:   strings.Repeat("a|b\n-|-\n"+strings.Repeat("|\n", 25_000)+"\n", 2),
+		within: strings.Repeat(wideTable(1_999)+"\n", 2),
+		page:   "<th>a</th>",
+		over:   strings.Repeat(wideTable(2_000)+"\n", 2),
 		reason: "100000 table cells",
+	},
+	{
+		name:   "lines in one paragraph",
+		within: strings.Repeat("a\n", 10_000),
+		page:   "<p>a\na\n",
+		over:   strings.Repeat("a\n", 10_001),
+		reason: "more than 10000 lines",
+	},
+	{
+		name:   "lines in one table",
+		within: "a|b\n-|-\n" + strings.Repeat("|\n", 9_998),
+		page:   "<th>b</th>",
+		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 9_999),
+		reason: "more than 10000 lines",
 	},
 	{
 		name:   "nested quotes",
@@ -309,6 +328,14 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			size:   "256K",
 			over:   "a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
 			reason: "longer than 3s",
+		},
+		// Each link definition taken out of a paragraph moves all the lines under it,
+		// which the parser does for the whole paragraph at once
+		limitedPage{
+			name:   "link definitions that fill a paragraph",
+			size:   "1M",
+			over:   strings.Repeat("[a]: x\n", 149_000),
+			reason: "more than 10000 lines",
 		},
 	)
 
