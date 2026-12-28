@@ -225,7 +225,7 @@ func (s *Server) notFoundPageProblem(err error) string {
 // which takes more permissions than entering it. From here on, requests get the
 // folder of the process it is taken from, if any.
 func (s *Server) validateServedFolder() error {
-	served, err := filepath.Abs(s.Path)
+	served, err := fullPath(s.Path)
 	links, root := linkTargets{}, ""
 	if err == nil {
 		root, err = evalLinks(links, served)
@@ -245,6 +245,10 @@ func (s *Server) validateServedFolder() error {
 	// An empty folder has no first name to read
 	if err == nil || errors.Is(err, io.EOF) {
 		return nil
+	}
+
+	if errors.Is(err, errOtherRoot) {
+		return &SettingError{Setting: "path", Value: s.Path, Problem: err.Error()}
 	}
 
 	// The error repeats the path, which may hold a secret

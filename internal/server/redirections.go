@@ -35,11 +35,11 @@ func (s *Server) shownRedirectionsFile() string {
 // readRedirectionsFile reads the redirections file of the folder that visitors get,
 // which its path may no longer lead to. The LoadedFile is nil if there is no file.
 func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
-	served, err := filepath.Abs(s.Path)
+	served, err := fullPath(s.Path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to find the working folder: %w", err)
 	}
-	root, err := evalSetting(nil, served, keepForFolder(served))
+	root, _, err := evalSetting(nil, served, keepForFolder(served))
 	if err != nil {
 		return nil, nil, withPath(err, s.getPathToRedirectionsFile())
 	}

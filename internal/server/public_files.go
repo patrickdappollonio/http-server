@@ -31,6 +31,10 @@ const maxLooks = 10
 // errLoop is returned for paths that go over the limits.
 var errLoop = errors.New("path goes through too many links or folders")
 
+// errOtherRoot is returned when a path inside another process's root meets a
+// link with a full path or steps back past that root.
+var errOtherRoot = errors.New("a link with a full path, or a step back past the root of another process, can't be followed")
+
 // errNotPublic is returned for files that exist but are not for visitors. The
 // errors that wrap it say why, for the log only.
 var (
@@ -77,19 +81,25 @@ func localName(urlPath string) (string, bool) {
 // leads to, both free of links. It fails with errImpossible, or with errNotPublic
 // for what is outside, hidden, or behind a link that can't be followed.
 func (s *Server) resolvePublic(name string) (string, string, error) {
-	served, err := filepath.Abs(s.Path)
+	served, err := fullPath(s.Path)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, err := evalSetting(nil, served, keepForFolder(served))
+	root, boundary, err := evalSetting(nil, served, keepForFolder(served))
 	if err != nil {
+		if errors.Is(err, errOtherRoot) {
+			return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
+		}
 		return "", "", err
 	}
 
 	links := linkTargets{}
-	location, err := evalLinksFrom(links, root, name, keepNone)
+	location, _, err := evalLinksFrom(links, root, boundary, name, keepNone)
 	if err != nil {
+		if errors.Is(err, errOtherRoot) {
+			return "", "", fmt.Errorf("%w: %w", errOutside, err)
+		}
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
@@ -417,7 +427,7 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 // findNotFoundPage is resolveNotFoundPage. Without byMounts, it doesn't look at
 // the mounts for a page that no link leads to: startup did, for shownBefore.
 func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
-	served, err := filepath.Abs(s.Path)
+	served, err := fullPath(s.Path)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
@@ -432,7 +442,7 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 		keep = keepAll
 	}
 	links := linkTargets{}
-	location, err := evalSetting(links, page, keep)
+	location, _, err := evalSetting(links, page, keep)
 	if err != nil {
 		return "", "", err
 	}
@@ -446,7 +456,7 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 
 	// The copy keeps the links that lead to the served folder alone out of
 	// those on the way to the page.
-	root, err := evalSetting(maps.Clone(links), served, keepForFolder(served))
+	root, _, err := evalSetting(maps.Clone(links), served, keepForFolder(served))
 	var folder os.FileInfo
 	if err == nil {
 		folder, err = os.Stat(root)
@@ -900,50 +910,50 @@ func isLink(info os.FileInfo) bool {
 
 // readLink returns the text of the link at location, in folder, or an empty one
 // and the path to go on from if there is no link there, or none whose text says
-// where it leads. It reads a link of /proc through its keptLink, if keep has one.
-func readLink(folder, location string, keep keeping) (string, string, error) {
+// where it leads (with elsewhere true).
+func readLink(folder, location string, keep keeping) (string, string, bool, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
-		return "", "", err //nolint:wrapcheck // the error already names the path
+		return "", "", false, err //nolint:wrapcheck // the error already names the path
 	}
 	if !isLink(info) {
-		return "", location, nil
+		return "", location, false, nil
 	}
 
 	target, err := os.Readlink(location)
 	if err != nil {
 		if info.Mode()&fs.ModeSymlink == 0 {
 			// Windows also reports files that are not links as irregular.
-			return "", location, nil
+			return "", location, false, nil
 		}
 
 		// The system says so for what is not a link, which it was a moment ago.
 		if errors.Is(err, syscall.EINVAL) {
-			return "", "", errReplaced
+			return "", "", false, errReplaced
 		}
-		return "", "", err //nolint:wrapcheck // the error already names the path
+		return "", "", false, err //nolint:wrapcheck // the error already names the path
 	}
 
 	// The size of a link is the length of its text, except for the links of
 	// /proc to the folders of a process, which can lead elsewhere than they read.
 	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) || !hasProc() {
-		return target, location, nil
+		return target, location, false, nil
 	}
 	through := location
 	if _, known := keptLinks.Load(location); keep == keepAll && filepath.IsAbs(target) || keep == keepKnown && known {
 		kept, err := keepLink(folder, location)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		through = kept.through
 		if target, err = os.Readlink(through); err != nil {
-			return "", "", err //nolint:wrapcheck // the error already names the path
+			return "", "", false, err //nolint:wrapcheck // the error already names the path
 		}
 	}
 	if readsAsElsewhere(folder, through, target) {
-		return "", through, nil
+		return "", through, true, nil
 	}
-	return target, location, nil
+	return target, location, false, nil
 }
 
 // hasProc returns true if there is a /proc, also one of other processes only.
@@ -1089,21 +1099,40 @@ func (l linkTargets) anyIn(folder string) bool {
 	return false
 }
 
+// fullPath returns an absolute path for location without collapsing "..",
+// preserving steps back past another process's root for link resolution.
+func fullPath(location string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(location) //nolint:wrapcheck // callers add path context
+	}
+	if filepath.IsAbs(location) {
+		return location, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("failed to find working folder: %w", err)
+	}
+	return wd + string(filepath.Separator) + location, nil
+}
+
 // evalLinks resolves every link in the absolute path that a setting names, also
 // Windows directory junctions, and keeps those to a folder of a process. It
 // reads each link once, and remembers it if links is not nil.
 func evalLinks(links linkTargets, location string) (string, error) {
-	return evalSetting(links, location, keepAll)
+	resolved, _, err := evalSetting(links, location, keepAll)
+	return resolved, err
 }
 
-// evalSetting is evalLinks with a choice of the links to keep.
-func evalSetting(links linkTargets, location string, keep keeping) (string, error) {
+// evalSetting is evalLinks with a choice of the links to keep. It also returns
+// the boundary of another process's root, if the path entered one.
+func evalSetting(links linkTargets, location string, keep keeping) (string, string, error) {
 	volume := filepath.VolumeName(location)
-	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):], keep)
+	return evalLinksFrom(links, volume+string(filepath.Separator), "", location[len(volume):], keep)
 }
 
 // evalLinksFrom is evalSetting for name inside folder, a path free of links.
-func evalLinksFrom(links linkTargets, folder, name string, keep keeping) (string, error) {
+// When boundary is non-empty, full-path links and ".." past boundary are refused.
+func evalLinksFrom(links linkTargets, folder, boundary, name string, keep keeping) (string, string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
@@ -1119,10 +1148,13 @@ func evalLinksFrom(links linkTargets, folder, name string, keep keeping) (string
 
 		segments++
 		if segments > maxSegments {
-			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+			return "", "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
 		}
 
 		if segment == ".." {
+			if boundary != "" && resolved == boundary {
+				return "", "", errOtherRoot
+			}
 			resolved = filepath.Dir(resolved)
 			continue
 		}
@@ -1130,14 +1162,16 @@ func evalLinksFrom(links linkTargets, folder, name string, keep keeping) (string
 		next := filepath.Join(resolved, segment)
 		if kept, ok := keptLinks.Load(next); ok && keep != keepNone && kept.(keptLink).elsewhere { //nolint:forcetypeassert // keptLinks has nothing else
 			resolved = kept.(keptLink).through //nolint:forcetypeassert // keptLinks has nothing else
+			boundary = resolved
 			continue
 		}
 
 		target, known := links[next]
+		var elsewhere bool
 		if !known {
 			var err error
-			if target, next, err = readLink(resolved, next, keep); err != nil {
-				return "", err
+			if target, next, elsewhere, err = readLink(resolved, next, keep); err != nil {
+				return "", "", err
 			}
 			if links != nil {
 				links[filepath.Join(resolved, segment)] = target
@@ -1146,26 +1180,33 @@ func evalLinksFrom(links linkTargets, folder, name string, keep keeping) (string
 
 		if target == "" {
 			resolved = next
+			if elsewhere {
+				boundary = next
+			}
 			continue
 		}
 
 		followed++
 		if followed > maxLinks {
-			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+			return "", "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
 		}
 
 		target = filepath.FromSlash(target)
 		volume := filepath.VolumeName(target)
 		if volume != "" || strings.HasPrefix(target, separator) {
+			if boundary != "" {
+				return "", "", errOtherRoot
+			}
 			resolved = cmp.Or(volume, filepath.VolumeName(resolved)) + separator
 		}
 		pending = append(strings.Split(target[len(volume):], separator), pending...)
 	}
 
 	if runtime.GOOS != "windows" {
-		return resolved, nil
+		return resolved, boundary, nil
 	}
 
 	// Give short names and other spellings their one true form.
-	return filepath.EvalSymlinks(resolved) //nolint:wrapcheck // the error already names the path
+	resolved, err := filepath.EvalSymlinks(resolved)
+	return resolved, boundary, err //nolint:wrapcheck // the error already names the path
 }
