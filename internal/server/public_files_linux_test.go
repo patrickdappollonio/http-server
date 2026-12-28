@@ -1473,6 +1473,7 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 
 	tests := []struct {
 		name     string
+		path     string
 		replaced string
 		open     func() (*os.File, error)
 		target   string
@@ -1482,12 +1483,14 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 		{name: "the folder of the custom 404 page, as a link to a folder", replaced: "errors", open: openDir, target: "/missing"},
 		{name: "a file, as a link to a file", replaced: "page.txt", open: openFile, target: "/page.txt"},
 		{name: "a folder, as a link to a folder", replaced: "docs", open: openDir, target: "/docs/page.txt"},
+		{name: "a link in the served folder that --path names, as a link to a folder", path: "html", replaced: "html", open: openDir, target: "/page.txt"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			served := newSite(t, map[string]string{"errors/404.html": "custom page", "page.txt": "page", "docs/page.txt": "page"})
-			addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
+			link(t, ".", served, "html")
+			addr := startSite(t, &Server{Path: filepath.Join(served, tt.path), CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
 
 			other := exec.CommandContext(t.Context(), "sleep", "60")
 			for range links {
