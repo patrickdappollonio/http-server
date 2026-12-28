@@ -950,6 +950,18 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"a path that is a setting run into its value", settingsRun{Args: []string{"-d", "passwordhunter2-fake"}}, "path"},
 		{"a path in capitals in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=Passwordhunter2-fake"}}, "path"},
 		{"a path in the settings file", settingsRun{Files: map[string]string{file: "path: JWT-hunter2-fake\n"}}, "path"},
+		{"a path with too many link steps", settingsRun{
+			Args:  []string{"--path", "jwt=hunter2-fake"},
+			Files: map[string]string{"real/": "", "sub/": ""},
+			Setup: func(t *testing.T, dir string) {
+				detour := strings.Repeat("sub/../", 25)
+				for i := range 20 {
+					settingsLink(detour+fmt.Sprintf("step-%d", i+1), fmt.Sprintf("step-%d", i))(t, dir)
+				}
+				settingsLink(detour+"real", "step-20")(t, dir)
+				settingsLink("step-0", "jwt=hunter2-fake")(t, dir)
+			},
+		}, "path"},
 		{"a custom 404 page that does not exist", settingsRun{Args: []string{"--custom-404", "password=hunter2-fake"}}, "custom-404"},
 		{"a custom 404 page that is a folder", settingsRun{
 			Args:  []string{"--custom-404", "PASS-hunter2-fake"},
