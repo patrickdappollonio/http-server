@@ -1245,3 +1245,29 @@ func TestCustomNotFoundPageThatNoLinkLeadsToIsSentWithoutReadingTheMounts(t *tes
 		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 	}
 }
+
+// Linux gives the links in /sys no size, as it does those of /proc to the
+// folders of a process, but without /proc a link can only lead where it reads.
+func TestCustomNotFoundPageBehindALinkWithoutASizeIsSentWithoutProc(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	const linked = "/sys/class/net/lo"
+	folder, err := filepath.EvalSymlinks(linked)
+	if err != nil {
+		t.Skipf("there is no link in /sys here: %v", err)
+	}
+	if info, err := os.Lstat(linked); err != nil || info.Size() != 0 {
+		t.Skipf("the link %q has a size here: %v", linked, err)
+	}
+	mountAt(t, folder, "-t", "tmpfs", "none")
+	writeFiles(t, folder, map[string]string{"404.html": "custom page"})
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	hideMounts(t, true)
+
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: linked + "/404.html"})
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+}
