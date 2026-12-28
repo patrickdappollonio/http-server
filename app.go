@@ -252,7 +252,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 		path = name
 	}
 
-	info, err := os.Stat(name)
+	info, err := statSettingsFile(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 	}
@@ -309,6 +309,10 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 		}
 	}
 }
+
+// statSettingsFile describes the settings file. A test replaces it to describe
+// kinds of file that only another system has.
+var statSettingsFile = os.Stat
 
 // hasContents reports whether info describes a file with stored contents, unlike
 // a folder, a pipe or a device. Go reports cloud files on Windows as irregular.

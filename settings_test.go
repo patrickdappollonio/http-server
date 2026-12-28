@@ -2774,9 +2774,11 @@ type fakeFileInfo struct {
 }
 
 func (f fakeFileInfo) Mode() fs.FileMode { return f.mode }
+func (f fakeFileInfo) IsDir() bool       { return f.mode.IsDir() }
 
 // Go reports files that a cloud sync program manages on Windows as irregular.
-// Only the FileInfo of such a file can be made here.
+// Only the FileInfo of such a file can be made here, so each case is a real
+// settings file that the program is told is of that kind.
 func TestSettingsAreReadOnlyFromFilesWithContents(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2795,8 +2797,30 @@ func TestSettingsAreReadOnlyFromFilesWithContents(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := hasContents(fakeFileInfo{mode: tt.mode}); got != tt.want {
-				t.Errorf("hasContents(mode %v) = %v, want %v", tt.mode, got, tt.want)
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ".http-server.yaml"), []byte("title: fake title\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Chdir(dir)
+
+			stat := statSettingsFile
+			statSettingsFile = func(name string) (fs.FileInfo, error) {
+				info, err := stat(name)
+				return fakeFileInfo{FileInfo: info, mode: tt.mode}, err
+			}
+			t.Cleanup(func() { statSettingsFile = stat })
+
+			cmd := &cobra.Command{}
+			cmd.Flags().String("title", "", "")
+
+			var srv server.Server
+
+			err := bindCobraAndViper(cmd, &srv)
+			title, _ := cmd.Flags().GetString("title")
+
+			if got := err == nil && title == "fake title"; got != tt.want {
+				t.Errorf("bindCobraAndViper() with a settings file of mode %v: error = %v, title = %q, so settings read = %v, want %v", tt.mode, err, title, got, tt.want)
 			}
 		})
 	}
