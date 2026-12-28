@@ -912,7 +912,7 @@ func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t 
 			}
 		})
 
-		exchangeFolder := func(t *testing.T, away bool) {
+		exchangeFolder := func(t *testing.T, away, starting bool) {
 			parent, s := newFiles(t, m)
 			s.CustomNotFoundPage = filepath.Join(parent, "error pages", "deep", "404.html")
 			addr := startSite(t, s)
@@ -926,14 +926,19 @@ func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t 
 			keepExchanging(t, filepath.Join(parent, "error pages", "deep"), filepath.Join(parent, "error pages", "link"))
 
 			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
+				if starting {
+					// A server that just started has not seen the folder before.
+					shownBefore.Clear()
+				}
 				if body != "404 not found" && (away || body != "custom page") {
 					t.Errorf("GET /missing = %d %q, want the custom page with the served folder in place, or the plain 404", status, body)
 				}
 				return away || body == "custom page"
 			})
 		}
-		t.Run(name+", with a folder on the way exchanged for a link", func(t *testing.T) { exchangeFolder(t, false) })
-		t.Run(name+", with a folder on the way exchanged for a link and the served folder away", func(t *testing.T) { exchangeFolder(t, true) })
+		t.Run(name+", with a folder on the way exchanged for a link", func(t *testing.T) { exchangeFolder(t, false, false) })
+		t.Run(name+", with a folder on the way exchanged for a link as the server starts", func(t *testing.T) { exchangeFolder(t, false, true) })
+		t.Run(name+", with a folder on the way exchanged for a link and the served folder away", func(t *testing.T) { exchangeFolder(t, true, false) })
 	}
 }
 
@@ -1036,21 +1041,22 @@ func TestCustomNotFoundPageByAMountOfAFolderThatWasServedFollowsNoLinkThere(t *t
 			parent := t.TempDir()
 			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
 			writeFiles(t, parent, map[string]string{
-				mounted[0] + "/404.html":  "custom page",
-				mounted[1] + "/empty.txt": "",
-				"new/page.txt":            "page",
-				"private.html":            "private content",
+				mounted[0] + "/deep/404.html": "custom page",
+				mounted[1] + "/empty.txt":     "",
+				"new/page.txt":                "page",
+				"private/404.html":            "private content",
+				"beside/404.html":             "page beside",
 			})
 			mountAt(t, at(mounted[1]), "--bind", at(mounted[0]))
-			addr := startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("errors/404.html")})
+			addr := startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("errors/deep/404.html")})
 			if got := get(t, addr, "/missing"); got.body != "custom page" {
 				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 			}
 
-			if err := os.Remove(at("site/errors/404.html")); err != nil {
+			if err := os.RemoveAll(at("site/errors/deep")); err != nil {
 				t.Fatal(err)
 			}
-			link(t, at("private.html"), parent, "site/errors/404.html")
+			link(t, at("private"), parent, "site/errors/deep")
 			if err := exchange(at("site"), at("new")); err != nil {
 				t.Skipf("two folders can't be exchanged in one step here: %v", err)
 			}
@@ -1060,6 +1066,11 @@ func TestCustomNotFoundPageByAMountOfAFolderThatWasServedFollowsNoLinkThere(t *t
 			}
 			if got.status != http.StatusNotFound || got.body != "404 not found" {
 				t.Errorf("GET /missing with the new version = %d %q, want the plain 404", got.status, got.body)
+			}
+
+			addr = startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("beside/404.html")})
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "page beside" {
+				t.Errorf("GET /missing with the page beside = %d %q, want 404 with that page", got.status, got.body)
 			}
 		})
 	}
