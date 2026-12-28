@@ -81,6 +81,24 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 	}
 }
 
+func TestMarkdownIsShownOnTheChosenSideOfTheFiles(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		dir := newSite(t, map[string]string{"folder/README.md": "Welcome *visitor*.\n", "folder/notes.txt": "notes"})
+		addr := startSite(t, &Server{Path: dir, MarkdownBeforeDir: before})
+
+		got := get(t, addr, "/folder/")
+		page := strings.Index(got.body, "Welcome <em>visitor</em>.")
+		files := strings.Index(got.body, `href="/folder/notes.txt"`)
+		if got.status != http.StatusOK || page < 0 || files < 0 {
+			t.Errorf("GET /folder/ with the page before the files %v = %d %q, want 200 with the page and the files", before, got.status, got.body)
+			continue
+		}
+		if (page < files) != before {
+			t.Errorf("GET /folder/ shows the page before the files = %v, want %v", page < files, before)
+		}
+	}
+}
+
 func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
 	tests := []struct {
 		name    string
