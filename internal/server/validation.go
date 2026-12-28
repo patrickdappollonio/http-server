@@ -226,15 +226,13 @@ func (s *Server) notFoundPageProblem(err error) string {
 // folder of the process it is taken from, if any.
 func (s *Server) validateServedFolder() error {
 	served, err := fullPath(s.Path)
-	links, root := linkTargets{}, ""
+	root, release := "", noopRelease
 	if err == nil {
-		root, err = evalLinks(links, served)
+		root, _, release, err = evalSetting(nil, served, true)
 	}
+	defer release()
 	var folder *os.File
 	if err == nil {
-		if links.anyIn(root) {
-			ledFromInside.Store(served, nil)
-		}
 		folder, err = os.Open(root)
 	}
 	if err == nil {

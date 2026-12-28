@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -78,46 +79,52 @@ func localName(urlPath string) (string, bool) {
 }
 
 // resolvePublic returns the served folder and the path inside it that name
-// leads to, both free of links. It fails with errImpossible, or with errNotPublic
-// for what is outside, hidden, or behind a link that can't be followed.
-func (s *Server) resolvePublic(name string) (string, string, error) {
+// leads to, both free of links, along with a release function that must be
+// called once the returned paths are no longer used.
+func (s *Server) resolvePublic(name string) (string, string, func(), error) {
 	served, err := fullPath(s.Path)
 	if err != nil {
-		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, boundary, err := evalSetting(nil, served, keepForFolder(served))
+	root, boundary, release, err := evalSetting(nil, served, true)
 	if err != nil {
+		release()
 		if errors.Is(err, errOtherRoot) {
-			return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
+			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
 		}
-		return "", "", err
+		return "", "", noopRelease, err
 	}
 
 	links := linkTargets{}
-	location, _, err := evalLinksFrom(links, root, boundary, name, keepNone)
+	location, _, err := evalLinksFrom(links, root, boundary, name, nil)
 	if err != nil {
 		if errors.Is(err, errOtherRoot) {
-			return "", "", fmt.Errorf("%w: %w", errOutside, err)
+			release()
+			return "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
 		}
 		if errors.Is(err, errLoop) {
-			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
+			release()
+			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", "", err
+			release()
+			return "", "", noopRelease, err
 		}
 		if isImpossible(name, err) {
-			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
+			release()
+			return "", "", noopRelease, fmt.Errorf("%w: %w", errImpossible, err)
 		}
 
 		// Visitors must not learn what a link leads to, so this is a refusal too.
 		if links.followed() {
+			release()
 			if failed, ok := errors.AsType[*fs.PathError](err); ok {
 				if _, inside := fileInPath(root, failed.Path); !inside {
-					return "", "", fmt.Errorf("%w: %w", errOutside, err)
+					return "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
 				}
 			}
-			return "", "", fmt.Errorf("%w: %w", errNotPublic, err)
+			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
 		}
 
 		// The error can be about where a link leads that came after the look at
@@ -127,14 +134,16 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 
 	inside, err := filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
-		return "", "", errOutside
+		release()
+		return "", "", noopRelease, errOutside
 	}
 
 	if s.hasFiltered(inside) {
-		return "", "", errPrivate
+		release()
+		return "", "", noopRelease, errPrivate
 	}
 
-	return root, inside, nil
+	return root, inside, release, nil
 }
 
 // hasFiltered returns true if a segment of a local path is hidden from visitors.
@@ -148,11 +157,12 @@ func (s *Server) hasFiltered(location string) bool {
 //nolint:ireturn // returns whatever type the caller's function makes
 func usePublic[T any](s *Server, name string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
 	return lookAgain(isMissing, func() (T, error) {
-		served, inside, err := s.resolvePublic(name)
+		served, inside, release, err := s.resolvePublic(name)
 		if err != nil {
 			var zero T
 			return zero, err
 		}
+		defer release()
 
 		result, err := useInside(served, inside, fn)
 		if inside != name && errors.Is(err, fs.ErrPermission) {
@@ -421,48 +431,53 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 // folder and a path inside it, or no folder and the path of a file outside. It
 // fails with errNotPublic if the page can't be shown to visitors.
 func (s *Server) resolveNotFoundPage() (string, string, error) {
-	return s.findNotFoundPage(true)
+	served, location, release, err := s.findNotFoundPage(true)
+	release()
+	return served, location, err
 }
 
 // findNotFoundPage is resolveNotFoundPage. Without byMounts, it doesn't look at
 // the mounts for a page that no link leads to: startup did, for shownBefore.
-func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
+func (s *Server) findNotFoundPage(byMounts bool) (string, string, func(), error) {
 	served, err := fullPath(s.Path)
 	if err != nil {
-		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 	page, err := filepath.Abs(s.CustomNotFoundPage)
 	if err != nil {
-		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
+		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
 	}
 
-	// Requests keep no link on the way to the page: visitors' files can hold it.
-	keep := keepKnown
-	if byMounts {
-		keep = keepAll
-	}
 	links := linkTargets{}
-	location, _, err := evalSetting(links, page, keep)
+	location, _, releasePage, err := evalSetting(links, page, byMounts)
 	if err != nil {
-		return "", "", err
+		releasePage()
+		return "", "", noopRelease, err
 	}
 
 	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
-		return "", "", errPrivate
+		releasePage()
+		return "", "", noopRelease, errPrivate
 	}
 	if err := s.checkPublicFile(os.Lstat(location)); err != nil {
-		return "", "", err
+		releasePage()
+		return "", "", noopRelease, err
 	}
 
 	// The copy keeps the links that lead to the served folder alone out of
 	// those on the way to the page.
-	root, _, err := evalSetting(maps.Clone(links), served, keepForFolder(served))
+	root, _, releaseRoot, err := evalSetting(maps.Clone(links), served, true)
+	release := func() {
+		releaseRoot()
+		releasePage()
+	}
 	var folder os.FileInfo
 	if err == nil {
 		folder, err = os.Stat(root)
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
+		release()
+		return "", "", noopRelease, fmt.Errorf("%w: %w", errServedFolder, err)
 	}
 
 	// A page that visitors could ask for is opened the way their files are. Any
@@ -472,7 +487,7 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 	at, isInside, unsure := shown.pathOf(filepath.Dir(location))
 	inside := filepath.Join(at, filepath.Base(location))
 	if isInside && !s.hasFiltered(inside) {
-		return root, inside, nil
+		return root, inside, release, nil
 	}
 	for link, target := range links {
 		if target == "" {
@@ -480,21 +495,24 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 		}
 		switch _, held, err := shown.pathOf(filepath.Dir(link)); {
 		case held && isInside:
-			return "", "", errPrivate
+			release()
+			return "", "", noopRelease, errPrivate
 		case held:
-			return "", "", errOutside
+			release()
+			return "", "", noopRelease, errOutside
 		case err != nil:
 			unsure = err
 		}
 	}
 
 	if linked && unsure != nil {
-		return "", "", unsure
+		release()
+		return "", "", noopRelease, unsure
 	}
 	if isInside {
-		return root, inside, nil
+		return root, inside, release, nil
 	}
-	return "", location, nil
+	return "", location, release, nil
 }
 
 // shownFolders tells which folders visitors are shown: those in the served
@@ -718,10 +736,12 @@ func findOnDevice(mounts map[string]mounted, location string) (onDevice, string,
 func (s *Server) openNotFoundPage() (*os.File, error) {
 	always := func(error) bool { return true }
 	return lookAgain(always, func() (*os.File, error) {
-		served, location, err := s.findNotFoundPage(false)
+		served, location, release, err := s.findNotFoundPage(false)
 		if err != nil {
 			return nil, err
 		}
+		defer release()
+
 		if served != "" {
 			return useInside(served, location, s.openFileIn)
 		}
@@ -911,7 +931,7 @@ func isLink(info os.FileInfo) bool {
 // readLink returns the text of the link at location, in folder, or an empty one
 // and the path to go on from if there is no link there, or none whose text says
 // where it leads (with elsewhere true).
-func readLink(folder, location string, keep keeping) (string, string, bool, error) {
+func readLink(folder, location string, lookup *pinLookup) (string, string, bool, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
 		return "", "", false, err //nolint:wrapcheck // the error already names the path
@@ -940,15 +960,21 @@ func readLink(folder, location string, keep keeping) (string, string, bool, erro
 		return target, location, false, nil
 	}
 	through := location
-	if _, known := keptLinks.Load(location); keep == keepAll && filepath.IsAbs(target) || keep == keepKnown && known {
-		kept, err := keepLink(folder, location)
-		if err != nil {
-			return "", "", false, err
-		}
-		through = kept.through
+	if pin, ok := lookup.existing(location); ok {
+		through = pin.through
 		if target, err = os.Readlink(through); err != nil {
 			return "", "", false, err //nolint:wrapcheck // the error already names the path
 		}
+	} else if lookup != nil && lookup.pinNew && filepath.IsAbs(target) {
+		pin, readTarget, err := openPinnedLink(folder, location)
+		if err != nil {
+			return "", "", false, err
+		}
+		lookup.addOwned(location, pin)
+		if pin.elsewhere {
+			return "", pin.through, true, nil
+		}
+		return readTarget, location, false, nil
 	}
 	if readsAsElsewhere(folder, through, target) {
 		return "", through, true, nil
@@ -962,66 +988,206 @@ func hasProc() bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// keptLink is the folder that has a link of /proc to a folder of a process,
-// kept open, and the path of the link through it.
-type keptLink struct {
-	folder  *os.File
-	through string
+func noopRelease() {}
 
-	// The link led elsewhere than it reads, and is not read again.
+// pinnedLink holds an O_PATH descriptor on the /proc folder of a process link
+// so the link stays bound to that process after it ends.
+type pinnedLink struct {
+	folder    *os.File
+	through   string
 	elsewhere bool
+	refs      atomic.Int64
 }
 
-// keptLinks has a keptLink by the path of a link to a folder of a process, for
-// what settings name. Through it the link is gone for good once that process
-// ends, while its path leads to the next process with that number.
-var keptLinks sync.Map
-
-// keeping says which links of a path are looked up in keptLinks.
-type keeping int
-
-const (
-	keepNone  keeping = iota // For the paths of visitors.
-	keepKnown                // Those that are there already.
-	keepAll                  // All, and those that are missing are added.
-)
-
-// ledFromInside has the paths of served folders that went through a link in the
-// folder itself at startup. Visitors' files hold that link.
-var ledFromInside sync.Map
-
-// keepForFolder returns what a request keeps on the way to a served folder.
-func keepForFolder(served string) keeping {
-	if _, ok := ledFromInside.Load(served); ok {
-		return keepKnown
-	}
-	return keepAll
+func (p *pinnedLink) retain() *pinnedLink {
+	p.refs.Add(1)
+	return p
 }
 
-// keepLink returns the keptLink for the link at location, in folder, and opens
-// folder to make it if there is none.
-func keepLink(folder, location string) (keptLink, error) {
-	if kept, ok := keptLinks.Load(location); ok {
-		return kept.(keptLink), nil //nolint:forcetypeassert // keptLinks has nothing else
+func (p *pinnedLink) release() {
+	if p != nil && p.refs.Add(-1) == 0 {
+		p.folder.Close()
+	}
+}
+
+type procSnapshot struct {
+	links map[string]*pinnedLink
+	refs  atomic.Int64
+}
+
+func (s *procSnapshot) release() {
+	if s == nil || s.refs.Add(-1) != 0 {
+		return
+	}
+	for _, link := range s.links {
+		link.release()
+	}
+}
+
+type procSlot struct {
+	mu      sync.Mutex
+	current *procSnapshot
+}
+
+func (s *procSlot) borrow() *procSnapshot {
+	s.mu.Lock()
+	snap := s.current
+	if snap != nil {
+		snap.refs.Add(1)
+	}
+	s.mu.Unlock()
+	return snap
+}
+
+func (s *procSlot) replace(expected *procSnapshot, links map[string]*pinnedLink) {
+	var next *procSnapshot
+	if len(links) > 0 {
+		copied := make(map[string]*pinnedLink, len(links))
+		for k, v := range links {
+			copied[k] = v.retain()
+		}
+		next = &procSnapshot{links: copied}
+		next.refs.Store(1)
 	}
 
+	s.mu.Lock()
+	if s.current != expected {
+		s.mu.Unlock()
+		next.release()
+		return
+	}
+	old := s.current
+	s.current = next
+	s.mu.Unlock()
+	old.release()
+}
+
+// procPins stores the active /proc link snapshot per setting path and closes
+// replaced descriptors once in-flight lookups finish.
+type procPins struct {
+	slots sync.Map
+}
+
+var keptLinks procPins
+
+func (p *procPins) slot(key string) *procSlot {
+	if raw, ok := p.slots.Load(key); ok {
+		return raw.(*procSlot) //nolint:forcetypeassert // slots stores only *procSlot
+	}
+	fresh := &procSlot{}
+	actual, _ := p.slots.LoadOrStore(key, fresh)
+	return actual.(*procSlot) //nolint:forcetypeassert // slots stores only *procSlot
+}
+
+func (p *procPins) borrow(key string) *procSnapshot {
+	if raw, ok := p.slots.Load(key); ok {
+		return raw.(*procSlot).borrow() //nolint:forcetypeassert // slots stores only *procSlot
+	}
+	return nil
+}
+
+func (p *procPins) Clear() {
+	p.slots.Range(func(_, raw any) bool {
+		slot := raw.(*procSlot) //nolint:forcetypeassert // slots stores only *procSlot
+		slot.mu.Lock()
+		old := slot.current
+		slot.current = nil
+		slot.mu.Unlock()
+		old.release()
+		return true
+	})
+}
+
+type pinLookup struct {
+	key       string
+	pinNew    bool
+	snap      *procSnapshot
+	reusedKey string
+	used      map[string]*pinnedLink
+	owned     []*pinnedLink
+}
+
+func (l *pinLookup) existing(location string) (*pinnedLink, bool) {
+	if l == nil || l.snap == nil {
+		return nil, false
+	}
+	pin, ok := l.snap.links[location]
+	return pin, ok
+}
+
+func (l *pinLookup) record(location string, pin *pinnedLink) {
+	if l.used != nil {
+		l.used[location] = pin
+		return
+	}
+	if l.reusedKey == "" || l.reusedKey == location {
+		l.reusedKey = location
+		return
+	}
+	l.used = map[string]*pinnedLink{
+		l.reusedKey: l.snap.links[l.reusedKey],
+		location:    pin,
+	}
+}
+
+func (l *pinLookup) addOwned(location string, pin *pinnedLink) {
+	l.owned = append(l.owned, pin)
+	if l.used == nil {
+		l.used = map[string]*pinnedLink{}
+		if l.reusedKey != "" {
+			l.used[l.reusedKey] = l.snap.links[l.reusedKey]
+		}
+	}
+	l.used[location] = pin
+}
+
+func (l *pinLookup) finish(err error) {
+	if err != nil || !l.pinNew {
+		return
+	}
+	if l.snap == nil && len(l.owned) == 0 {
+		return
+	}
+	if l.snap != nil && len(l.owned) == 0 {
+		if len(l.snap.links) == 1 && l.reusedKey != "" && l.used == nil {
+			return
+		}
+		if len(l.used) == len(l.snap.links) {
+			return
+		}
+	}
+	next := l.used
+	if next == nil && l.reusedKey != "" {
+		next = map[string]*pinnedLink{l.reusedKey: l.snap.links[l.reusedKey]}
+	}
+	keptLinks.slot(l.key).replace(l.snap, next)
+}
+
+func (l *pinLookup) release() {
+	l.snap.release()
+	for _, pin := range l.owned {
+		pin.release()
+	}
+}
+
+func openPinnedLink(folder, location string) (*pinnedLink, string, error) {
 	held, err := os.OpenFile(folder, oPath, 0) //nolint:gosec // only refers to the folder; files are opened through os.Root
 	if err != nil {
-		return keptLink{}, err //nolint:wrapcheck // the error already names the path
+		return nil, "", err //nolint:wrapcheck // the error already names the path
 	}
-	link := keptLink{folder: held, through: filepath.Join(pathOf(held), filepath.Base(location))}
-	target, err := os.Readlink(link.through)
+	through := filepath.Join(pathOf(held), filepath.Base(location))
+	target, err := os.Readlink(through)
 	if err != nil {
 		held.Close()
-		return keptLink{}, err //nolint:wrapcheck // the error already names the path
+		return nil, "", err //nolint:wrapcheck // the error already names the path
 	}
-	link.elsewhere = readsAsElsewhere(folder, link.through, target)
-
-	kept, loaded := keptLinks.LoadOrStore(location, link)
-	if loaded {
-		held.Close()
+	pin := &pinnedLink{
+		folder:    held,
+		through:   through,
+		elsewhere: readsAsElsewhere(folder, through, target),
 	}
-	return kept.(keptLink), nil //nolint:forcetypeassert // keptLinks has nothing else
+	pin.refs.Store(1)
+	return pin, target, nil
 }
 
 // readsAsElsewhere returns true unless link, in folder, is seen to lead where
@@ -1089,16 +1255,6 @@ func (l linkTargets) followed() bool {
 	return false
 }
 
-// anyIn returns true if a path resolved with l went through a link in folder.
-func (l linkTargets) anyIn(folder string) bool {
-	for link, target := range l {
-		if _, inside := localPath(folder, filepath.Dir(link)); inside && target != "" {
-			return true
-		}
-	}
-	return false
-}
-
 // fullPath returns an absolute path for location without collapsing "..",
 // preserving steps back past another process's root for link resolution.
 func fullPath(location string) (string, error) {
@@ -1116,23 +1272,34 @@ func fullPath(location string) (string, error) {
 }
 
 // evalLinks resolves every link in the absolute path that a setting names, also
-// Windows directory junctions, and keeps those to a folder of a process. It
-// reads each link once, and remembers it if links is not nil.
+// Windows directory junctions, and pins any /proc folder links it encounters.
 func evalLinks(links linkTargets, location string) (string, error) {
-	resolved, _, err := evalSetting(links, location, keepAll)
+	resolved, _, release, err := evalSetting(links, location, true)
+	release()
 	return resolved, err
 }
 
-// evalSetting is evalLinks with a choice of the links to keep. It also returns
-// the boundary of another process's root, if the path entered one.
-func evalSetting(links linkTargets, location string, keep keeping) (string, string, error) {
+// evalSetting resolves location and returns the resolved path, any other-process
+// root boundary it entered, and a release function for pinned /proc descriptors.
+func evalSetting(links linkTargets, location string, pinNew bool) (string, string, func(), error) {
+	lookup := &pinLookup{
+		key:    location,
+		pinNew: pinNew,
+		snap:   keptLinks.borrow(location),
+	}
 	volume := filepath.VolumeName(location)
-	return evalLinksFrom(links, volume+string(filepath.Separator), "", location[len(volume):], keep)
+	resolved, boundary, err := evalLinksFrom(links, volume+string(filepath.Separator), "", location[len(volume):], lookup)
+	lookup.finish(err)
+	if err != nil {
+		lookup.release()
+		return "", "", noopRelease, err
+	}
+	return resolved, boundary, lookup.release, nil
 }
 
-// evalLinksFrom is evalSetting for name inside folder, a path free of links.
-// When boundary is non-empty, full-path links and ".." past boundary are refused.
-func evalLinksFrom(links linkTargets, folder, boundary, name string, keep keeping) (string, string, error) {
+// evalLinksFrom resolves name inside folder, a path free of links. When boundary
+// is non-empty, full-path links and ".." past boundary are refused.
+func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pinLookup) (string, string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
@@ -1160,17 +1327,20 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, keep keepin
 		}
 
 		next := filepath.Join(resolved, segment)
-		if kept, ok := keptLinks.Load(next); ok && keep != keepNone && kept.(keptLink).elsewhere { //nolint:forcetypeassert // keptLinks has nothing else
-			resolved = kept.(keptLink).through //nolint:forcetypeassert // keptLinks has nothing else
-			boundary = resolved
-			continue
+		if pin, ok := lookup.existing(next); ok {
+			lookup.record(next, pin)
+			if pin.elsewhere {
+				resolved = pin.through
+				boundary = resolved
+				continue
+			}
 		}
 
 		target, known := links[next]
 		var elsewhere bool
 		if !known {
 			var err error
-			if target, next, elsewhere, err = readLink(resolved, next, keep); err != nil {
+			if target, next, elsewhere, err = readLink(resolved, next, lookup); err != nil {
 				return "", "", err
 			}
 			if links != nil {

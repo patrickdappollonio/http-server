@@ -47,16 +47,17 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 	}
 
 	result, err := lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (loadedContent, error) {
-		root, boundary, err := evalSetting(nil, served, keepForFolder(served))
+		root, boundary, release, err := evalSetting(nil, served, true)
 		if err != nil {
 			return loadedContent{}, err
 		}
+		defer release()
 
-		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, keepNone)
+		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Having no rules is fine, unlike a folder that is gone by now.
-			_, err = os.Stat(root)
-			return loadedContent{}, err
+			_, statErr := os.Stat(root)
+			return loadedContent{}, statErr //nolint:wrapcheck // withPath sets the path on return
 		}
 		if err != nil {
 			return loadedContent{}, err
@@ -76,8 +77,8 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 
 		res, err := useInside(dir, base, readLoadedRegularFile)
 		if errors.Is(err, fs.ErrNotExist) {
-			_, err = os.Stat(root)
-			return loadedContent{}, err
+			_, statErr := os.Stat(root)
+			return loadedContent{}, statErr //nolint:wrapcheck // withPath sets the path on return
 		}
 		return res, err
 	})
