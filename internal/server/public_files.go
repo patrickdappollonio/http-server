@@ -174,6 +174,9 @@ func useInside[T any](served, inside string, fn func(folder *os.Root, base strin
 		location += asFolder
 	}
 	folder, err := os.OpenRoot(location)
+	if errors.Is(err, syscall.ENOTDIR) {
+		return zero, errReplaced
+	}
 	if err != nil {
 		return zero, withPath(err, served)
 	}
@@ -552,12 +555,16 @@ func readLink(folder, location string) (string, error) {
 
 	target, err := os.Readlink(location)
 	if err != nil {
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return "", err //nolint:wrapcheck // the error already names the path
+		if info.Mode()&fs.ModeSymlink == 0 {
+			// Windows also reports files that are not links as irregular.
+			return "", nil
 		}
 
-		// Windows also reports files that are not links as irregular.
-		return "", nil
+		// The system says so for what is not a link, which it was a moment ago.
+		if errors.Is(err, syscall.EINVAL) {
+			return "", errReplaced
+		}
+		return "", err //nolint:wrapcheck // the error already names the path
 	}
 
 	if readsAsElsewhere(folder, location, info, target) {
