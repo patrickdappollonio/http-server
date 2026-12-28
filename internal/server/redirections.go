@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"syscall"
 
 	"github.com/patrickdappollonio/http-server/internal/redirects"
 )
@@ -151,6 +152,9 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 	b, loaded, err := s.readRedirectionsFile()
 	if errors.Is(err, errIrregular) {
 		return fmt.Errorf("redirections file %s is not a regular file", s.shownRedirectionsFile())
+	}
+	if errors.Is(err, errLoop) {
+		return fmt.Errorf("unable to read redirections file at %s: %w", s.shownRedirectionsFile(), syscall.ELOOP)
 	}
 	if err != nil {
 		// The cause repeats the path

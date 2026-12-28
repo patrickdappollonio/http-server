@@ -1436,7 +1436,7 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pin
 
 		segments++
 		if segments > maxSegments {
-			return "", "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+			return "", "", &fs.PathError{Op: "resolve", Path: location, Err: errLoop}
 		}
 
 		if segment == ".." {
@@ -1481,7 +1481,7 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pin
 
 		followed++
 		if followed > maxLinks {
-			return "", "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+			return "", "", &fs.PathError{Op: "resolve", Path: location, Err: errLoop}
 		}
 
 		target := filepath.FromSlash(entry.target)
