@@ -236,6 +236,13 @@ var limitedPages = []limitedPage{
 		reason: "more than 10000 lines",
 	},
 	{
+		name:   "references to footnotes",
+		within: "[^a]: The note.\n\n" + strings.Repeat("[^a]", 10_000),
+		page:   `<li id="fn:1">`,
+		over:   "[^a]: The note.\n\n" + strings.Repeat("[^a]", 10_001),
+		reason: "10000 references to footnotes",
+	},
+	{
 		name:   "nested quotes",
 		within: strings.Repeat("> ", 40) + "deep",
 		page:   strings.Repeat("<blockquote>\n", 40) + "<p>deep</p>",
