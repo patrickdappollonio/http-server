@@ -187,6 +187,7 @@ func TestMarkdownHTMLAndScriptAddressesAreLeftOut(t *testing.T) {
 // limitedPage has the two sides of a limit for turning Markdown into a page.
 type limitedPage struct {
 	name   string
+	size   string // the largest file to render, if not the default
 	within string // content that still becomes a page
 	page   string // part of that page
 	over   string // content that does not
@@ -267,22 +268,19 @@ var limitedPages = []limitedPage{
 }
 
 func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
-	pages := map[string][2]string{
-		"many callouts, one after the other": {strings.Repeat("> [!NOTE]\n> Text.\n\n", 200), "<p>Text.</p>"},
-		"many quotes, one after the other":   {strings.Repeat("> Text.\n\n", 200), "<p>Text.</p>"},
-		"a long list":                        {strings.Repeat("- Text.\n", 2000), "<li>Text.</li>"},
-	}
-	for _, tt := range limitedPages {
-		pages[tt.name] = [2]string{tt.within, tt.page}
-	}
+	tests := append(slices.Clone(limitedPages),
+		limitedPage{name: "many callouts, one after the other", within: strings.Repeat("> [!NOTE]\n> Text.\n\n", 200), page: "<p>Text.</p>"},
+		limitedPage{name: "many quotes, one after the other", within: strings.Repeat("> Text.\n\n", 200), page: "<p>Text.</p>"},
+		limitedPage{name: "a long list", within: strings.Repeat("- Text.\n", 2000), page: "<li>Text.</li>"},
+	)
 
-	for name, page := range pages {
-		t.Run(name, func(t *testing.T) {
-			files := map[string]string{"folder/README.md": page[0]}
-			addr := startSite(t, &Server{Path: newSite(t, files)})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{"folder/README.md": tt.within}
+			addr := startSite(t, &Server{Path: newSite(t, files), MarkdownMaxSize: tt.size})
 
 			for _, target := range []string{"/folder/", "/folder/README.md"} {
-				if got := get(t, addr, target); got.status != http.StatusOK || !strings.Contains(got.body, page[1]) {
+				if got := get(t, addr, target); got.status != http.StatusOK || !strings.Contains(got.body, tt.page) {
 					t.Errorf("GET %s = %d with %d bytes, want 200 with the page rendered", target, got.status, len(got.body))
 				}
 			}
@@ -291,18 +289,27 @@ func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
 }
 
 func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
-	// Drawing these images takes far longer than the limit and leaves little in the page
-	tests := append(slices.Clone(limitedPages), limitedPage{
-		name:   "time",
-		over:   "[a]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" + strings.Repeat("![a]", 15_000),
-		reason: "longer than 3s",
-	})
+	tests := append(slices.Clone(limitedPages),
+		// Drawing these images takes far longer than the limit and leaves little in the page
+		limitedPage{
+			name:   "time",
+			over:   "[a]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" + strings.Repeat("![a]", 15_000),
+			reason: "longer than 3s",
+		},
+		// Each mark that could end an emphasis is compared with all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis that never match",
+			size:   "256K",
+			over:   strings.Repeat("*a_ ", 64<<10),
+			reason: "longer than 3s",
+		},
+	)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var logged serverLog
 			files := map[string]string{"folder/README.md": tt.over, "folder/notes.txt": "notes"}
-			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged})
+			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
 
 			got := get(t, addr, "/folder/README.md")
 			if got.status != http.StatusOK || got.body != tt.over {
