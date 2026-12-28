@@ -1046,13 +1046,14 @@ func startsLine(lines []string, n *yaml.Node) bool {
 
 // settingAtStart returns the known setting that text begins with, in any letter case and
 // with "_" for "-", when a space, a tab, "=", ":" or nothing follows it, and whether ":" does.
-func settingAtStart(text string, known []string) (name string, colon bool) {
+func settingAtStart(text string, known []string) (string, bool) {
+	colon := false
 	if i := strings.IndexAny(text, " \t=:"); i >= 0 {
 		colon = text[i] == ':'
 		text = text[:i]
 	}
 
-	name = strings.ReplaceAll(strings.ToLower(text), "_", "-")
+	name := strings.ReplaceAll(strings.ToLower(text), "_", "-")
 	if slices.Contains(known, name) {
 		return name, colon
 	}
