@@ -1552,16 +1552,15 @@ func TestCustomNotFoundPageOutsideAServedFolderGivenByALinkInIt(t *testing.T) {
 	}
 }
 
-// A deploy takes the served folder away for a moment. Without it nobody can
-// tell whether a link on the way to the page is one that visitors' files hold.
+// A deploy takes the served folder away for a moment. Visitors then get the
+// plain 404 for every address, and the page again once the folder is back.
 func TestCustomNotFoundPageWhileTheServedFolderIsMissing(t *testing.T) {
 	tests := []struct {
 		name string
 		page string
-		want string
 	}{
-		{name: "a page outside is sent", page: "404.html", want: "custom page"},
-		{name: "a page behind a link is not", page: "pages/404.html", want: "404 not found"},
+		{name: "a page outside", page: "404.html"},
+		{name: "a page behind a link to the served folder", page: "pages/404.html"},
 	}
 
 	for _, tt := range tests {
@@ -1572,29 +1571,33 @@ func TestCustomNotFoundPageWhileTheServedFolderIsMissing(t *testing.T) {
 				"v1/page.txt": "page",
 				"v1/404.html": "custom page",
 				"404.html":    "custom page",
-				"private.txt": outsideContent,
 			})
 			link(t, "v1", parent, "pages")
 			addr := startSite(t, &Server{Path: at("v1"), CustomNotFoundPage: at(tt.page)})
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			wantPage := func(when, want string) {
+				t.Helper()
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != want {
+					t.Errorf("GET /missing %s = %d %q, want 404 with %q", when, got.status, got.body, want)
+				}
 			}
+			wantPage("at first", "custom page")
 
-			// What was the served folder now has a link to a private file.
-			if err := os.Remove(at("v1/404.html")); err != nil {
-				t.Fatal(err)
-			}
-			link(t, "../private.txt", parent, "v1/404.html")
+			// The link still leads to the page, in what was the served folder.
 			if err := os.Rename(at("v1"), at("v2")); err != nil {
 				t.Fatal(err)
 			}
 			relink(t, "v2", parent, "pages")
-
-			for _, target := range []string{"/missing", "/page.txt"} {
-				if got := get(t, addr, target); got.status != http.StatusNotFound || got.body != tt.want {
-					t.Errorf("GET %s = %d %q, want 404 with %q", target, got.status, got.body, tt.want)
-				}
+			wantPage("without the served folder", "404 not found")
+			if got := get(t, addr, "/page.txt"); got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /page.txt without the served folder = %d %q, want the plain 404", got.status, got.body)
 			}
+
+			if err := os.Rename(at("v2"), at("v1")); err != nil {
+				t.Fatal(err)
+			}
+			relink(t, "v1", parent, "pages")
+			wantPage("with the served folder back", "custom page")
+			wantBody(t, addr, "/page.txt", "page")
 		})
 	}
 }
