@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -2570,6 +2571,41 @@ func TestEverySettingIsMarkedSensitiveOrHarmless(t *testing.T) {
 	// Startup errors show harmless values, so only files and folders are
 	if want := []string{"custom-404", "custom-css-file", "path"}; !slices.Equal(harmless, want) {
 		t.Errorf("the harmless settings are %q, want %q", harmless, want)
+	}
+}
+
+// fakeFileInfo describes a file of a kind that a test can't create.
+type fakeFileInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+}
+
+func (f fakeFileInfo) Mode() fs.FileMode { return f.mode }
+
+// Go reports files that a cloud sync program manages on Windows as irregular.
+// Only the FileInfo of such a file can be made here.
+func TestSettingsAreReadOnlyFromFilesWithContents(t *testing.T) {
+	tests := []struct {
+		name string
+		mode fs.FileMode
+		want bool
+	}{
+		{"a regular file", 0o644, true},
+		{"a cloud file on Windows", fs.ModeIrregular | 0o666, true},
+		{"a folder", fs.ModeDir | 0o755, false},
+		{"a cloud folder on Windows", fs.ModeDir | fs.ModeIrregular | 0o777, false},
+		{"a pipe", fs.ModeNamedPipe | 0o644, false},
+		{"a socket", fs.ModeSocket | 0o644, false},
+		{"a device", fs.ModeDevice | 0o644, false},
+		{"a terminal", fs.ModeDevice | fs.ModeCharDevice | 0o644, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasContents(fakeFileInfo{mode: tt.mode}); got != tt.want {
+				t.Errorf("hasContents(mode %v) = %v, want %v", tt.mode, got, tt.want)
+			}
+		})
 	}
 }
 
