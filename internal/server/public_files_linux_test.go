@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -530,6 +531,59 @@ func TestFolderOfAContainerThatEndsIsNotTakenFromThisOne(t *testing.T) {
 	}
 }
 
+// The system gives the number of a process that ended to a new one, here a
+// process that has the root folder of the server: the path of the served
+// folder and of the page then leads to the server's own folder of that name.
+func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
+	// Processes that are numbered on their own get a number again soon.
+	if !inOwnMounts(t, "--pid", "--fork", "--mount-proc") {
+		return
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "this container", "404.html": "our page"})
+	container := t.TempDir()
+	writeFiles(t, filepath.Join(container, served), map[string]string{"page.txt": "that container", "404.html": "their page"})
+	pid, stop := otherRoot(t, container)
+	theirs := fmt.Sprintf("/proc/%d/root%s", pid, served)
+	addr := startSite(t, &Server{Path: theirs, CustomNotFoundPage: filepath.Join(theirs, "404.html")})
+
+	wantBody(t, addr, "/page.txt", "that container")
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "their page" {
+		t.Fatalf("GET /missing = %d %q, want 404 with the page of that container", got.status, got.body)
+	}
+
+	wantGone := func(when string) {
+		t.Helper()
+		if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "this container") {
+			t.Errorf("GET /page.txt %s = %d %q, want a 404 or an error", when, got.status, got.body)
+		}
+		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+			t.Errorf("GET /missing %s = %d %q, want the plain 404", when, got.status, got.body)
+		}
+	}
+	stop()
+	wantGone("after that container ended")
+
+	for range 50 {
+		if err := os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0o644); err != nil {
+			t.Skipf("the number of the next process can't be chosen here: %v", err)
+		}
+		next := exec.CommandContext(t.Context(), "sleep", "60")
+		if err := next.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			next.Process.Kill()
+			next.Wait()
+		})
+		if next.Process.Pid == pid {
+			wantGone("after another process got its number")
+			return
+		}
+	}
+	t.Skipf("no new process got the number %d", pid)
+}
+
 // A mount or, where letter case makes no difference, another spelling gives the
 // served folder a second path without any link.
 func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.T) {
@@ -563,8 +617,9 @@ func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.
 
 // inOwnMounts runs the test that calls it once more, in a process with mounts
 // of its own where it can mount folders, and reports there that it is so. In
-// the first process it passes the outcome on, and the caller returns.
-func inOwnMounts(t *testing.T) bool {
+// the first process it passes the outcome on, and the caller returns. The
+// process also gets what more gives the unshare program.
+func inOwnMounts(t *testing.T, more ...string) bool {
 	t.Helper()
 
 	const marker = "HTTP_SERVER_TEST_IN_OWN_MOUNTS"
@@ -572,7 +627,7 @@ func inOwnMounts(t *testing.T) bool {
 		return true
 	}
 
-	unshare := []string{"unshare", "--user", "--map-root-user", "--mount"}
+	unshare := append([]string{"unshare", "--user", "--map-root-user", "--mount"}, more...)
 	if out, err := exec.CommandContext(t.Context(), unshare[0], append(unshare[1:], "mount", "-t", "tmpfs", "none", t.TempDir())...).CombinedOutput(); err != nil {
 		t.Skipf("no process can mount folders here: %v: %s", err, out)
 	}
