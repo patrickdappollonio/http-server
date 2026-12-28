@@ -20,7 +20,7 @@ blood run --release -- /path/to/release/http-server /path/to/release/http-server
 The benchmark creates one temporary fixture shared by both executables and
 cleans it up afterward. It runs six samples per executable, stopping each
 server before starting the next and alternating which goes first in each pair.
-Both use the same default server settings, with logs discarded. Each workload
+Both use the same default server settings, with logs discarded. By default, each workload
 gets a persistent HTTP/1.1 connection over IPv4 loopback and eight warmup
 requests on that connection before measurement. Each request finishes before
 the next begins.
@@ -47,11 +47,49 @@ one core used by the Blood client during the timed requests in each sample.
 It includes user and system CPU time for that process. Very short runs
 can show 0% on systems with coarse process clocks.
 
-This measures end-to-end throughput at one request in flight, including the
+This measures end-to-end throughput at one request in flight per client, including the
 local TCP stack, the Blood client, and warm filesystem caching. The large
 file is above the default ETag size limit. Results can vary with CPU scheduling,
 memory bandwidth, and other local work. A high client CPU fraction indicates
 that the client can constrain the measured rates. Compare both servers using
 the same client build because client overhead affects the results. Use the release
 self-comparison and sample ranges to gauge run-to-run spread when interpreting
-differences in warm, sequential requests.
+differences between runs.
+
+## Concurrent clients and Linux server metrics
+
+To compare eight persistent clients on Linux, run this from `tests/benchmark`
+after the setup above. Run again without `--clients 8` to compare one client
+with the same total number of timed requests.
+
+```sh
+blood run --release -- /path/to/candidate /path/to/release/http-server \
+  --server-metrics --clients 8 --requests 256
+```
+
+`--clients N` accepts 1 to 16. Each client opens its own connection and
+completes all its warmups before any client starts timing. The timed count
+for each workload is split evenly, with one extra request for each of the
+first few clients when needed. Use at least as many requests as clients.
+For sustained transfers, choose enough requests for many rounds per client.
+The example transfers 2 GiB of timed large-file bodies per server per sample.
+
+Throughput uses total requests divided by wall time from the first client's
+start to the last client's final check. Percentiles pool individual request
+latencies across clients and samples. CPU measurements span the earliest
+start and latest end readings around the timed loops. Connections stay open
+until all clients finish. Client CPU can exceed 100% when using multiple cores.
+A client that waits over 30 seconds for peers to finish warmup fails the run.
+
+`--server-metrics` requires Linux and readable `/proc` entries for the spawned
+process. Pass executables directly so their PIDs identify the servers.
+
+- **Server CPU us/req** is the median across samples of server process CPU
+  time divided by timed requests, in microseconds. The Linux process CPU clock
+  (`clock_getcpuclockid` and `clock_gettime`) counts user and system time
+  across all server threads with nanosecond timestamps. It includes background
+  activity during the timed interval. Startup and warmup precede that interval.
+- **Peak RSS** is the maximum across samples of the kernel's resident memory
+  high-water mark (`VmHWM` from `/proc/PID/status`, in KiB). Each reading
+  covers startup, warmups and all workloads through the point just before
+  shutdown. Linux RSS accounting is approximate.

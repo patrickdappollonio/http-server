@@ -32,13 +32,15 @@ test "a one-byte difference fails even with matching length" {
 
 priv struct Options {
     samples: u64 = 6,
+    clients: u64 = 1,
+    server_metrics: bool = false,
     warmup: u64 = 8,
     requests: Option<u64> = .None,
     scratch: Option<str> = .None,
     paths: Vec<str> = [],
 }
 
-priv const HELP: str = "Usage: benchmark CANDIDATE REFERENCE [--samples N] [--warmup N] [--requests N] [--scratch DIR]\nCompare two http-server executables over loopback. Defaults are 6 samples per server and 8 warmup requests per workload. Use --requests to override timed counts and --scratch to choose a temporary fixture parent.\n"
+priv const HELP: str = "Usage: benchmark CANDIDATE REFERENCE [--samples N] [--warmup N] [--requests N] [--scratch DIR] [--clients N] [--server-metrics]\nCompare two http-server executables over loopback. Defaults are 6 samples per server and 8 warmup requests per workload. Use --requests to override timed counts and --scratch to choose a temporary fixture parent. Use --clients for 1 to 16 persistent connections and --server-metrics for Linux server CPU and peak RSS.\n"
 
 priv fn options(args: Vec<str>) -> Options fails { Failure } {
     let opts = Options {}
@@ -52,6 +54,7 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
             continue
         }
         if arg == "--" { positional = true; continue }
+        if arg == "--server-metrics" { opts.server_metrics = true; continue }
         let pos = arg.find("=") ?? arg.len()
         let key = arg[0..pos]
         let value = if pos < arg.len() { arg[pos + 1..arg.len()].clone() } else {
@@ -63,6 +66,7 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
         let n = std.num.parse_u64(value) ?? fail Failure { message: "expected a positive integer for $key" }
         match key {
             "--samples" => opts.samples = n,
+            "--clients" => opts.clients = n,
             "--warmup" => opts.warmup = n,
             "--requests" => opts.requests = .Some(n),
             _ => fail Failure { message: "unknown option $key" },
@@ -71,6 +75,9 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
     if opts.paths.len() != 2 { fail Failure { message: "expected candidate and reference paths" } }
     if opts.samples < 2 || opts.warmup < 1 || (opts.requests ?? 1) < 1 {
         fail Failure { message: "use at least two samples, one warmup request and one timed request" }
+    }
+    if opts.clients < 1 || opts.clients > 16 || opts.clients > (opts.requests ?? opts.clients) {
+        fail Failure { message: "use 1 to 16 clients and at least one timed request per client" }
     }
     opts
 }
@@ -114,6 +121,8 @@ priv fn workloads(root: str, count: Option<u64>) -> Vec<Workload> needs { std.sy
 }
 
 priv shareable extern service CpuClock {
+    @target(os: "linux")
+    fn clock_getcpuclockid(pid: i32, mut clock: i32) -> i32 = "clock_getcpuclockid"
     @target(os: "windows")
     fn process_times(handle: i64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
     @target(os: "linux", os: "macos")
@@ -132,8 +141,12 @@ priv fn cpu_time() -> u64 needs { CpuClock } fails { Failure } {
         }
         return (kernel + user) * 100
     }
-    let ts = std.os.Timespec { sec: 0, nsec: 0 }
     let clock: i32 = if std.os.target() is .Linux { 2 } else { 12 }
+    read_clock(clock)?
+}
+
+priv fn read_clock(clock: i32) -> u64 needs { CpuClock } fails { Failure } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
     if CpuClock.clock_gettime(clock, mut ts) != 0 {
         fail Failure { message: "cannot read process CPU time" }
     }
@@ -208,25 +221,118 @@ priv fn request(fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut r
 priv struct Results {
     rates: Vec<f64> = [],
     cpu: Vec<f64> = [],
+    server_cpu: Vec<f64> = [],
     latency: Vec<f64> = [],
 }
 
-priv fn measure(port: u16, work: Workload, warmup: u64, mut results: Results)
+priv fn peak_rss(status: str) -> u64 fails { Failure } {
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") && line.ends_with(" kB") {
+            return std.num.parse_u64(line[6..line.len() - 3].trim()) ?? fail Failure { message: "invalid VmHWM" }
+        }
+    }
+    fail Failure { message: "missing VmHWM in server status" }
+}
+
+priv fn server_clock(enabled: bool, pid: u64) -> Option<i32> needs { CpuClock } fails { Failure } {
+    if !enabled { return .None }
+    if std.os.target() is .Linux {
+        let clock: i32 = 0
+        if CpuClock.clock_getcpuclockid(pid.to_i32(), mut clock) == 0 { return .Some(clock) }
+        fail Failure { message: "cannot access server process CPU clock" }
+    }
+    fail Failure { message: "--server-metrics requires Linux" }
+}
+
+priv fn request_count(total: u64, clients: u64, index: u64) -> u64 {
+    total / clients + (if index < total % clients { 1 } else { 0 })
+}
+
+priv struct Timing {
+    start: u64, end: u64,
+    cpu_start: u64, cpu_end: u64,
+    server_start: u64, server_end: u64,
+    latency: Vec<f64>,
+}
+
+priv fn run_client(port: u16, work: Workload, opts: Options, clock: Option<i32>, gate: std.sync.Latch, done: std.sync.Latch, index: u64) -> Timing
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure, std.sys.IoError } {
+    errdefer gate.count_down_by(opts.clients)
+    errdefer done.count_down_by(opts.clients)
     let fd = std.sys.Net.connect(.localhost(port), .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
     defer std.sys.Net.close_quiet(move fd)
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let rx = std.bytes.Bytes.with_capacity(work.body.len() + 8192)
-    for _ in 0..warmup { let _ = request(fd, mut poller, work, mut rx)? }
+    for _ in 0..opts.warmup { let _ = request(fd, mut poller, work, mut rx)? }
+    let n = request_count(work.requests, opts.clients, index)
+    let latency: Vec<f64> = []
+    gate.count_down()
+    if !gate.wait_timeout(std.time.seconds(30)) { fail Failure { message: "client warmup timed out" } }
+    let server_start = if clock is .Some(id) { read_clock(id)? } else { 0 }
     let cpu_start = cpu_time()?
     let start = std.sys.Clock.now()
-    for _ in 0..work.requests { results.latency.push(request(fd, mut poller, work, mut rx)?) }
-    let elapsed = (std.sys.Clock.now() - start).to_f64()
-    let cpu = cpu_time()? - cpu_start
-    results.rates.push(work.requests.to_f64() * 1_000_000_000.0 / elapsed)
-    results.cpu.push(cpu.to_f64() / elapsed)
+    for _ in 0..n { latency.push(request(fd, mut poller, work, mut rx)?) }
+    let end = std.sys.Clock.now()
+    let cpu_end = cpu_time()?
+    let server_end = if clock is .Some(id) { read_clock(id)? } else { 0 }
+    done.count_down()
+    done.wait()
+    Timing { start, end, cpu_start, cpu_end, server_start, server_end, latency: move latency }
+}
+
+priv fn measure(port: u16, work: Workload, opts: Options, clock: Option<i32>, mut results: Results)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let gate = std.sync.Latch.new(opts.clients)
+    let done = std.sync.Latch.new(opts.clients)
+    let timings: Vec<Timing> = []
+    if opts.clients == 1 {
+        timings.push(run_client(port, work, opts, clock, gate, done, 0)?)
+    } else {
+        let error = ""
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Timing, Failure>>()
+            for i in 0..opts.clients {
+                tasks.push_linear(fork {
+                    run_client(port, work, opts, clock, gate, done, i) catch {
+                        std.sys.IoError { kind, .. } => fail Failure { message: kind.message() },
+                        Failure { message } => fail Failure { message },
+                    }
+                })
+            }
+            tasks.drain_with { move task =>
+                match task.join() {
+                    .Ok(t) => timings.push(move t),
+                    .Err(e) => error = e.message.clone(),
+                }
+            }
+        }
+        if !error.is_empty() { fail Failure { message: error } }
+    }
+    record_sample(move timings, work.requests, clock.is_some(), mut results)?
+}
+
+priv fn record_sample(move timings: Vec<Timing>, requests: u64, server_metrics: bool, mut results: Results) fails { Failure } {
+    let previous = results.latency.len()
+    let t = timings.pop() ?? fail Failure { message: "no client results" }
+    for b in timings {
+        t.start = std.num.min(t.start, b.start)
+        t.end = std.num.max(t.end, b.end)
+        t.cpu_start = std.num.min(t.cpu_start, b.cpu_start)
+        t.cpu_end = std.num.max(t.cpu_end, b.cpu_end)
+        t.server_start = std.num.min(t.server_start, b.server_start)
+        t.server_end = std.num.max(t.server_end, b.server_end)
+        for value in b.latency { results.latency.push(value) }
+    }
+    let elapsed = (t.end - t.start).to_f64()
+    results.rates.push(requests.to_f64() * 1_000_000_000.0 / elapsed)
+    results.cpu.push((t.cpu_end - t.cpu_start).to_f64() / elapsed)
+    if server_metrics {
+        results.server_cpu.push((t.server_end - t.server_start).to_f64() / requests.to_f64() / 1000.0)
+    }
+    for value in t.latency { results.latency.push(value) }
+    if results.latency.len() - previous != requests { fail Failure { message: "incomplete request count" } }
 }
 
 priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -263,10 +369,11 @@ priv struct Server {
     label: str,
     path: str,
     results: Vec<Results> = [],
+    peak_kib: u64 = 0,
 }
 
-priv fn sample(mut server: Server, root: str, jobs: Vec<Workload>, warmup: u64)
-    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure, std.sys.IoError } {
+priv fn sample(mut server: Server, root: str, jobs: Vec<Workload>, opts: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     let port = free_port()?
     let cmd = std.sys.command(server.path)
     cmd.args = ["-d", "site", "-p", "$port"]
@@ -279,17 +386,23 @@ priv fn sample(mut server: Server, root: str, jobs: Vec<Workload>, warmup: u64)
     defer child.abort()
     let result = try {
         ready(mut child, port)?
+        let pid = child.pid()
+        let clock = server_clock(opts.server_metrics, pid.to_u64())?
         for i in 0..jobs.len() {
             if server.results.len() == i { server.results.push(Results {}) }
             let work = jobs[i]
             let error = try {
-                measure(port, work, warmup, mut server.results[i])?
+                measure(port, work, opts, clock, mut server.results[i])?
                 ""
             } catch {
                 Failure { message } => message,
                 std.sys.IoError { kind, .. } => kind.message(),
             }
             if !error.is_empty() { fail Failure { message: "${work.name} (${work.target}) — $error" } }
+        }
+        if opts.server_metrics {
+            let status = std.sys.Fs.read_text("/proc/$pid/status") ?? fail Failure { message: "cannot read /proc/$pid/status" }
+            server.peak_kib = std.num.max(server.peak_kib, peak_rss(status)?)
         }
         ""
     } catch {
@@ -313,17 +426,24 @@ priv fn report(mut servers: Vec<Server>, jobs: Vec<Workload>, opts: Options) -> 
         for results in mut server.results {
             sort(mut results.rates)
             sort(mut results.cpu)
+            sort(mut results.server_cpu)
             sort(mut results.latency)
         }
     }
     let out = ""
     for server in servers { out.push("${server.label} = ${server.path}\n") }
+    if opts.server_metrics {
+        for server in servers { out.push("${server.label} peak RSS = ${server.peak_kib} KiB\n") }
+    }
+    if opts.clients > 1 { out.push("${opts.clients} clients, warmup count per client\n") }
     out.push("${opts.samples} samples per server, ${opts.warmup} warmup requests per workload and sample\n")
     let counts: Vec<str> = []
     for work in jobs { counts.push("${work.name} ${work.requests}") }
     out.push("Timed requests per sample = ")
     out.push(std.text.join(counts, ", "))
-    out.push("\nWorkload         Server         Bytes      req/s         req/s range     MiB/s    p50 ms    p95 ms  Client CPU\n")
+    out.push("\nWorkload         Server         Bytes      req/s         req/s range     MiB/s    p50 ms    p95 ms  Client CPU")
+    if opts.server_metrics { out.push("  Server CPU us/req") }
+    out.push("\n")
     for i in 0..jobs.len() {
         let work = jobs[i]
         for server in servers {
@@ -341,14 +461,16 @@ priv fn report(mut servers: Vec<Server>, jobs: Vec<Workload>, opts: Options) -> 
             std.text.push_pad_start(mut out, fixed(median(results.latency), 3), 10, std.text.Char(' '))
             std.text.push_pad_start(mut out, fixed(p95(results.latency), 3), 10, std.text.Char(' '))
             std.text.push_pad_start(mut out, fixed(median(results.cpu) * 100.0, 0), 10, std.text.Char(' '))
-            out.push("%\n")
+            out.push("%")
+            if opts.server_metrics { std.text.push_pad_start(mut out, fixed(median(results.server_cpu), 3), 19, std.text.Char(' ')) }
+            out.push("\n")
         }
     }
     out
 }
 
 priv fn benchmark(opts: Options) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     let servers: Vec<Server> = [
         Server { label: "reference", path: std.sys.Fs.resolve(opts.paths[1])? },
         Server { label: "candidate", path: std.sys.Fs.resolve(opts.paths[0])? },
@@ -364,7 +486,7 @@ priv fn benchmark(opts: Options) -> str
 }
 
 priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure } {
     let jobs = workloads(root, opts.requests) catch {
         std.sys.IoError { kind, path, .. } => fail Failure { message: "$path ${kind.message()}" },
     }
@@ -372,7 +494,7 @@ priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
         for turn in 0..2 {
             let i = (index + turn) % 2
             let error = try {
-                sample(mut servers[i], root, jobs, opts.warmup)?
+                sample(mut servers[i], root, jobs, opts)?
                 ""
             } catch {
                 Failure { message } => message,
@@ -404,7 +526,7 @@ test "help flags after the delimiter are executable paths" {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, CpuClock } {
+    provide { std.sys.Host, CpuClock, std.tasks.PoolTasks } {
         let args = std.os.args()
         if help_requested(args) {
             std.sys.Stdio.write_out(HELP) ?? return 1
@@ -423,4 +545,36 @@ pub fn main() -> u8 {
         std.sys.Stdio.write_out(output) ?? return 1
         0
     }
+}
+
+test "clients share the timed budget without idle connections" {
+    assert options(["a", "b"])?.clients == 1
+    assert !options(["a", "b"])?.server_metrics
+    let opts = options(["a", "b", "--clients=16", "--server-metrics"])?
+    assert opts.clients == 16 && opts.server_metrics
+    for value in ["0", "17"] {
+        assert (try options(["a", "b", "--clients", value.clone()])) is .Err(_)
+    }
+    assert (try options(["a", "b", "--requests=2", "--clients=3"])) is .Err(_)
+    assert request_count(17, 8, 0) == 3
+    for i in 1..8 { assert request_count(17, 8, i) == 2 }
+}
+
+test "peak RSS accepts only a Linux resident high water mark in KiB" {
+    assert peak_rss("VmPeak:\t200 kB\nVmHWM:\t 123 kB\nVmRSS:\t90 kB\n")? == 123
+    for invalid in ["VmRSS: 30 kB", "VmHWM: 123 MB", "VmHWM: -1 kB"] {
+        assert (try peak_rss(invalid)) is .Err(_)
+    }
+}
+
+test "sample spans overlapping clients once and records every latency" {
+    let early = Timing { start: 100, end: 800, cpu_start: 20, cpu_end: 600, server_start: 40, server_end: 700, latency: [0.1, 0.2] }
+    let late = Timing { start: 400, end: 1100, cpu_start: 200, cpu_end: 1520, server_start: 120, server_end: 6040, latency: [0.3] }
+    let results = Results {}
+    record_sample([early, late], 3, true, mut results)?
+    assert results.rates == [3_000_000.0]
+    assert results.cpu == [1.5]
+    assert results.server_cpu == [2.0]
+    sort(mut results.latency)
+    assert results.latency == [0.1, 0.2, 0.3]
 }
