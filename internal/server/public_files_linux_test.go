@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -405,6 +406,45 @@ func TestFileUnderAWriteLeaseIsSentOnceTheLeaseIsGivenUp(t *testing.T) {
 				t.Errorf("GET %s = %d %q, want %d %q", tt.target, got.status, got.body, tt.wantStatus, tt.want)
 			}
 		})
+	}
+}
+
+// The file is exchanged for a pipe right after the system answered that it is
+// busy, at the one moment where opening it again would wait.
+func TestFileUnderAWriteLeaseExchangedForAPipeKeepsNoRequestWaiting(t *testing.T) {
+	folder := t.TempDir()
+	writeFiles(t, folder, map[string]string{"page.txt": "public"})
+	page := filepath.Join(folder, "page.txt")
+	pipe(t, folder, "pipe")
+	leaseFor(t, page, time.Second)
+
+	looks := 0
+	done := make(chan error, 1)
+	go func() {
+		f, err := openUnleased(func(flag int) (*os.File, error) {
+			if looks++; looks == 2 {
+				if err := exchange(page, filepath.Join(folder, "pipe")); err != nil {
+					return nil, err
+				}
+			}
+			return os.OpenFile(page, flag, 0)
+		})
+		if err == nil {
+			f.Close()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if errors.Is(err, syscall.ENOSYS) {
+			t.Skipf("two files can't be exchanged in one step here: %v", err)
+		}
+		if !errors.Is(err, errReplaced) {
+			t.Errorf("openUnleased() = %v after %d looks, want that the file was replaced", err, looks)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("openUnleased() is stuck opening a named pipe")
 	}
 }
 
