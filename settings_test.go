@@ -517,6 +517,7 @@ func settingsWordJourneys(t *testing.T, bin string) {
 			"Usage:", "--path",
 			`require JWT tokens to carry the claims "exp" and "iat", and check them and "nbf", if present, against the current time`,
 			`maximum size of a markdown file to render, where bigger size = more memory and processor usage: larger or too complex files are served as plain text (default "128K")`,
+			`maximum size for etag header generation, where bigger size = more processor usage (default "5M")`,
 		}},
 		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
 		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
@@ -1429,6 +1430,13 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			}
 		})
 	}
+
+	t.Run("checking the dates of tokens next to a JWT key says at startup which claims it looks at", func(t *testing.T) {
+		s := settingsRun{Args: []string{"--ensure-unexpired-jwt", "--jwt-key", settingsJWTKey}}.start(t, bin)
+		s.serving(t)
+
+		settingsExpectContains(t, s.output(), `JWT tokens must carry the claims "exp" and "iat", which are checked along with "nbf", if present`)
+	})
 
 	// Another complete login takes the place of a blank one
 	complete := []struct {
