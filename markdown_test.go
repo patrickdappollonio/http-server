@@ -65,7 +65,7 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 	cells := func(count int) string { return "a|b\n-|-\n" + strings.Repeat("|\n", count/2-1) }
 	drawn := func(megabytes int) string {
 		// Each link is drawn as a little over 5,000 bytes
-		return "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", megabytes*200)
+		return "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a] ", megabytes*200)
 	}
 
 	oneK := map[string]bool{sized(1024): true, sized(1025): false}
