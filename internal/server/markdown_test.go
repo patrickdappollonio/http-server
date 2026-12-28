@@ -441,9 +441,11 @@ func TestVisitorsWhoLeaveStopTheWorkForThem(t *testing.T) {
 		name    string
 		size    string
 		content string
+		stays   bool // whether another visitor stays, with the turn the others wait for
 	}{
-		{"marks of emphasis", "256K", strings.Repeat("*a_ ", 64<<10)},
-		{"short paragraphs", "16M", strings.Repeat("a\n\n", 5<<20)},
+		{name: "marks of emphasis", size: "256K", content: strings.Repeat("*a_ ", 64<<10)},
+		{name: "short paragraphs", size: "16M", content: strings.Repeat("a\n\n", 5<<20)},
+		{name: "while they wait", size: "256K", content: strings.Repeat("*a_ ", 64<<10), stays: true},
 	}
 
 	for _, tt := range tests {
@@ -451,6 +453,16 @@ func TestVisitorsWhoLeaveStopTheWorkForThem(t *testing.T) {
 			var logged serverLog
 			files := map[string]string{"folder/README.md": tt.content}
 			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
+
+			if tt.stays {
+				answered := make(chan struct{})
+				go func() {
+					defer close(answered)
+					_, _ = send(addr, http.MethodGet, "/folder/")
+				}()
+				defer func() { <-answered }()
+				time.Sleep(200 * time.Millisecond)
+			}
 
 			for i := range visitors {
 				conn, err := net.Dial("tcp", addr)
