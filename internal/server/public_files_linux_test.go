@@ -534,19 +534,23 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 
 	// The mounts of that container are not known to the server: a folder on the
 	// way to the page could be one of the served folder, mounted there too.
-	for name, s := range map[string]*Server{
-		"a custom 404 page of that container outside the served folder":      {Path: served, CustomNotFoundPage: root + filepath.Join(filepath.Dir(served), "404.html")},
-		"a custom 404 page outside the served folder, one of that container": {Path: root + served, CustomNotFoundPage: filepath.Join(filepath.Dir(served), "outside.txt")},
-	} {
-		t.Run(name+" stops startup", func(t *testing.T) {
-			writeFiles(t, container, map[string]string{filepath.Join(filepath.Dir(served), "404.html"): "their page"})
-			s.Port, s.ETagMaxSize, s.LogOutput = 5000, "5M", io.Discard
+	t.Run("a custom 404 page of that container outside the served folder stops startup", func(t *testing.T) {
+		writeFiles(t, container, map[string]string{filepath.Join(filepath.Dir(served), "404.html"): "their page"})
+		s := &Server{Path: served, CustomNotFoundPage: root + filepath.Join(filepath.Dir(served), "404.html"), Port: 5000, ETagMaxSize: "5M", LogOutput: io.Discard}
 
-			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
-				t.Errorf("Validate() = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
-			}
-		})
-	}
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
+			t.Errorf("Validate() = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
+		}
+	})
+
+	t.Run("a custom 404 page outside the served folder, one of that container, is sent", func(t *testing.T) {
+		writeFiles(t, filepath.Dir(served), map[string]string{"404.html": "our page"})
+		addr := startSite(t, &Server{Path: root + served, CustomNotFoundPage: filepath.Join(filepath.Dir(served), "404.html")})
+
+		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "our page" {
+			t.Errorf("GET /missing = %d %q, want 404 with the page of this container", got.status, got.body)
+		}
+	})
 
 	t.Run("a custom 404 page of that container in the served folder", func(t *testing.T) {
 		writeFiles(t, theirs, map[string]string{"errors/404.html": "their page"})
@@ -1018,8 +1022,20 @@ func TestCustomNotFoundPageIsNotMixedUpWithOneThatCoversIt(t *testing.T) {
 	mountAt(t, covering, "-t", "tmpfs", "none")
 	writeFiles(t, covering, map[string]string{"404.html": "another page"})
 
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing with the folder covered = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+	if err := s.Validate(); err != nil {
+		t.Errorf("Validate() with the folder covered = %v, want no error", err)
+	}
+
+	writeFiles(t, parent, map[string]string{"private.html": "private content"})
+	if err := os.Remove(s.CustomNotFoundPage); err != nil {
+		t.Fatal(err)
+	}
+	link(t, filepath.Join(parent, "private.html"), parent, "errors/404.html")
 	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing with the folder covered = %d %q, want the plain 404", got.status, got.body)
+		t.Errorf("GET /missing with the page a link = %d %q, want the plain 404", got.status, got.body)
 	}
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
 		t.Errorf("Validate() = %v, want an error that the server can't tell whether visitors are shown the folder of the page", err)
@@ -1100,5 +1116,132 @@ func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
 		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != version.want {
 			t.Errorf("GET /missing with %s = %d %q, want 404 with %q", version.folder, got.status, got.body, version.want)
 		}
+	}
+}
+
+// hideMounts keeps this process, which needs mounts of its own, from learning
+// about them: without /proc, or with a /proc that leaves the number of the mount
+// out of what it tells about an open file, as the gVisor sandbox does.
+func hideMounts(t *testing.T, withoutProc bool) {
+	t.Helper()
+
+	folder := "/proc"
+	if !withoutProc {
+		folder = "/proc/self/fdinfo"
+	}
+	coverFor(t, folder, "none", "tmpfs", 0)
+	if withoutProc {
+		return
+	}
+	for number := range 1000 {
+		if err := os.WriteFile(filepath.Join(folder, strconv.Itoa(number)), []byte("pos:\t0\nflags:\t02\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// coverFor mounts source at point until the test ends, by the system itself: the
+// mount program needs /proc.
+func coverFor(t *testing.T, point, source, fileSystem string, flags uintptr) {
+	t.Helper()
+
+	if err := syscall.Mount(source, point, fileSystem, flags, ""); err != nil {
+		t.Skipf("nothing can be mounted at %q here: %v", point, err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Unmount(point, syscall.MNT_DETACH); err != nil {
+			t.Errorf("unable to take away the mount at %q: %v", point, err)
+		}
+	})
+}
+
+// Some containers have no /proc, and the /proc of some sandboxes tells nothing
+// about mounts. Links are then judged by where they are alone.
+func TestCustomNotFoundPageWhereTheSystemTellsNothingAboutMounts(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	const custom, private = "custom page", "private content"
+	tests := []struct {
+		name string
+		page string
+
+		// How the page is refused at startup, or nothing if it is sent.
+		refused string
+	}{
+		{name: "a page outside", page: "errors/404.html"},
+		{name: "a page outside, by a path with a step back", page: "site/../errors/404.html"},
+		{name: "a page of a ConfigMap", page: "config/404.html"},
+		{name: "a page behind a link outside to its folder", page: "pages/404.html"},
+		{name: "a page inside", page: "site/404.html"},
+		{name: "a page inside behind a link outside", page: "inside.html"},
+		{name: "a page behind a link inside to a file outside", page: "site/leaving.html", refused: "outside the served folder"},
+		{name: "a page behind a link inside, by another path of the served folder", page: "same/leaving.html", refused: "outside the served folder"},
+		{name: "a page behind a link outside to a link inside", page: "detour.html", refused: "outside the served folder"},
+		{name: "a page behind a link inside to a private file", page: "site/hidden/404.html", refused: "hidden from visitors"},
+	}
+
+	for hidden, withoutProc := range map[string]bool{"no /proc": true, "no number of a mount": false} {
+		for _, tt := range tests {
+			t.Run(hidden+", "+tt.name, func(t *testing.T) {
+				parent := t.TempDir()
+				writeFiles(t, parent, map[string]string{
+					"site/404.html":                custom,
+					"site/.http-server.d/404.html": private,
+					"same/empty.txt":               "",
+					"errors/404.html":              custom,
+					"config/..v1/404.html":         custom,
+					"private.html":                 private,
+				})
+				link(t, "..v1", parent, "config/..data")
+				link(t, "..data/404.html", parent, "config/404.html")
+				link(t, "errors", parent, "pages")
+				link(t, "site/404.html", parent, "inside.html")
+				link(t, "../private.html", parent, "site/leaving.html")
+				link(t, "site/leaving.html", parent, "detour.html")
+				link(t, ".http-server.d", parent, "site/hidden")
+				mountAt(t, filepath.Join(parent, "same"), "--bind", filepath.Join(parent, "site"))
+				hideMounts(t, withoutProc)
+
+				s := &Server{
+					Path:               filepath.Join(parent, "site"),
+					CustomNotFoundPage: parent + "/" + tt.page,
+					ConfigFilePrefix:   ".http-server",
+					Port:               5000,
+					ETagMaxSize:        "5M",
+					LogOutput:          io.Discard,
+				}
+				if tt.refused != "" {
+					if err := s.Validate(); err == nil || !strings.Contains(err.Error(), tt.refused) {
+						t.Errorf("Validate() = %v, want an error with %q", err, tt.refused)
+					}
+					return
+				}
+
+				addr := startSite(t, s)
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != custom {
+					t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+				}
+			})
+		}
+	}
+}
+
+// The list of the mounts can be long, and a page that no link leads to is sent
+// without it. Here that list is a pipe, which keeps whoever reads it waiting.
+func TestCustomNotFoundPageThatNoLinkLeadsToIsSentWithoutReadingTheMounts(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	parent := t.TempDir()
+	writeFiles(t, parent, map[string]string{"site/page.txt": "page", "errors/404.html": "custom page"})
+	addr := startSite(t, &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "errors", "404.html")})
+	pipe(t, parent, "mounts")
+	coverFor(t, "/proc/self/mountinfo", filepath.Join(parent, "mounts"), "", syscall.MS_BIND)
+
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 	}
 }

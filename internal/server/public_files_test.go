@@ -1405,6 +1405,28 @@ func TestCustomNotFoundPageInAFolderThatWasServedFollowsNoLinkThere(t *testing.T
 	}
 }
 
+// The link that --path names is switched to another folder, and the page stays
+// in the one that was served, where no link leads to it.
+func TestCustomNotFoundPageInAFolderThatWasServedIsSent(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, parent, map[string]string{"v1/errors/404.html": "custom page", "v2/page.txt": "page"})
+	link(t, "v1", parent, "current")
+	addr := startSite(t, &Server{
+		Path:               filepath.Join(parent, "current"),
+		CustomNotFoundPage: filepath.Join(parent, "v1", "errors", "404.html"),
+	})
+
+	for _, served := range []string{"v1", "v2"} {
+		relink(t, served, parent, "current")
+		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+			t.Errorf("GET /missing with %s served = %d %q, want 404 with the custom page", served, got.status, got.body)
+		}
+	}
+}
+
 // The page can come from a mount that Kubernetes switches to a new version,
 // deleting the old one right after.
 func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
