@@ -443,7 +443,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 
 		if slices.ContainsFunc(list.GetSlice(), func(item string) bool { return strings.TrimSpace(item) == "" }) {
-			problems = append(problems, fmt.Errorf("the %q setting has an empty item", f.Name))
+			problems = append(problems, fmt.Errorf("the %q setting in %s has an empty item", f.Name, settingSource(f)))
 		}
 	})
 
