@@ -934,17 +934,35 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 // reLineEnd matches what the YAML parser counts as the end of a line.
 var reLineEnd = regexp.MustCompile(`\r\n|[\r\n\x{85}\x{2028}\x{2029}]`)
 
-// joinedSettings reports the lines that begin with the name of a setting and that YAML
-// reads as more text of the unquoted value above them, as with a setting that lost its colon.
+// joinedSettings reports the lines that begin with the name of a setting and that YAML reads
+// as text of an unquoted value, as with a setting that lost its colon or the space after it.
 func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFile string) []error {
 	var problems []error
 
 	lines := reLineEnd.Split(asUTF8(text), -1)
 	nodes := writtenNodes(contents)
 
+	named := map[*yaml.Node]bool{}
+	for _, n := range nodes {
+		if n.Kind != yaml.MappingNode {
+			continue
+		}
+
+		for value := 1; value < len(n.Content); value += 2 {
+			named[n.Content[value]] = true
+		}
+	}
+
 	for i, n := range nodes {
 		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
 			continue
+		}
+
+		// An item of a list can be the name of a setting, so only the value of a name
+		// is checked from the line it begins on
+		first := n.Line + 1
+		if named[n] && startsLine(lines, n) {
+			first = n.Line
 		}
 
 		// An unquoted value can go on until the next thing written in the file
@@ -956,7 +974,7 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 			}
 		}
 
-		for number := n.Line + 1; number <= last; number++ {
+		for number := first; number <= last; number++ {
 			written := strings.TrimLeft(lines[number-1], " \t")
 
 			name, colon := settingAtStart(written, known)
@@ -970,7 +988,7 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 			}
 
 			problems = append(problems, fmt.Errorf(
-				"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as more text of the value above it: %s, or put that value in quotes if the line is part of its text",
+				"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as text of the value of the setting above it: %s, or put that value in quotes if the line is part of its text",
 				number, settingsFile, name, mistake, advice,
 			))
 		}
