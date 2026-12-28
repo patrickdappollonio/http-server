@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,26 +21,34 @@ var requestTimeout = 10 * time.Second
 // application load balancer reuses connections that have been idle for up to 10 minutes.
 var idleTimeout = 11 * time.Minute
 
+// ListenAndServe answers requests until the program is asked to stop.
 func (s *Server) ListenAndServe() error {
-	// Generate the appropriate templates for the entire server
-	dltemplates, err := s.generateTemplates()
-	if err != nil {
+	return s.ListenAndReload(nil, nil)
+}
+
+// ListenAndReload is ListenAndServe for settings that can change: at each of
+// reloads, a server that load fills in with settings takes over the requests that
+// come from then on. If load fails, the running settings stay.
+func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Server) error) error {
+	site := &reloadable{}
+	if err := site.use(s); err != nil {
 		return err
 	}
-	s.templates = dltemplates
 
-	// Configure a cache buster if the option is enabled
-	if !s.DisableCacheBuster {
-		s.cacheBuster = s.version
+	if s.GzipEnabled {
+		log.Printf("Gzip enabled for all requests")
 	}
 
 	// Set up an initial server
 	srv := &http.Server{
 		Addr:        fmt.Sprintf(":%d", s.Port),
-		Handler:     s.router(),
+		Handler:     site,
 		ReadTimeout: requestTimeout,
 		IdleTimeout: idleTimeout,
 	}
+
+	// What runs until the end keeps no reference to s, which a reload replaces
+	logOutput := s.LogOutput
 
 	// Create a signal to wait for an error
 	done := make(chan error, 1)
@@ -50,15 +59,34 @@ func (s *Server) ListenAndServe() error {
 	// Closed once the farewell is logged, so a normal stop does not lose it
 	farewellLogged := make(chan struct{})
 
+	// Closed once a stop is requested
+	stopping := make(chan struct{})
+
+	// Closed when the server ends
+	ended := make(chan struct{})
+	defer close(ended)
+
+	// Reload one at a time
+	go func() {
+		for {
+			select {
+			case <-ended:
+				return
+			case <-reloads:
+				site.reload(load, stopping)
+			}
+		}
+	}()
+
 	// Start the server asynchronously
 	go func() {
-		fmt.Fprintln(s.LogOutput, "Starting server...")
+		fmt.Fprintln(logOutput, "Starting server...")
 		if err := srv.ListenAndServe(); err != nil {
 			if err != http.ErrServerClosed {
 				done <- fmt.Errorf("unable to start server: %w", err)
 			} else {
 				<-stopLogged
-				fmt.Fprintln(s.LogOutput, "Server closed. Bye!")
+				fmt.Fprintln(logOutput, "Server closed. Bye!")
 				close(farewellLogged)
 			}
 		}
@@ -70,6 +98,7 @@ func (s *Server) ListenAndServe() error {
 		defer cancel()
 
 		<-ctx.Done()
+		close(stopping)
 
 		nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
@@ -77,7 +106,7 @@ func (s *Server) ListenAndServe() error {
 		// Logging can block when nothing reads the output, so it must not
 		// hold back closing the listener or the shutdown deadline.
 		go func() {
-			fmt.Fprintln(s.LogOutput, "Requesting server to stop. Please wait...")
+			fmt.Fprintln(logOutput, "Requesting server to stop. Please wait...")
 			close(stopLogged)
 		}()
 

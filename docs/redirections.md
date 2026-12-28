@@ -28,6 +28,8 @@
 
 The rule system is inspired by the solutions currently available at [Cloudflare](https://developers.cloudflare.com/pages/configuration/redirects/) and [Netlify](https://docs.netlify.com/routing/redirects/) but they don't work necessarily the same way.
 
+The rules are read when the server starts, and again when you ask a running server to [read its settings again](static-file-server.md#changing-the-settings-of-a-running-server).
+
 Redirections are answered before the login, so everybody who can reach the server can see where they lead, also when [authentication](authentication.md) is enabled. Don't write anything secret in a new location.
 
 ## Redirections and path prefix

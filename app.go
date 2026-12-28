@@ -36,11 +36,8 @@ const (
 var version = "development"
 
 func run() error {
-	// Server and settings holder
-	var srv server.Server
-
-	// Define the config prefix for config files
-	srv.ConfigFilePrefix = configFilePrefix
+	// A request that comes during startup waits until the server can act on it
+	reloads := server.ReloadRequests()
 
 	// Create a logger
 	logger := log.New(os.Stdout, "", log.LstdFlags)
@@ -51,6 +48,33 @@ func run() error {
 		logger.Printf("Unable to set max procs: %s -- will continue without setting them", err)
 		undoFn()
 	}
+
+	// Prepend dates to everything the command and the server print
+	output := &lineLogger{logger: logger}
+
+	srv := &server.Server{}
+	if serve, err := loadSettings(srv, output); err != nil || !serve {
+		return err
+	}
+
+	// Print some sane defaults and some information about the request
+	srv.PrintStartup()
+
+	// Run the server
+	return srv.ListenAndReload(reloads, func(next *server.Server) error { //nolint:wrapcheck // no need to wrap this error
+		_, err := loadSettings(next, output)
+		return err
+	})
+}
+
+// loadSettings fills srv, new or a successor, which logs to output, with the
+// settings of the command line, the environment and the settings file, and with the
+// redirection rules. It returns false if the command line asks for no server.
+func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
+	serve := false
+
+	// Define the config prefix for config files
+	srv.ConfigFilePrefix = configFilePrefix
 
 	// Create the root command
 	rootCmd := &cobra.Command{
@@ -75,10 +99,10 @@ func run() error {
 
 		// Bind viper settings against the root command
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
-			return bindCobraAndViper(cmd, &srv)
+			return bindCobraAndViper(cmd, srv)
 		},
 
-		// Execute the server
+		// Check the settings
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Set the message output to the appropriate writer
 			srv.LogOutput = cmd.OutOrStdout()
@@ -103,16 +127,12 @@ func run() error {
 				return fmt.Errorf("unable to load redirections file: %w", err)
 			}
 
-			// Print some sane defaults and some information about the request
-			srv.PrintStartup()
-
-			// Run the server
-			return srv.ListenAndServe()
+			serve = true
+			return nil
 		},
 	}
 
-	// Prepend dates to everything the command and the server print
-	rootCmd.SetOut(&lineLogger{logger: logger})
+	rootCmd.SetOut(output)
 
 	// Configure a custom help command to avoid writing to the customized writer
 	originalHelp := rootCmd.HelpFunc()
@@ -162,8 +182,8 @@ func run() error {
 		return flagError(knownSettings(cmd.Flags()), err)
 	})
 
-	//nolint:wrapcheck // no need to wrap this error
-	return rootCmd.Execute()
+	err := rootCmd.Execute()
+	return serve, err //nolint:wrapcheck // no need to wrap this error
 }
 
 // errStrayWord leaves the word out: it can be a setting written without its
@@ -228,8 +248,8 @@ var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 // reYAMLRepeated finds the line of a name the parser met for the second time.
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
-// readSettingsFile loads the settings file of the working directory into v and its identity
-// into srv, and returns its absolute path, contents and text, or an empty path without one.
+// readSettingsFile loads the settings file of the working directory into v and its path and
+// identity into srv, and returns that path, contents and text, or an empty path without one.
 // The error for a file that exists but cannot be used never quotes its contents.
 func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
@@ -256,17 +276,20 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 
 	info, err := statSettingsFile(name)
+
+	// Without an extension, it can be a folder that has nothing to do with the settings
+	if err == nil && name == configFilePrefix && info.IsDir() {
+		return "", nil, nil, nil
+	}
+
+	srv.SettingsFile = path
+
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 	}
 
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
-	}
-
-	// Without an extension, it can be a folder that has nothing to do with the settings
-	if name == configFilePrefix && info.IsDir() {
-		return "", nil, nil, nil
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
@@ -386,7 +409,10 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		return err
 	}
 
-	srv.SettingsFile = settingsFile
+	// Without the file, the settings it had would go back to their defaults
+	if settingsFile == "" && srv.SettingsFile != "" {
+		return fmt.Errorf("settings file %q is gone: put it back, or restart the server to run without it", srv.SettingsFile)
+	}
 
 	flags := rootCommand.Flags()
 

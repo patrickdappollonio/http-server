@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
@@ -442,12 +446,41 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		contentType = local
 	}
 
-	var data [512]byte
-	n, err := f.Read(data[:])
-	if err != nil && !errors.Is(err, io.EOF) {
+	tagged := s.hasETag(statusCode, fi.Size())
+	data := make([]byte, sniffSize)
+
+	// Several ranges are read by a goroutine that can outlive this call, so
+	// those never come from a shared buffer.
+	inMemory := tagged && fi.Size() <= smallFile && !strings.Contains(r.Header.Get("Range"), ",")
+	if inMemory {
+		buf := fileBuffers.Get().(*[smallFile]byte)
+		defer fileBuffers.Put(buf)
+		data = buf[:fi.Size()]
+	}
+
+	n, err := io.ReadFull(f, data)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		s.serveReadError(err, location, w, r)
 		return
 	}
+
+	var (
+		sent                  = &watchedContent{ReadSeeker: f, size: fi.Size()}
+		content io.ReadSeeker = sent
+		etag    string
+	)
+	if inMemory {
+		content = bytes.NewReader(data[:n])
+		etag = middlewares.EtagOf(data[:n])
+		n = min(n, sniffSize)
+	} else if tagged {
+		sent.ReadSeeker, etag = fingerprint(f, fi)
+	}
+	defer func() {
+		if sent.changed.Load() {
+			s.printRequestWarningf(r, "stopped sending %q: the file changed while it was sent", location)
+		}
+	}()
 
 	// Only detect content type if we have content to examine
 	if contentType == "" && n > 0 {
@@ -485,21 +518,21 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	}
 
 	// Reset file position to beginning after reading first bytes for content detection
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := content.Seek(0, io.SeekStart); err != nil {
 		s.serveReadError(err, location, w, r)
 		return
+	}
+
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 
 	// Check if the caller changed the status code, if not, simply call
 	// the appropriate handler/
 	if statusCode == 0 {
-		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), f)
+		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), content)
 		return
 	}
-
-	// The ETag middleware reads this header after the file is sent, and answers
-	// a match with an empty 304 if the status code is in the 200 range.
-	r.Header.Del("If-None-Match")
 
 	w.Header().Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
@@ -507,8 +540,118 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	w.WriteHeader(statusCode)
 
 	if r.Method != http.MethodHead {
-		io.CopyN(w, f, fi.Size())
+		io.CopyN(w, content, fi.Size())
 	}
+}
+
+const (
+	// sniffSize is how much of a file its type is told from.
+	sniffSize = 512
+
+	// smallFile is the size up to which a file with an ETag is read once, and
+	// sent from memory.
+	smallFile = 128 << 10
+)
+
+// fileBuffers is the memory that every request shares to calculate ETags.
+var fileBuffers = sync.Pool{New: func() any { return new([smallFile]byte) }}
+
+// hasETag reports whether a file of that size, sent with that status code or
+// as an ordinary answer if it is 0, gets an ETag.
+func (s *Server) hasETag(statusCode int, size int64) bool {
+	successful := statusCode == 0 || statusCode >= 200 && statusCode < 300
+	return !s.ETagDisabled && successful && size > 0 && size <= s.etagMaxSizeBytes
+}
+
+// fingerprint returns the ETag of f and the content it stands for, which leaves
+// out anything added to f since info. If f changed in the meantime, or can't be
+// read to its end, it returns f itself and no ETag.
+//
+//nolint:ireturn // the content is the file or a check around it
+func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
+	buf := fileBuffers.Get().(*[smallFile]byte)
+	defer fileBuffers.Put(buf)
+
+	content := io.NewSectionReader(f, 0, info.Size())
+	hasher := sha1.New()
+	if n, err := io.CopyBuffer(hasher, content, buf[:]); err != nil || n != info.Size() {
+		return f, ""
+	}
+
+	now, err := f.Stat()
+	if err != nil || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+		return f, ""
+	}
+
+	return &steadyContent{SectionReader: content, f: f, info: info}, middlewares.FormatEtag(hasher.Sum(nil))
+}
+
+// errFileChanged is the state of a file that no longer has the content it had.
+var errFileChanged = errors.New("file changed while it was read")
+
+const (
+	// Data being added to a file moves its time before its size: growWait is
+	// how long the size gets to follow, looked at every growCheck.
+	growWait  = 100 * time.Millisecond
+	growCheck = time.Millisecond
+)
+
+// steadyContent is the content that f had at info. Reading it fails once f is
+// shorter or, at the same size, modified: a longer f passes, rewritten or not.
+type steadyContent struct {
+	*io.SectionReader
+	f    *os.File
+	info os.FileInfo
+}
+
+// Read implements the io.Reader interface.
+func (c *steadyContent) Read(p []byte) (int, error) {
+	n, err := c.SectionReader.Read(p)
+	if changed := c.check(); changed != nil {
+		return 0, changed
+	}
+	return n, err //nolint:wrapcheck // io.EOF goes on as it is
+}
+
+// check returns an error if f no longer has the content.
+func (c *steadyContent) check() error {
+	for waited := time.Duration(0); ; waited += growCheck {
+		now, err := c.f.Stat()
+		if err != nil {
+			return fmt.Errorf("failed to stat file %q: %w", c.f.Name(), err)
+		}
+
+		size, modified := c.info.Size(), !now.ModTime().Equal(c.info.ModTime())
+		if now.Size() > size || now.Size() == size && !modified {
+			return nil
+		}
+		if now.Size() < size || waited >= growWait {
+			return errFileChanged
+		}
+		time.Sleep(growCheck)
+	}
+}
+
+// watchedContent is the content of a file of that size while it is sent. It
+// notes when reading stops early because the file changed.
+type watchedContent struct {
+	io.ReadSeeker
+	size    int64
+	changed atomic.Bool // several ranges are read by a goroutine of their own
+}
+
+// Read implements the io.Reader interface.
+func (c *watchedContent) Read(p []byte) (int, error) {
+	n, err := c.ReadSeeker.Read(p)
+	switch {
+	case errors.Is(err, errFileChanged):
+		c.changed.Store(true)
+	case errors.Is(err, io.EOF):
+		if at, err := c.Seek(0, io.SeekCurrent); err == nil && at < c.size {
+			c.changed.Store(true)
+		}
+	}
+	return n, err //nolint:wrapcheck // io.EOF goes on as it is
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK

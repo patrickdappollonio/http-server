@@ -93,13 +93,21 @@ func (s *Server) PrintStartup() {
 		}
 	}
 
-	if !s.DisableRedirects {
-		if s.redirects != nil {
-			fmt.Fprintf(s.LogOutput, "%s Redirections enabled from %q (found %d redirections)\n", startupPrefix, s.getPathToRedirectionsFile(), len(s.redirects.Rules))
-		}
+	if s.redirects != nil {
+		s.printRedirections()
 	}
 
 	s.printWarnings()
+}
+
+// printRedirections prints how many redirections are in use.
+func (s *Server) printRedirections() {
+	if s.redirects == nil {
+		fmt.Fprintln(s.LogOutput, startupPrefix, "No redirections in use")
+		return
+	}
+
+	fmt.Fprintf(s.LogOutput, "%s Redirections enabled from %q (found %d redirections)\n", startupPrefix, s.getPathToRedirectionsFile(), len(s.redirects.Rules))
 }
 
 // printWarning prints a warning message to the log output if the server
