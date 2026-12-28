@@ -565,6 +565,140 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 	})
 }
 
+// Inside another process's root, a link with a full path or steps back (..)
+// past that root must be refused, both at startup and after the server is
+// running, rather than leading to the server's own files or following inside.
+func TestFullPathLinksAndStepsPastAnotherProcessRootAreRefused(t *testing.T) {
+	const secret = "private key of the server"
+
+	// Enough ".." segments to climb past /proc/self/fd/<n>/root to "/".
+	climbToHost := func(abs string) string {
+		return strings.Repeat("../", 12) + strings.TrimPrefix(abs, "/")
+	}
+
+	t.Run("at startup", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			setup func(t *testing.T, container, hostPrivate string) string
+		}{
+			{
+				name: "full-path link to a server folder",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					link(t, hostPrivate, container, "site")
+					return "/site"
+				},
+			},
+			{
+				name: "full-path link to a folder that also exists in the container",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					writeFiles(t, filepath.Join(container, hostPrivate), map[string]string{"key.txt": "container copy"})
+					link(t, hostPrivate, container, "site")
+					return "/site"
+				},
+			},
+			{
+				name: "relative link stepping back past the container root",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					// Exists in the container too so os.Stat in struct validation passes.
+					writeFiles(t, filepath.Join(container, hostPrivate), map[string]string{"key.txt": "container copy"})
+					link(t, climbToHost(hostPrivate), container, "site")
+					return "/site"
+				},
+			},
+			{
+				name: "steps back past the container root in --path",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					writeFiles(t, filepath.Join(container, "sub"), map[string]string{"a.txt": "a"})
+					writeFiles(t, filepath.Join(container, hostPrivate), map[string]string{"key.txt": "container copy"})
+					return "/sub/" + climbToHost(hostPrivate)
+				},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				hostPrivate := filepath.Join(t.TempDir(), "private")
+				writeFiles(t, hostPrivate, map[string]string{"key.txt": secret})
+				container := t.TempDir()
+				rel := tt.setup(t, container, hostPrivate)
+				pid, _ := otherRoot(t, container)
+
+				s := &Server{
+					Path:        fmt.Sprintf("/proc/%d/root%s", pid, rel),
+					Port:        5000,
+					ETagMaxSize: "5M",
+					LogOutput:   io.Discard,
+				}
+				err := s.Validate()
+				if err == nil || !strings.Contains(err.Error(), "another process") {
+					t.Errorf("Validate() = %v, want an error saying why the path inside another process's root was refused", err)
+				}
+			})
+		}
+	})
+
+	t.Run("while running", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			replace func(t *testing.T, container, hostPrivate string)
+		}{
+			{
+				name: "replaced by a full-path link to a server folder",
+				replace: func(t *testing.T, container, hostPrivate string) {
+					link(t, hostPrivate, container, "site")
+				},
+			},
+			{
+				name: "replaced by a relative link stepping back past the container root",
+				replace: func(t *testing.T, container, hostPrivate string) {
+					link(t, climbToHost(hostPrivate), container, "site")
+				},
+			},
+			{
+				name: "replaced by a full-path link to another folder in the container",
+				replace: func(t *testing.T, container, _ string) {
+					writeFiles(t, filepath.Join(container, "other"), map[string]string{"key.txt": "other container file"})
+					link(t, "/other", container, "site")
+				},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				hostDir := t.TempDir()
+				hostPrivate := filepath.Join(hostDir, "private")
+				writeFiles(t, hostPrivate, map[string]string{"key.txt": secret})
+				writeFiles(t, hostDir, map[string]string{"404.html": "our 404"})
+
+				container := t.TempDir()
+				writeFiles(t, filepath.Join(container, "site"), map[string]string{"key.txt": "container file"})
+				pid, _ := otherRoot(t, container)
+
+				addr := startSite(t, &Server{
+					Path:               fmt.Sprintf("/proc/%d/root/site", pid),
+					CustomNotFoundPage: filepath.Join(hostDir, "404.html"),
+				})
+				wantBody(t, addr, "/key.txt", "container file")
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "our 404" {
+					t.Fatalf("GET /missing before replace = %d %q, want 404 %q", got.status, got.body, "our 404")
+				}
+
+				if err := os.Rename(filepath.Join(container, "site"), filepath.Join(container, "site.away")); err != nil {
+					t.Fatal(err)
+				}
+				tt.replace(t, container, hostPrivate)
+
+				if got := get(t, addr, "/key.txt"); got.status != http.StatusNotFound || got.body != "404 not found" {
+					t.Errorf("GET /key.txt = %d %q, want 404 %q", got.status, got.body, "404 not found")
+				}
+				if got := get(t, addr, "/?output=plain-list"); got.status != http.StatusNotFound || strings.Contains(got.body, "key.txt") {
+					t.Errorf("GET /?output=plain-list = %d %q, want 404 without listing", got.status, got.body)
+				}
+			})
+		}
+	})
+}
+
 // A process with mounts of its own has a folder of the served folder mounted
 // beside it. The link that --custom-404 names is re-pointed to a page by that
 // path, where no link and no folder shows that visitors' files hold the page.
