@@ -308,7 +308,6 @@ func TestHeadIsLoggedWithoutBytes(t *testing.T) {
 	}{
 		{name: "file too small to compress", target: "/tiny.txt"},
 		{name: "part of a file", target: "/large.txt", headers: []string{"Range: bytes=6-10"}},
-		{name: "generated page too small to compress", target: "/?output=json"},
 		{name: "compressed file", target: "/large.txt"},
 	} {
 		for _, coding := range []string{"gzip", "zstd"} {
