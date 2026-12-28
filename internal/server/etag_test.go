@@ -521,7 +521,12 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 				if err == nil {
 					t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
 				}
-				if log := logged.String(); !strings.Contains(log, `GET "`+tt.target+`" -- HTTP/1.1 `) || strings.Contains(log, "panic") {
+				// The server can close the connection a moment before it logs.
+				line := `GET "` + tt.target + `" -- HTTP/1.1 `
+				for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
+					time.Sleep(time.Millisecond)
+				}
+				if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") {
 					t.Errorf("the server logged %q, want the line of the request and no panic", log)
 				}
 			})
