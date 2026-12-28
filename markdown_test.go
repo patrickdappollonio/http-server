@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -151,8 +152,7 @@ const (
 	busyWarning  = "the server is busy"
 
 	// memoryForMany is what the program can take for that many visitors, in kB.
-	// The peak depends on when memory is reclaimed, and goes up to 390 MB.
-	memoryForMany = 500_000
+	memoryForMany = 400_000
 )
 
 // drawsLargePage returns a file of titles, drawn as about 120 bytes for each.
@@ -183,6 +183,46 @@ func wantPeakMemory(t *testing.T, s *settingsServer, kilobytes int) {
 	}
 }
 
+// wantOrdinaryPageSoon fails if a visitor to a folder with a small README has
+// to wait for it, or gets the folder without it.
+func wantOrdinaryPageSoon(t *testing.T, s *settingsServer) {
+	t.Helper()
+
+	start := time.Now()
+	got := s.get(t, "/plain/", "", "", "")
+	// Visitors who wait in line for a page get none after 5 seconds
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("GET /plain/ took %s, want little more than usual", took)
+	}
+	if !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
+		t.Errorf("GET /plain/ = %d without its README, want the page of a visitor with an ordinary file", got.Status)
+	}
+}
+
+// answer is what a visitor gets.
+type answer struct {
+	status       int
+	body         string
+	cacheControl string
+	err          error
+}
+
+// visit gets target from s like one of many visitors.
+func visit(s *settingsServer, target string) answer {
+	client := &http.Client{Timeout: 60 * time.Second}
+	res, err := client.Get("http://" + s.addr() + target)
+	if err != nil {
+		return answer{err: err}
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	return answer{res.StatusCode, string(body), res.Header.Get("Cache-Control"), err}
+}
+
+// slowMarkdown takes far longer to draw than the limit. No two of them are the
+// same for different numbers.
+func slowMarkdown(number int) string { return strings.Repeat("*a_ ", 32<<10-number) }
+
 func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 	bin := settingsBuild(t)
 
@@ -190,10 +230,16 @@ func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 		name    string
 		content string
 		target  string
-		busy    bool // some visitors are sure to find the server busy
+		drawn   bool // whether visitors get a page
 	}{
-		{name: "a listing with a small README that draws a large page", content: drawsLargePage(64 << 10), target: "/heavy/"},
-		{name: "a file that takes too long", content: strings.Repeat("*a_ ", 32<<10), target: "/heavy/README.md", busy: true},
+		{name: "a listing with a small README that draws a large page", content: drawsLargePage(64 << 10), target: "/heavy/", drawn: true},
+		{name: "a file that takes too long", content: slowMarkdown(0), target: "/heavy/README.md"},
+		{
+			name: "a README that draws a large page fast, and then takes too long",
+			content: "[a]: " + strings.Repeat("&", 1000) + "\n\n[b]: javascript:" + strings.Repeat("%", 60_000) + "\n\n" +
+				strings.Repeat("[a] ", 1550) + strings.Repeat("![b]", 14_000),
+			target: "/heavy/",
+		},
 	}
 
 	for _, tt := range tests {
@@ -204,50 +250,26 @@ func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 			}}.start(t, bin)
 			s.serving(t)
 
-			type answer struct {
-				status       int
-				body         string
-				cacheControl string
-				err          error
-			}
 			answers := make(chan answer, manyVisitors)
 			for range manyVisitors {
-				go func() {
-					client := &http.Client{Timeout: 60 * time.Second}
-					res, err := client.Get("http://" + s.addr() + tt.target)
-					if err != nil {
-						answers <- answer{err: err}
-						return
-					}
-					defer res.Body.Close()
-					body, err := io.ReadAll(res.Body)
-					answers <- answer{res.StatusCode, string(body), res.Header.Get("Cache-Control"), err}
-				}()
+				go func() { answers <- visit(s, tt.target) }()
 			}
 
 			time.Sleep(200 * time.Millisecond)
 			for range 3 {
-				if got := s.get(t, "/plain/", "", "", ""); !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
-					t.Errorf("GET /plain/ = %d without its README, want the page of a visitor with an ordinary file", got.Status)
-				}
+				wantOrdinaryPageSoon(t, s)
 			}
 
-			withoutPage, temporary := 0, 0
 			for range manyVisitors {
 				got := <-answers
 				if got.err != nil || got.status != http.StatusOK {
 					t.Fatalf("GET %s = %d, %v, want 200", tt.target, got.status, got.err)
 				}
-				if strings.Contains(got.body, drawnPage) {
-					continue
-				}
-
-				withoutPage++
-				if got.cacheControl == "no-store" {
-					temporary++
+				if drawn := strings.Contains(got.body, drawnPage); drawn != tt.drawn {
+					t.Errorf("GET %s has the page = %v, want %v for every visitor", tt.target, drawn, tt.drawn)
 				}
 				if tt.target == "/heavy/README.md" && got.body != tt.content {
-					t.Errorf("GET %s = %d other bytes, want a page or the text", tt.target, len(got.body))
+					t.Errorf("GET %s = %d other bytes, want the text", tt.target, len(got.body))
 				}
 				if tt.target == "/heavy/" && !strings.Contains(got.body, `href="/heavy/README.md"`) {
 					t.Errorf("GET %s lists no files, want a listing", tt.target)
@@ -255,70 +277,201 @@ func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 			}
 			wantPeakMemory(t, s, memoryForMany)
 
+			want := manyVisitors
+			if tt.drawn {
+				want = 0
+			}
 			logged := s.output()
-			if got := strings.Count(logged, "[WARNING]"); got != withoutPage {
-				t.Errorf("the log has %d warnings, want one for each of the %d visitors who got no page", got, withoutPage)
+			if got := strings.Count(logged, "[WARNING]"); got != want {
+				t.Errorf("the log has %d warnings, want one for each of the %d visitors who got no page", got, want)
 			}
-			busy := strings.Count(logged, busyWarning)
-			if tt.busy && busy == 0 {
-				t.Errorf("no warning says that %s", busyWarning)
-			}
-			// Browsers would keep the text of a file for days, going by its age
-			if tt.target == "/heavy/README.md" && temporary != busy {
-				t.Errorf("%d answers may not be stored, want the %d given while the server was busy", temporary, busy)
+			if strings.Contains(logged, busyWarning) {
+				t.Errorf("a warning says that %s, want room for all the visitors to one file", busyWarning)
 			}
 		})
 	}
 }
 
+func TestSteadyVisitorsToAHeavyFileLeaveRoomForOthers(t *testing.T) {
+	s := settingsRun{Files: map[string]string{
+		"heavy/README.md": slowMarkdown(0),
+		"plain/README.md": ordinaryPage,
+	}}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	const each = time.Second / 120
+	stop := time.Now().Add(5 * time.Second)
+	failures := make(chan error, 1)
+	var visitors sync.WaitGroup
+	visitors.Go(func() {
+		for time.Now().Before(stop) {
+			visitors.Go(func() {
+				got := visit(s, "/heavy/")
+				if got.err == nil && got.status == http.StatusOK {
+					return
+				}
+				select {
+				case failures <- fmt.Errorf("GET /heavy/ = %d, %w", got.status, got.err):
+				default:
+				}
+			})
+			time.Sleep(each)
+		}
+	})
+
+	time.Sleep(2 * time.Second)
+	for range 4 {
+		wantOrdinaryPageSoon(t, s)
+	}
+	visitors.Wait()
+
+	select {
+	case err := <-failures:
+		t.Error(err)
+	default:
+	}
+	if strings.Contains(s.output(), busyWarning) {
+		t.Errorf("a warning says that %s, want room for all the visitors to one file", busyWarning)
+	}
+}
+
+func TestManyHeavyMarkdownFilesAtOnce(t *testing.T) {
+	files := map[string]string{"plain/README.md": ordinaryPage}
+	const heavyFiles = 8
+	for i := range heavyFiles {
+		files[fmt.Sprintf("heavy-%d/README.md", i)] = slowMarkdown(i)
+	}
+	s := settingsRun{Files: files}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	answers := make(chan answer, heavyFiles)
+	for i := range heavyFiles {
+		go func() { answers <- visit(s, fmt.Sprintf("/heavy-%d/README.md", i)) }()
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	for range 3 {
+		wantOrdinaryPageSoon(t, s)
+	}
+
+	temporary := 0
+	for range heavyFiles {
+		got := <-answers
+		if got.err != nil || got.status != http.StatusOK || !strings.HasPrefix(got.body, "*a_ *a_ ") {
+			t.Errorf("GET a heavy file = %d %.20q, %v, want its text", got.status, got.body, got.err)
+		}
+		if got.cacheControl == "no-store" {
+			temporary++
+		}
+	}
+
+	logged := s.output()
+	if got := strings.Count(logged, "[WARNING]"); got != heavyFiles {
+		t.Errorf("the log has %d warnings, want one for each of the %d visitors who got no page", got, heavyFiles)
+	}
+	// Browsers would keep the text of a file for days, going by its age
+	if busy := strings.Count(logged, busyWarning); busy == 0 || busy != temporary {
+		t.Errorf("%d answers may not be stored, want the ones given while the server was busy, which are %d and more than none", temporary, busy)
+	}
+}
+
+// visitWithoutReading asks for target, and reads no more than the first line of
+// the answer. The visitor stays until the connection is closed.
+func visitWithoutReading(s *settingsServer, target string) (net.Conn, error) {
+	conn, err := net.Dial("tcp", s.addr())
+	if err != nil {
+		return nil, err
+	}
+	conn.(*net.TCPConn).SetReadBuffer(4 << 10)
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", target)
+	_, err = bufio.NewReader(conn).ReadString('\n')
+	return conn, err
+}
+
 func TestLargeMarkdownPagesNobodyReads(t *testing.T) {
 	s := settingsRun{Files: map[string]string{
 		"larger/README.md":  drawsLargePage(64 << 10),
-		"smaller/README.md": drawsLargePage(36 << 10), // under the 5 MB that get an ETag
+		"smaller/README.md": drawsLargePage(40 << 10), // under the 5 MB that get an ETag
+		"other/README.md":   drawsLargePage(64<<10 - 1),
 		"plain/README.md":   ordinaryPage,
 	}}.start(t, settingsBuild(t))
 	s.serving(t)
 
-	started := make(chan error, manyVisitors)
-	visitors := make([]net.Conn, 0, manyVisitors)
-	for i := range manyVisitors {
-		conn, err := net.Dial("tcp", s.addr())
-		if err != nil {
-			t.Fatal(err)
+	stay := func(targets []string, count int) {
+		started := make(chan error, count)
+		for i := range count {
+			go func() {
+				conn, err := visitWithoutReading(s, targets[i%len(targets)])
+				if conn != nil {
+					t.Cleanup(func() { conn.Close() })
+				}
+				started <- err
+			}()
 		}
-		defer conn.Close()
-		conn.(*net.TCPConn).SetReadBuffer(4 << 10)
-		visitors = append(visitors, conn)
-
-		go func() {
-			fmt.Fprintf(conn, "GET /%s/ HTTP/1.1\r\nHost: localhost\r\n\r\n", []string{"larger", "smaller"}[i%2])
-			conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-			_, err := bufio.NewReader(conn).ReadString('\n')
-			started <- err
-		}()
+		for range count {
+			if err := <-started; err != nil {
+				t.Fatalf("reading the first line of an answer: %v", err)
+			}
+		}
 	}
-	for range manyVisitors {
-		if err := <-started; err != nil {
+
+	stay([]string{"/larger/"}, 3)
+	for _, target := range []string{"/larger/", "/smaller/", "/other/"} {
+		if got := s.get(t, target, "", "", ""); !strings.Contains(got.Body, drawnPage) {
+			t.Errorf("GET %s = %d without its README, want the page while a few visitors don't read theirs", target, got.Status)
+		}
+	}
+	wantOrdinaryPageSoon(t, s)
+
+	stay([]string{"/larger/", "/smaller/"}, manyVisitors)
+	wantOrdinaryPageSoon(t, s)
+	wantPeakMemory(t, s, memoryForMany)
+}
+
+func TestManyLargeMarkdownPagesTakeLittleMemory(t *testing.T) {
+	const pages = 14
+	files := map[string]string{"plain/README.md": ordinaryPage}
+	for i := range pages {
+		files[fmt.Sprintf("large-%d/README.md", i)] = drawsLargePage(64<<10 - i)
+	}
+	s := settingsRun{Files: files}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	for i := range pages {
+		if got := s.get(t, fmt.Sprintf("/large-%d/", i), "", "", ""); !strings.Contains(got.Body, drawnPage) {
+			t.Errorf("GET /large-%d/ = %d without its README, want the page, as nobody holds another", i, got.Status)
+		}
+	}
+
+	var visitors []net.Conn
+	for i := range pages {
+		conn, err := visitWithoutReading(s, fmt.Sprintf("/large-%d/", i))
+		if err != nil {
 			t.Fatalf("reading the first line of an answer: %v", err)
 		}
+		defer conn.Close()
+		visitors = append(visitors, conn)
 	}
-
-	if got := s.get(t, "/plain/", "", "", ""); !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
-		t.Errorf("GET /plain/ = %d without its README, want the page while others are not read", got.Status)
-	}
+	wantOrdinaryPageSoon(t, s)
 	wantPeakMemory(t, s, memoryForMany)
 
 	// Large pages are drawn again once the visitors who held them are gone
 	for _, conn := range visitors {
 		conn.Close()
 	}
+	last := fmt.Sprintf("/large-%d/", pages-1)
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if got := s.get(t, "/larger/", "", "", ""); strings.Contains(got.Body, drawnPage) {
-			return
+		if got := s.get(t, last, "", "", ""); strings.Contains(got.Body, drawnPage) {
+			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("GET /larger/ shows no README after the other visitors left")
+			t.Fatalf("GET %s shows no README after the other visitors left", last)
 		}
+	}
+
+	if !strings.Contains(s.output(), busyWarning) {
+		t.Errorf("no warning says that %s, want a limit on the pages that visitors hold", busyWarning)
 	}
 }
 

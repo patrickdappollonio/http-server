@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha1"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -482,58 +484,106 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 	}
 }
 
-func TestVisitorsWhoLeaveStopTheWorkForThem(t *testing.T) {
-	const visitors = 5
+// A client can close its sending side as soon as it has sent its request, and
+// the server can't tell it from one that left.
+func TestVisitorsWhoStopSendingGetTheirPage(t *testing.T) {
+	// Drawing this page takes longer than it takes to notice
+	files := map[string]string{"folder/README.md": strings.Repeat("#\n", 60_000)}
+	addr := startSite(t, &Server{Path: newSite(t, files)})
 
-	tests := []struct {
-		name    string
-		size    string
-		content string
-		stays   bool // whether another visitor stays, with the turn the others wait for
-	}{
-		{name: "marks of emphasis", size: "256K", content: strings.Repeat("*a_ ", 64<<10)},
-		{name: "short paragraphs", size: "16M", content: strings.Repeat("a\n\n", 5<<20)},
-		{name: "while they wait", size: "256K", content: strings.Repeat("*a_ ", 64<<10), stays: true},
+	for _, target := range []string{"/folder/", "/folder/README.md"} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+		if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		answer, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(answer), "HTTP/1.1 200 ") || !strings.Contains(string(answer), `id="heading-59999"`) {
+			t.Errorf("GET %s from a client that stopped sending = %d bytes that start with %.40q, want the page", target, len(answer), answer)
+		}
+	}
+}
+
+func TestMarkdownPageIsNeverOutOfDate(t *testing.T) {
+	dir := newSite(t, map[string]string{"README.md": "one *day* <b>x</b>\n"})
+	addr := startSite(t, &Server{Path: dir})
+	withHTML := startSite(t, &Server{Path: dir, MarkdownAllowHTML: true})
+	smaller := startSite(t, &Server{Path: dir, MarkdownMaxSize: "10"})
+
+	location := filepath.Join(dir, "README.md")
+	info, err := os.Stat(location)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var logged serverLog
-			files := map[string]string{"folder/README.md": tt.content}
-			addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: tt.size})
+	for _, word := range []string{"one", "two", "one"} {
+		// Neither the size nor the time of the file tells the versions apart
+		if err := os.WriteFile(location, []byte(word+" *day* <b>x</b>\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(location, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
 
-			if tt.stays {
-				answered := make(chan struct{})
-				go func() {
-					defer close(answered)
-					_, _ = send(addr, http.MethodGet, "/folder/")
-				}()
-				defer func() { <-answered }()
-				time.Sleep(200 * time.Millisecond)
-			}
-
-			for i := range visitors {
-				conn, err := net.Dial("tcp", addr)
-				if err != nil {
-					t.Fatal(err)
+		for range 2 {
+			for _, target := range []string{"/", "/README.md"} {
+				want := word + " <em>day</em> <!-- raw HTML omitted -->x"
+				if got := get(t, addr, target); !strings.Contains(got.body, want) {
+					t.Errorf("GET %s after the file changed to %q = %d without %q", target, word, got.status, want)
 				}
-				defer conn.Close()
-				target := []string{"/folder/", "/folder/README.md"}[i%2]
-				if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
-					t.Fatal(err)
+				want = word + " <em>day</em> <b>x</b>"
+				if got := get(t, withHTML, target); !strings.Contains(got.body, want) {
+					t.Errorf("GET %s from a server that allows HTML = %d without %q", target, got.status, want)
 				}
-				time.AfterFunc(300*time.Millisecond, func() { conn.Close() })
+			}
+			wantBody(t, smaller, "/README.md", word+" *day* <b>x</b>\n")
+		}
+	}
+}
+
+func TestLargeMarkdownPagesHaveAnETagUpToItsLimit(t *testing.T) {
+	files := map[string]string{
+		"tagged/README.md":   strings.Repeat("#\n", 20_000), // 2 MB
+		"untagged/README.md": strings.Repeat("#\n", 60_000), // 7 MB, over the 5 MB that get one
+	}
+
+	for _, disabled := range []bool{false, true} {
+		addr := startSite(t, &Server{Path: newSite(t, files), ETagDisabled: disabled, GzipEnabled: true})
+
+		for _, target := range []string{"/tagged/", "/tagged/README.md", "/untagged/", "/untagged/README.md"} {
+			page := get(t, addr, target)
+			if page.status != http.StatusOK || !strings.Contains(page.body, `id="heading-19999"`) || !strings.HasSuffix(page.body, "</html>\n") {
+				t.Fatalf("GET %s = %d with %d bytes, want 200 with the whole page", target, page.status, len(page.body))
 			}
 
-			// The log has a request once the server is done with it
-			time.Sleep(1500 * time.Millisecond)
-			if got := strings.Count(logged.String(), "served in"); got != visitors {
-				t.Errorf("the server is done with %d requests a second after %d visitors left, want all", got, visitors)
+			var want []string
+			if !disabled && strings.HasPrefix(target, "/tagged/") {
+				want = []string{fmt.Sprintf(`"%x"`, sha1.Sum([]byte(page.body)))}
 			}
-			if strings.Contains(logged.String(), "[WARNING]") {
-				t.Errorf("the log warns about visitors who left: %q", logged.String())
+			if got := page.header.Values("ETag"); !slices.Equal(got, want) {
+				t.Errorf("GET %s with ETags disabled %v has the ETags %q, want %q", target, disabled, got, want)
 			}
-		})
+			if got := request(t, addr, http.MethodHead, target); got.status != http.StatusOK || !slices.Equal(got.header.Values("ETag"), want) || got.body != "" {
+				t.Errorf("HEAD %s = %d with the ETags %q and %d bytes, want 200 with %q alone", target, got.status, got.header.Values("ETag"), len(got.body), want)
+			}
+			for _, etag := range want {
+				if got := get(t, addr, target, "If-None-Match: "+etag); got.status != http.StatusNotModified || got.body != "" || got.header.Get("ETag") != etag {
+					t.Errorf("GET %s with its ETag = %d with %d bytes, want 304 alone", target, got.status, len(got.body))
+				}
+			}
+		}
 	}
 }
 
