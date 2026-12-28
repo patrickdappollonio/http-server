@@ -179,6 +179,11 @@ type notModifiedWriter struct {
 	ending string
 }
 
+// Unwrap returns the http.ResponseWriter that w writes to.
+func (w *notModifiedWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *notModifiedWriter) WriteHeader(statusCode int) {
 	if statusCode == http.StatusNotModified {
