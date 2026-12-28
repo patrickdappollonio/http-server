@@ -104,6 +104,30 @@ func FieldToValidationError(field validator.FieldError) *ValidationError {
 	return err
 }
 
+// SettingError is a startup error about the value given for a setting, named as
+// its flag. The message shows the value only when it is harmless.
+type SettingError struct {
+	Setting string
+	Value   string
+	Source  string // where the value was read from, when known
+	Problem string // what is wrong with the value, without the value
+	Other   string // another setting whose value Problem mentions, if any
+}
+
+// Error implements the error interface
+func (e *SettingError) Error() string {
+	var from string
+	if e.Source != "" {
+		from = ", read from " + e.Source + ","
+	}
+
+	if quoted, ok := HarmlessValue(e.Setting, e.Value); ok {
+		return fmt.Sprintf("the value %s of the %q setting%s cannot be used: %s", quoted, e.Setting, from, e.Problem)
+	}
+
+	return fmt.Sprintf("the value of the %q setting%s cannot be used, and is not shown because it may hold a secret: %s", e.Setting, from, e.Problem)
+}
+
 // isSensitive reports whether a setting, named as its flag, keeps its value out
 // of startup errors. All do, but for those with a Server field that says otherwise.
 func isSensitive(setting string) bool {

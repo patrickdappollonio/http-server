@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
@@ -74,33 +75,17 @@ func (s *Server) Validate() error {
 
 	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
-		return errors.New("unable to set custom 404 status code if no custom page was set")
+		return &SettingError{
+			Setting: "custom-404-code",
+			Value:   strconv.Itoa(s.CustomNotFoundStatusCode),
+			Problem: "it needs a custom 404 page: set the \"custom-404\" setting too, or remove this one",
+		}
 	}
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
 		if _, err := s.resolveNotFoundPage(); err != nil {
-			page := shown("custom-404", s.CustomNotFoundPage)
-
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("custom not found file %s does not exist", page)
-			}
-
-			if errors.Is(err, errNotPublic) {
-				return fmt.Errorf("custom not found file %s cannot be used: %s", page, s.notFoundPageProblem(err))
-			}
-
-			// The cause repeats the path
-			if MayHoldSecret(s.CustomNotFoundPage) {
-				return fmt.Errorf("unable to process custom 404 page at %s", page)
-			}
-
-			// It can also name the file that a link leads to
-			if failed, ok := errors.AsType[*fs.PathError](err); ok && MayHoldSecret(failed.Path) {
-				err = failed.Err
-			}
-
-			return fmt.Errorf("unable to process custom 404 page at %s: %w", page, err)
+			return &SettingError{Setting: "custom-404", Value: s.CustomNotFoundPage, Problem: s.notFoundPageProblem(err)}
 		}
 	}
 
@@ -114,10 +99,12 @@ func (s *Server) Validate() error {
 	stylesheet, inPath := fileInPath(s.Path, s.CustomCSS)
 	if s.CustomCSS != "" {
 		if !inPath {
-			return fmt.Errorf(
-				"css file path %s is outside the server's path %s: it must be served from the server itself",
-				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
-			)
+			return &SettingError{
+				Setting: "custom-css-file",
+				Value:   s.CustomCSS,
+				Problem: fmt.Sprintf("it is outside the server's path %s: it must be served from the server itself", shown("path", s.Path)),
+				Other:   "path",
+			}
 		}
 	}
 
@@ -164,19 +151,42 @@ func (s *Server) Validate() error {
 		}
 
 		if hidden || err != nil {
-			return fmt.Errorf(
-				"css file %s can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
-				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
-			)
+			return &SettingError{
+				Setting: "custom-css-file",
+				Value:   s.CustomCSS,
+				Problem: fmt.Sprintf(
+					"it can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
+					shown("path", s.Path),
+				),
+				Other: "path",
+			}
 		}
 	}
 
 	return nil
 }
 
-// notFoundPageProblem says why the custom 404 page, refused with err, can't be
-// shown to visitors, and what to do when only its name is the problem.
+// notFoundPageProblem says why the custom 404 page, which failed with err, can't
+// be used, and what to do when only its name is the problem.
 func (s *Server) notFoundPageProblem(err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return "it does not exist"
+	}
+
+	if !errors.Is(err, errNotPublic) {
+		// The cause repeats the path
+		if MayHoldSecret(s.CustomNotFoundPage) {
+			return "the server can't access it"
+		}
+
+		// It can also name the file that a link leads to
+		if failed, ok := errors.AsType[*fs.PathError](err); ok && MayHoldSecret(failed.Path) {
+			err = failed.Err
+		}
+
+		return "the server can't access it: " + err.Error()
+	}
+
 	if errors.Is(err, errFolder) {
 		return "it is a folder"
 	}
@@ -215,7 +225,7 @@ func (s *Server) validateServedFolder() error {
 		err = pathErr.Err
 	}
 
-	return fmt.Errorf("unable to read the served folder %s: %w", shown("path", s.Path), err)
+	return &SettingError{Setting: "path", Value: s.Path, Problem: "the server can't read the folder: " + err.Error()}
 }
 
 var reIsPathPrefix = regexp.MustCompile(`^/[\w\-\_]+(/[\w\-\_]+)*/$`)

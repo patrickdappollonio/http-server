@@ -465,19 +465,25 @@ func settingSource(f *pflag.Flag) string {
 // unusableValue reports a value that can't be used for a setting, with where it
 // was read from and what the setting accepts, and shows it only if it's harmless.
 func unusableValue(f *pflag.Flag, value, accepted string) error {
-	if quoted, ok := server.HarmlessValue(f.Name, value); ok {
-		return fmt.Errorf("the value %s of the %q setting, read from %s, cannot be used: %s", quoted, f.Name, settingSource(f), accepted)
-	}
-
-	return fmt.Errorf(
-		"the value of the %q setting, read from %s, cannot be used, and is not shown because it may hold a secret: %s",
-		f.Name, settingSource(f), accepted,
-	)
+	return &server.SettingError{Setting: f.Name, Value: value, Source: settingSource(f), Problem: accepted}
 }
 
 // withSources rewrites the problems that validating the server found in single
 // settings, to say where their values were read from.
 func withSources(flags *pflag.FlagSet, err error) error {
+	if invalid, ok := errors.AsType[*server.SettingError](err); ok {
+		// A default was not read from anywhere
+		if f := flags.Lookup(invalid.Setting); f != nil && f.Changed {
+			invalid.Source = settingSource(f)
+		}
+
+		if other := flags.Lookup(invalid.Other); other != nil && other.Changed {
+			return fmt.Errorf("%w (the %q setting was read from %s)", invalid, other.Name, settingSource(other))
+		}
+
+		return invalid
+	}
+
 	found, ok := errors.AsType[*server.MultiError](err)
 	if !ok {
 		return err
