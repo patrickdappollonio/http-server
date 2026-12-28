@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -198,7 +199,9 @@ func (w *lengthWriter) Write(p []byte) (int, error) {
 // cutOff makes the server close the connection of w where it would end the
 // answer. A deadline does it, not a panic, which would skip the log line.
 func cutOff(w http.ResponseWriter) {
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0)); err != nil {
+	// net/http has already closed the connection of a visitor who left.
+	err := http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0))
+	if err != nil && !errors.Is(err, net.ErrClosed) {
 		panic(http.ErrAbortHandler)
 	}
 }
