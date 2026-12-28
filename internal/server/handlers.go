@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -181,11 +182,14 @@ func (s *Server) serveReadError(err error, location string, w http.ResponseWrite
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	err := s.renderMarkdownFile(f, &markdownContent)
+	err := s.renderMarkdownFile(r.Context(), f, &markdownContent)
 	if errors.Is(err, mdrendering.ErrOverLimit) {
 		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)
 		s.serveMarkdownText(f, requestedPath, w, r)
 		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return // the visitor left
 	}
 	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
@@ -377,10 +381,13 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	err = s.findAndGenerateMarkdown(name, files, &markdownContent)
+	err = s.findAndGenerateMarkdown(r.Context(), name, files, &markdownContent)
 	if errors.Is(err, mdrendering.ErrOverLimit) {
 		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
 		err = nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return // the visitor left
 	}
 	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)

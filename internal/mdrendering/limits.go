@@ -3,6 +3,7 @@ package mdrendering
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -66,25 +67,31 @@ func LimitsFor(size int64) Limits {
 	}
 }
 
-// Convert writes source to w as HTML, or returns ErrOverLimit and leaves w empty.
-func Convert(source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.Option) (err error) { //nolint:nonamedreturns // set after a panic
+// Convert writes source to w as HTML. It returns ErrOverLimit for a file over
+// one of limits, or why ctx ended if that happens first, and leaves w empty.
+func Convert(ctx context.Context, source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.Option) (err error) { //nolint:nonamedreturns // set after a panic
 	if int64(len(source)) > limits.Size {
 		return fmt.Errorf("%w: it is larger than %s", ErrOverLimit, common.Humansize(limits.Size))
 	}
 
+	ctx, cancel := context.WithTimeoutCause(ctx, maxTime, fmt.Errorf("%w: it takes longer than %s", ErrOverLimit, maxTime))
+	defer cancel()
+
 	reader := text.NewReader(source)
-	m := &meter{Context: parser.NewContext(), reader: reader, limits: limits, left: limits, deadline: time.Now().Add(maxTime)}
+	m := &meter{Context: parser.NewContext(), ctx: ctx, reader: reader, limits: limits, left: limits}
 
 	// goldmark can't be told to stop, and goes on after a write fails
 	defer func() {
-		if stopped := recover(); stopped != nil {
-			over, ok := stopped.(overLimit)
-			if !ok {
-				panic(stopped)
-			}
-
+		switch stopped := recover().(type) {
+		case nil:
+		case overLimit:
 			w.Reset()
-			err = fmt.Errorf("%w: %s", ErrOverLimit, over)
+			err = fmt.Errorf("%w: %s", ErrOverLimit, stopped)
+		case ended:
+			w.Reset()
+			err = stopped.cause
+		default:
+			panic(stopped)
 		}
 	}()
 
@@ -99,21 +106,24 @@ func Convert(source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.
 // overLimit is the panic that ends a conversion, and says which limit it is over.
 type overLimit string
 
+// ended is the panic that ends a conversion whose context did.
+type ended struct{ cause error }
+
 // meter stops a conversion that goes over a limit. The parser uses it as its
 // context, so it sees every block that opens and every line.
 type meter struct {
 	parser.Context
-	reader   text.Reader // of the blocks
-	line     int         // the last one counted
-	limits   Limits
-	left     Limits
-	escapes  int // escaped pipes in all tables
-	deadline time.Time
+	ctx     context.Context
+	reader  text.Reader // of the blocks
+	line    int         // the last one counted
+	limits  Limits
+	left    Limits
+	escapes int // escaped pipes in all tables
 }
 
 func (m *meter) checkTime() {
-	if time.Now().After(m.deadline) {
-		panic(overLimit(fmt.Sprintf("it takes longer than %s", maxTime)))
+	if m.ctx.Err() != nil {
+		panic(ended{context.Cause(m.ctx)})
 	}
 }
 

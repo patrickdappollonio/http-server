@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -28,8 +29,9 @@ var allowedIndexFiles = []string{"README.md", "README.markdown", "readme.md", "r
 const DefaultMarkdownMaxSize = "128K"
 
 // renderMarkdownFile renders an open markdown file. It fails with
-// mdrendering.ErrOverLimit for one that takes too much to render.
-func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
+// mdrendering.ErrOverLimit for one that takes too much to render, and stops
+// when ctx ends.
+func (s *Server) renderMarkdownFile(ctx context.Context, f *os.File, v *bytes.Buffer) error {
 	limits := mdrendering.LimitsFor(s.markdownMaxBytes)
 
 	source, err := io.ReadAll(io.LimitReader(f, limits.Size+1))
@@ -47,7 +49,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 	}
 
 	// Render the markdown
-	err = mdrendering.Convert(source, v, limits,
+	err = mdrendering.Convert(ctx, source, v, limits,
 		goldmark.WithExtensions(
 			extension.GFM, // enables Table, Strikethrough, Linkify and TaskList
 			extension.Footnote,
@@ -72,7 +74,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 
 // generateMarkdown generates the markdown needed to render the content
 // in the directory listing page
-func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInfo, placeholder *bytes.Buffer) error {
+func (s *Server) findAndGenerateMarkdown(ctx context.Context, pathLocation string, files []os.FileInfo, placeholder *bytes.Buffer) error {
 	// Check if markdown is enabled or not, if not, don't bother running
 	// the rest of the code
 	if s.DisableMarkdown {
@@ -106,7 +108,7 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 	}
 	defer f.Close()
 
-	return s.renderMarkdownFile(f, placeholder)
+	return s.renderMarkdownFile(ctx, f, placeholder)
 }
 
 // generateBannerMarkdown generates the markdown needed to render the banner
