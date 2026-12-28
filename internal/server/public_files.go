@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -356,14 +357,6 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 	}
 
 	links := linkTargets{}
-	root, err := evalLinks(links, served)
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
-	}
-	folder, err := os.Stat(root)
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
-	}
 	location, err := evalLinks(links, page)
 	if err != nil {
 		return "", "", err
@@ -374,6 +367,23 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 	}
 	if err := s.checkPublicFile(os.Lstat(location)); err != nil {
 		return "", "", err
+	}
+
+	// The copy keeps the links that lead to the served folder alone out of
+	// those on the way to the page.
+	root, err := evalLinks(maps.Clone(links), served)
+	var folder os.FileInfo
+	if err == nil {
+		folder, err = os.Stat(root)
+	}
+	if err != nil {
+		// Without the served folder, no link can be told to lie outside it.
+		for _, target := range links {
+			if target != "" {
+				return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
+			}
+		}
+		return "", location, nil
 	}
 
 	// The operator chose the page, but not where links in the served folder lead.
