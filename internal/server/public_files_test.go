@@ -1231,10 +1231,15 @@ func TestRefusedFilesAreLoggedWithTheReason(t *testing.T) {
 		{name: "a folder named like an index file", target: "/index/", file: "index.html", wants: []string{"refused to serve", "is a folder"}},
 		{name: "a missing file", target: "/missing.txt", file: "missing.txt", wants: []string{"attempted to access non-existent path: "}},
 		{name: "a broken link", target: "/links/broken.txt", file: "broken.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a path below a file", target: "/page.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
 		{name: "a path below a file behind a link", target: "/links/page.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
 		{name: "a path below a file outside behind a link", target: "/links/outside.txt/foo", file: "foo", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name that is too long", target: "/folder/" + longName, file: longName, wants: []string{"attempted to access non-existent path: "}},
 		{name: "a name that is too long behind a link", target: "/links/folder/" + longName, file: longName, wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name with a zero byte", target: "/folder/zero%00byte", file: "zero", wants: []string{"attempted to access non-existent path: "}},
 		{name: "a name with a zero byte behind a link", target: "/links/folder/zero%00byte", file: "zero", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name with a question mark", target: "/folder/what%3F.txt", file: "what?.txt", wants: []string{"attempted to access non-existent path: "}},
+		{name: "a name with a question mark behind a link", target: "/links/folder/what%3F.txt", file: "what?.txt", wants: []string{"attempted to access non-existent path: "}},
 		{name: "an index file that links to a name that is too long", target: "/long/", file: "index.html", wants: []string{"attempted to access non-existent path: "}},
 	}
 
