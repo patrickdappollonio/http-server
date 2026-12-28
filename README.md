@@ -103,7 +103,7 @@ Flags:
       --disable-etag                        disable etag header generation
       --disable-markdown                    disable the markdown rendering feature
       --disable-redirects                   disable redirection file handling
-      --ensure-unexpired-jwt                enable time validation for JWT claims "exp" and "nbf"
+      --ensure-unexpired-jwt                require JWT tokens to carry the claims "exp" and "iat", and check them and "nbf", if present, against the current time
       --etag-max-size string                maximum size for etag header generation, where bigger size = more memory usage (default "5M")
       --force-download-extensions strings   file extensions that should be downloaded instead of displayed in browser
       --gzip                                enable gzip compression for supported content-types
