@@ -11,6 +11,7 @@ priv fn read_section(fd: std.os.Fd, start: u64, size: u64, mut out: std.bytes.By
 }
 
 priv const FILE_CHUNK: u64 = 131072
+priv const LARGE_CHUNK: u64 = 512 * 1024
 
 @derive(Copy)
 priv struct GzipStream {
