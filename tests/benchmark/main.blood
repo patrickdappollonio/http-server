@@ -447,6 +447,10 @@ priv fn schedule(jobs: Vec<Workload>, opts: Options, index: u64) -> Vec<Run> {
     runs
 }
 
+priv fn workload_error(work: Workload, error: str) -> str {
+    "${work.name} (${work.target}) — $error"
+}
+
 priv fn sample(mut server: Server, run: Run, root: str, jobs: Vec<Workload>, opts: Options)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     let port = free_port()?
@@ -473,7 +477,10 @@ priv fn sample(mut server: Server, run: Run, root: str, jobs: Vec<Workload>, opt
                 Failure { message } => message,
                 std.sys.IoError { kind, .. } => kind.message(),
             }
-            if !error.is_empty() { fail Failure { message: "${work.name} (${work.target}) — $error" } }
+            if !error.is_empty() {
+                if opts.mixed { error = workload_error(work, error) }
+                fail Failure { message: error }
+            }
         }
         if opts.server_metrics {
             let status = std.sys.Fs.read_text("/proc/$pid/status") ?? fail Failure { message: "cannot read /proc/$pid/status" }
@@ -578,6 +585,7 @@ priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
                 std.sys.IoError { kind, path, .. } => "$path ${kind.message()}",
             }
             if !error.is_empty() {
+                if !opts.mixed { error = workload_error(jobs[run.start], error) }
                 fail Failure { message: "${servers[i].label} sample ${index + 1} (${servers[i].path}) — $error" }
             }
         }
