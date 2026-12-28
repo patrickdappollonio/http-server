@@ -342,14 +342,16 @@ func reloadDownload(t *testing.T, s *reloadSite) func() (int64, error) {
 func TestReloadLeavesRequestsInProgressAlone(t *testing.T) {
 	const size = 32 << 20
 
+	// The files served are in a folder of their own: a listing fails when a file
+	// goes away while it is made, as the ones that write leaves for a moment do.
 	pages := map[string]string{}
 	for _, name := range []string{"one", "two"} {
-		pages[name] = fmt.Sprintf("title: title %[1]s\nbanner: banner %[1]s\n", name)
+		pages[name] = fmt.Sprintf("path: site\ntitle: title %[1]s\nbanner: banner %[1]s\n", name)
 	}
 
 	s := reloadStart(t, loggingBuild(t), map[string]string{
 		".http-server.yaml": pages["one"],
-		"big.bin":           strings.Repeat("0123456789abcdef", size/16),
+		"site/big.bin":      strings.Repeat("0123456789abcdef", size/16),
 		"small/page.txt":    "page",
 	}, nil)
 
