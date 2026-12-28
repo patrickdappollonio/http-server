@@ -984,6 +984,50 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// A link with a harmless name can lead to a path that would not be shown as a value
+	const secretFolder = "password=hunter2-fake"
+
+	linked := []struct {
+		name   string
+		files  map[string]string
+		setup  func(t *testing.T, dir string)
+		reason string
+	}{
+		{"with a file in the way", map[string]string{secretFolder: "fake text"}, nil, "not a directory"},
+		{
+			"in a folder that can't be entered", map[string]string{secretFolder + "/x.html": "fake page"},
+			func(t *testing.T, dir string) {
+				location := filepath.Join(dir, secretFolder)
+				if err := os.Chmod(location, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(location, 0o755) })
+				if _, err := os.Stat(filepath.Join(location, "x.html")); err == nil {
+					t.Skip("this user can enter a folder whatever its mode")
+				}
+			},
+			"permission denied",
+		},
+	}
+
+	for _, tt := range linked {
+		t.Run("a custom 404 page that links to a path that may hold a secret, "+tt.name+", stops startup without printing that path", func(t *testing.T) {
+			out := settingsRun{
+				Files: tt.files,
+				Args:  []string{"--custom-404", "404-fake.html"},
+				Setup: func(t *testing.T, dir string) {
+					settingsLink(secretFolder+"/x.html", "404-fake.html")(t, dir)
+					if tt.setup != nil {
+						tt.setup(t, dir)
+					}
+				},
+			}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\"404-fake.html\"", tt.reason)
+			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
 	visible := []struct {
 		name string
 		run  settingsRun
