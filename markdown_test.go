@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMarkdownHTMLNeedsItsSetting(t *testing.T) {
@@ -136,6 +141,183 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const (
+	drawnPage    = `class="markdown-body"`
+	ordinaryPage = "Welcome *visitor*.\n"
+	manyVisitors = 100
+	busyWarning  = "the server is busy"
+
+	// memoryForMany is what the program can take for that many visitors, in kB
+	memoryForMany = 400_000
+)
+
+// drawsLargePage returns a file of titles, drawn as about 120 bytes for each.
+func drawsLargePage(titles int) string { return strings.Repeat("#\n", titles) }
+
+// wantPeakMemory fails if the program ever took more memory than that.
+func wantPeakMemory(t *testing.T, s *settingsServer, kilobytes int) {
+	t.Helper()
+
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", s.cmd.Process.Pid))
+	if err != nil {
+		t.Logf("the memory of a program can't be read here: %v", err)
+		return
+	}
+
+	_, peak, _ := strings.Cut(string(status), "VmHWM:")
+	fields := strings.Fields(peak)
+	if len(fields) == 0 {
+		t.Fatalf("no peak memory in %q", status)
+	}
+	got, err := strconv.Atoi(fields[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the program took up to %d kB", got)
+	if got > kilobytes {
+		t.Errorf("the program took up to %d kB, want at most %d kB", got, kilobytes)
+	}
+}
+
+func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
+	bin := settingsBuild(t)
+
+	tests := []struct {
+		name    string
+		content string
+		target  string
+		busy    bool // some visitors are sure to find the server busy
+	}{
+		{name: "a listing with a small README that draws a large page", content: drawsLargePage(64 << 10), target: "/heavy/"},
+		{name: "a file that takes too long", content: strings.Repeat("*a_ ", 32<<10), target: "/heavy/README.md", busy: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{
+				"heavy/README.md": tt.content,
+				"plain/README.md": ordinaryPage,
+			}}.start(t, bin)
+			s.serving(t)
+
+			type answer struct {
+				status       int
+				body         string
+				cacheControl string
+				err          error
+			}
+			answers := make(chan answer, manyVisitors)
+			for range manyVisitors {
+				go func() {
+					client := &http.Client{Timeout: 60 * time.Second}
+					res, err := client.Get("http://" + s.addr() + tt.target)
+					if err != nil {
+						answers <- answer{err: err}
+						return
+					}
+					defer res.Body.Close()
+					body, err := io.ReadAll(res.Body)
+					answers <- answer{res.StatusCode, string(body), res.Header.Get("Cache-Control"), err}
+				}()
+			}
+
+			time.Sleep(200 * time.Millisecond)
+			for range 3 {
+				if got := s.get(t, "/plain/", "", "", ""); !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
+					t.Errorf("GET /plain/ = %d without its README, want the page of a visitor with an ordinary file", got.Status)
+				}
+			}
+
+			withoutPage, temporary := 0, 0
+			for range manyVisitors {
+				got := <-answers
+				if got.err != nil || got.status != http.StatusOK {
+					t.Fatalf("GET %s = %d, %v, want 200", tt.target, got.status, got.err)
+				}
+				if strings.Contains(got.body, drawnPage) {
+					continue
+				}
+
+				withoutPage++
+				if got.cacheControl == "no-store" {
+					temporary++
+				}
+				if tt.target == "/heavy/README.md" && got.body != tt.content {
+					t.Errorf("GET %s = %d other bytes, want a page or the text", tt.target, len(got.body))
+				}
+				if tt.target == "/heavy/" && !strings.Contains(got.body, `href="/heavy/README.md"`) {
+					t.Errorf("GET %s lists no files, want a listing", tt.target)
+				}
+			}
+			wantPeakMemory(t, s, memoryForMany)
+
+			logged := s.output()
+			if got := strings.Count(logged, "[WARNING]"); got != withoutPage {
+				t.Errorf("the log has %d warnings, want one for each of the %d visitors who got no page", got, withoutPage)
+			}
+			busy := strings.Count(logged, busyWarning)
+			if tt.busy && busy == 0 {
+				t.Errorf("no warning says that %s", busyWarning)
+			}
+			// Browsers would keep the text of a file for days, going by its age
+			if tt.target == "/heavy/README.md" && temporary != busy {
+				t.Errorf("%d answers may not be stored, want the %d given while the server was busy", temporary, busy)
+			}
+		})
+	}
+}
+
+func TestLargeMarkdownPagesNobodyReads(t *testing.T) {
+	s := settingsRun{Files: map[string]string{
+		"larger/README.md":  drawsLargePage(64 << 10),
+		"smaller/README.md": drawsLargePage(36 << 10), // under the 5 MB that get an ETag
+		"plain/README.md":   ordinaryPage,
+	}}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	started := make(chan error, manyVisitors)
+	visitors := make([]net.Conn, 0, manyVisitors)
+	for i := range manyVisitors {
+		conn, err := net.Dial("tcp", s.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.(*net.TCPConn).SetReadBuffer(4 << 10)
+		visitors = append(visitors, conn)
+
+		go func() {
+			fmt.Fprintf(conn, "GET /%s/ HTTP/1.1\r\nHost: localhost\r\n\r\n", []string{"larger", "smaller"}[i%2])
+			conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+			_, err := bufio.NewReader(conn).ReadString('\n')
+			started <- err
+		}()
+	}
+	for range manyVisitors {
+		if err := <-started; err != nil {
+			t.Fatalf("reading the first line of an answer: %v", err)
+		}
+	}
+
+	if got := s.get(t, "/plain/", "", "", ""); !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
+		t.Errorf("GET /plain/ = %d without its README, want the page while others are not read", got.Status)
+	}
+	wantPeakMemory(t, s, memoryForMany)
+
+	// Large pages are drawn again once the visitors who held them are gone
+	for _, conn := range visitors {
+		conn.Close()
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if got := s.get(t, "/larger/", "", "", ""); strings.Contains(got.Body, drawnPage) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("GET /larger/ shows no README after the other visitors left")
+		}
 	}
 }
 
