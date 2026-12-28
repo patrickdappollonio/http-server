@@ -224,10 +224,9 @@ var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 // reYAMLRepeated finds the line of a name the parser met for the second time.
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
-// readSettingsFile loads the settings file from the working directory
-// into v and its identity into srv, and returns its absolute path, its contents
-// and its text, or an empty path if there is no settings file. A file that exists
-// but cannot be used is an error, which never quotes the file's contents.
+// readSettingsFile loads the settings file of the working directory into v and its identity
+// into srv, and returns its absolute path, contents and text, or an empty path without one.
+// The error for a file that exists but cannot be used never quotes its contents.
 func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
@@ -483,7 +482,7 @@ func withSources(flags *pflag.FlagSet, err error) error {
 		}
 
 		if other := flags.Lookup(invalid.Other); other != nil && other.Changed {
-			return fmt.Errorf("%w (the %q setting was read from %s)", invalid, other.Name, settingSource(other))
+			invalid.OtherSource = settingSource(other)
 		}
 
 		return invalid

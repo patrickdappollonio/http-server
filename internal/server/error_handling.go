@@ -107,11 +107,12 @@ func FieldToValidationError(field validator.FieldError) *ValidationError {
 // SettingError is a startup error about the value given for a setting, named as
 // its flag. The message shows the value only when it is harmless.
 type SettingError struct {
-	Setting string
-	Value   string
-	Source  string // where the value was read from, when known
-	Problem string // what is wrong with the value, without the value
-	Other   string // another setting whose value Problem mentions, if any
+	Setting     string
+	Value       string
+	Source      string // where the value was read from, when known
+	Problem     string // what is wrong with the value, without the value
+	Other       string // another setting whose value Problem mentions, if any
+	OtherSource string // where the value of Other was read from, when known
 }
 
 // Error implements the error interface
@@ -121,11 +122,16 @@ func (e *SettingError) Error() string {
 		from = ", read from " + e.Source + ","
 	}
 
-	if quoted, ok := HarmlessValue(e.Setting, e.Value); ok {
-		return fmt.Sprintf("the value %s of the %q setting%s cannot be used: %s", quoted, e.Setting, from, e.Problem)
+	problem := e.Problem
+	if e.OtherSource != "" {
+		problem += fmt.Sprintf(" (the %q setting was read from %s)", e.Other, e.OtherSource)
 	}
 
-	return fmt.Sprintf("the value of the %q setting%s cannot be used, and is not shown because it may hold a secret: %s", e.Setting, from, e.Problem)
+	if quoted, ok := HarmlessValue(e.Setting, e.Value); ok {
+		return fmt.Sprintf("the value %s of the %q setting%s cannot be used: %s", quoted, e.Setting, from, problem)
+	}
+
+	return fmt.Sprintf("the value of the %q setting%s cannot be used, and is not shown because it may hold a secret: %s", e.Setting, from, problem)
 }
 
 // isSensitive reports whether a setting, named as its flag, keeps its value out
