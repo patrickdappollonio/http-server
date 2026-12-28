@@ -2560,6 +2560,30 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// YAML only ends a name at a colon that has a space after it, so a line with the colon
+	// and no space is more text of the value above too
+	unspaced := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+	}{
+		{"a JWT key under a title", "title: My site\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key in capitals with an underscore", "title: My site\n  JWT_Key:my-secret-fake\n", "line 2", "jwt-key"},
+		{"a password on the third line of a value", "cors: true\ntitle: My site\n  is here\n  password:my-secret-fake\n", "line 4", "password"},
+		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key:my-secret-fake\n  - png\n", "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file", settingsUTF16(binary.LittleEndian, "title: My site\r\n  jwt-key:my-secret-fake\r\n"), "line 2", "jwt-key"},
+	}
+
+	for _, tt := range unspaced {
+		t.Run("a file with "+tt.name+" with no space after its colon stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", "add the space", "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "My site", "is here", "jpg", "JWT_Key", "without a colon", "add the colon")
+		})
+	}
+
 	// Text that is not an unquoted value joined to a setting stays what it was
 	wrapped := []struct {
 		name    string
