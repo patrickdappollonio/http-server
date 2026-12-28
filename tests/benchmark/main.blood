@@ -146,6 +146,9 @@ priv fn cpu_time() -> u64 needs { CpuClock } fails { Failure } {
 }
 
 priv fn read_clock(clock: i32) -> u64 needs { CpuClock } fails { Failure } {
+    if std.os.target() is .Windows {
+        fail Failure { message: "--server-metrics requires Linux" }
+    }
     let ts = std.os.Timespec { sec: 0, nsec: 0 }
     if CpuClock.clock_gettime(clock, mut ts) != 0 {
         fail Failure { message: "cannot read process CPU time" }
