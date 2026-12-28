@@ -2,7 +2,7 @@ package server
 
 import (
 	"bytes"
-	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/patrickdappollonio/http-server/internal/mdrendering"
@@ -32,128 +32,206 @@ var allowedIndexFiles = []string{"README.md", "README.markdown", "readme.md", "r
 const DefaultMarkdownMaxSize = "128K"
 
 const (
-	// Every file gets a short turn first, so that ordinary ones don't wait
-	// behind those that need a long one.
-	shortTurn = 50 * time.Millisecond
+	// Files of up to quickFile bytes don't wait for a turn behind larger ones.
+	quickFile = 16 << 10
 
-	// maxTurnWait is how long a visitor waits for a turn of either kind.
+	// maxTurnWait is how long visitors wait for the turn of their file.
 	maxTurnWait = 5 * time.Second
 
-	// Pages over ordinaryPage bytes count towards what visitors can hold at
-	// once: this many times the largest file, or two of the largest pages.
+	// Pages over ordinaryPage bytes are refused while visitors hold too much:
+	// this many times the largest file, or eight of the largest pages.
 	ordinaryPage   = 256 << 10
-	maxHeldInFiles = 128
+	maxHeldInFiles = 512
+
+	// pageLife is how long a page is kept for the next visitors.
+	pageLife = time.Minute
 )
 
 // Turning a file into a page can take 100 MB, so few of them are at it at once.
 var (
-	shortTurns = make(chan struct{}, 2)
-	longTurns  = make(chan struct{}, 1)
+	quickTurns = make(chan struct{}, 1)
+	turns      = make(chan struct{}, 2)
 )
 
-// heldPages is the size of the large pages being sent.
-var heldPages atomic.Int64
+var errServerBusy = errors.New("the server is busy with other markdown files")
 
-var (
-	errServerBusy    = errors.New("the server is busy with other markdown files")
-	errShortTurnOver = errors.New("the short turn is over")
-)
+// markdownSettings is all that a page depends on, other than its file.
+type markdownSettings struct {
+	maxBytes   int64
+	allowHTML  bool
+	mermaidURL string
+}
 
-// takeTurn calls render once there is room in turns, or fails with errServerBusy.
-func takeTurn(ctx context.Context, turns chan struct{}, render func() error) error {
+// markdownVersion tells a page from the ones of other files and settings, and
+// from the ones the same file had before.
+type markdownVersion struct {
+	markdownSettings
+	content [sha256.Size]byte
+}
+
+// markdownPage is a file turned into a page once, for all who ask for it.
+type markdownPage struct {
+	draw  func() ([]byte, error)
+	size  int64 // 0 until it is drawn
+	users int   // requests that wait for it or send it
+	kept  bool  // whether it stays without users
+}
+
+// drawnPages holds the pages in use and the latest ones.
+var drawnPages = struct {
+	sync.Mutex
+	byVersion map[markdownVersion]*markdownPage
+	size      int64 // of all of them
+}{byVersion: map[markdownVersion]*markdownPage{}}
+
+// drop forgets the page unless a request uses it. Callers hold the lock.
+func (p *markdownPage) drop(version markdownVersion) {
+	if p.users == 0 {
+		drawnPages.size -= p.size
+		delete(drawnPages.byVersion, version)
+	}
+}
+
+// markdownPageOf returns source as a page, and a function to call once the page
+// is sent, which is never nil. It fails with mdrendering.ErrOverLimit for a file
+// that takes too much to render, and with errServerBusy if others leave no room.
+func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), error) {
+	version := markdownVersion{settings, sha256.Sum256(source)}
+
+	drawnPages.Lock()
+	page := drawnPages.byVersion[version]
+	if page == nil {
+		page = &markdownPage{}
+		page.draw = sync.OnceValues(func() ([]byte, error) {
+			content, err := settings.drawInTurn(source)
+			return content, page.keep(version, int64(len(content)), err)
+		})
+		drawnPages.byVersion[version] = page
+	}
+	page.users++
+	drawnPages.Unlock()
+
+	release := func() {
+		drawnPages.Lock()
+		defer drawnPages.Unlock()
+		page.users--
+		if !page.kept {
+			page.drop(version)
+		}
+	}
+
+	content, err := page.draw()
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return content, release, nil
+}
+
+// keep counts a page of that size, just drawn unless err says why not, and
+// keeps the outcome for a while. It returns err, or errServerBusy if visitors
+// already hold too much.
+func (p *markdownPage) keep(version markdownVersion, size int64, err error) error {
+	if errors.Is(err, errServerBusy) {
+		return err // the next visitor can get the page
+	}
+
+	drawnPages.Lock()
+	defer drawnPages.Unlock()
+
+	full := func() bool { return (drawnPages.size+size)/maxHeldInFiles > version.maxBytes }
+	if full() {
+		for version, page := range drawnPages.byVersion {
+			page.drop(version)
+		}
+	}
+	if size > ordinaryPage && full() {
+		return errServerBusy
+	}
+
+	p.size, p.kept = size, true
+	drawnPages.size += size
+	// The timer refers to no page, as it would keep a dropped one in memory
+	time.AfterFunc(pageLife, func() {
+		drawnPages.Lock()
+		defer drawnPages.Unlock()
+		if page := drawnPages.byVersion[version]; page != nil {
+			page.kept = false
+			page.drop(version)
+		}
+	})
+	return err
+}
+
+// drawInTurn returns source as a page once few others are being drawn, or fails
+// with errServerBusy if that takes too long.
+func (m markdownSettings) drawInTurn(source []byte) ([]byte, error) {
+	turns := turns
+	if len(source) <= quickFile {
+		turns = quickTurns
+	}
+
 	select {
 	case turns <- struct{}{}:
 	case <-time.After(maxTurnWait):
-		return errServerBusy
-	case <-ctx.Done():
-		return context.Cause(ctx) //nolint:wrapcheck // the caller names the file
+		return nil, errServerBusy
 	}
 	defer func() { <-turns }()
-
-	return render()
-}
-
-// holdPage counts a page of that size until the request of ctx is answered in
-// full. It returns false if visitors already hold too much.
-func (s *Server) holdPage(ctx context.Context, size int64) bool {
-	if size <= ordinaryPage {
-		return true
-	}
-
-	if heldPages.Add(size)/maxHeldInFiles > s.markdownMaxBytes {
-		heldPages.Add(-size)
-		return false
-	}
-
-	context.AfterFunc(ctx, func() { heldPages.Add(-size) })
-	return true
-}
-
-// renderMarkdownFile renders an open markdown file for the request of ctx, and
-// stops when ctx ends. It fails with mdrendering.ErrOverLimit for a file that
-// takes too much to render, and with errServerBusy if others leave no room.
-func (s *Server) renderMarkdownFile(ctx context.Context, f *os.File, v *bytes.Buffer) error {
-	limits := mdrendering.LimitsFor(s.markdownMaxBytes)
-
-	source, err := io.ReadAll(io.LimitReader(f, limits.Size+1))
-	if err != nil {
-		return fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
-	}
 
 	rendererOptions := []renderer.Option{
 		renderer.WithNodeRenderers(
 			util.Prioritized(&mdrendering.HTTPServerRendering{Config: html.NewConfig()}, 500),
 		),
 	}
-	if s.MarkdownAllowHTML {
+	if m.allowHTML {
 		rendererOptions = append(rendererOptions, html.WithUnsafe())
 	}
 
-	render := func(ctx context.Context) error {
-		return mdrendering.Convert(ctx, source, v, limits,
-			goldmark.WithExtensions(
-				extension.GFM, // enables Table, Strikethrough, Linkify and TaskList
-				extension.Footnote,
-				extension.DefinitionList,
-				&mermaid.Extender{
-					RenderMode: mermaid.RenderModeClient,
-					MermaidURL: s.assetpath("mermaid-11.17.2.min.js"),
-				},
-				&mdrendering.AdmonitionExtension{},
-			),
-			goldmark.WithParserOptions(
-				parser.WithAutoHeadingID(),
-			),
-			goldmark.WithRendererOptions(rendererOptions...),
-		)
-	}
-
-	err = takeTurn(ctx, shortTurns, func() error {
-		short, cancel := context.WithTimeoutCause(ctx, shortTurn, errShortTurnOver)
-		defer cancel()
-		return render(short)
-	})
-	if errors.Is(err, errShortTurnOver) {
-		err = takeTurn(ctx, longTurns, func() error { return render(ctx) })
-	}
-	if err == nil && !s.holdPage(ctx, int64(v.Len())) {
-		v.Reset()
-		err = errServerBusy
-	}
-	if err != nil {
-		return fmt.Errorf("unable to render markdown file %q: %w", f.Name(), err)
-	}
-
-	return nil
+	page, err := mdrendering.Convert(source, mdrendering.LimitsFor(m.maxBytes),
+		goldmark.WithExtensions(
+			extension.GFM, // enables Table, Strikethrough, Linkify and TaskList
+			extension.Footnote,
+			extension.DefinitionList,
+			&mermaid.Extender{
+				RenderMode: mermaid.RenderModeClient,
+				MermaidURL: m.mermaidURL,
+			},
+			&mdrendering.AdmonitionExtension{},
+		),
+		goldmark.WithParserOptions(
+			parser.WithAutoHeadingID(),
+		),
+		goldmark.WithRendererOptions(rendererOptions...),
+	)
+	return bytes.Clone(page), err // without the room it had to grow
 }
 
-// generateMarkdown generates the markdown needed to render the content
-// in the directory listing page
-func (s *Server) findAndGenerateMarkdown(ctx context.Context, pathLocation string, files []os.FileInfo, placeholder *bytes.Buffer) error {
+// renderMarkdownFile returns an open markdown file as a page, like markdownPageOf.
+func (s *Server) renderMarkdownFile(f *os.File) ([]byte, func(), error) {
+	source, err := io.ReadAll(io.LimitReader(f, mdrendering.LimitsFor(s.markdownMaxBytes).Size+1))
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
+	}
+
+	page, release, err := markdownPageOf(source, markdownSettings{
+		maxBytes:   s.markdownMaxBytes,
+		allowHTML:  s.MarkdownAllowHTML,
+		mermaidURL: s.assetpath("mermaid-11.17.2.min.js"),
+	})
+	if err != nil {
+		err = fmt.Errorf("unable to render markdown file %q: %w", f.Name(), err)
+	}
+
+	return page, release, err
+}
+
+// findAndGenerateMarkdown generates the markdown needed to render the content
+// in the directory listing page, like markdownPageOf
+func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInfo) ([]byte, func(), error) {
 	// Check if markdown is enabled or not, if not, don't bother running
 	// the rest of the code
 	if s.DisableMarkdown {
-		return nil
+		return nil, func() {}, nil
 	}
 
 	// Find a file name among the available options that can be rendered
@@ -173,17 +251,17 @@ func (s *Server) findAndGenerateMarkdown(ctx context.Context, pathLocation strin
 
 	// If we couldn't find one, we exit
 	if foundFilename == "" {
-		return nil
+		return nil, func() {}, nil
 	}
 
 	// Open the found file and render it
 	f, err := s.openPublic(filepath.Join(pathLocation, foundFilename))
 	if err != nil {
-		return fmt.Errorf("unable to open markdown file %q: %w", foundFilename, err)
+		return nil, func() {}, fmt.Errorf("unable to open markdown file %q: %w", foundFilename, err)
 	}
 	defer f.Close()
 
-	return s.renderMarkdownFile(ctx, f, placeholder)
+	return s.renderMarkdownFile(f)
 }
 
 // generateBannerMarkdown generates the markdown needed to render the banner

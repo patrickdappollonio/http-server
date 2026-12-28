@@ -3,7 +3,7 @@
 
 <section id="directory-listing">
   <div class="container">
-    {{- if .MarkdownBeforeDir }}{{- if .MarkdownContent }}
+    {{- if .MarkdownBeforeDir }}{{- if .WriteMarkdown }}
     {{ template "markdown" . }}
     {{- end }}{{- end }}
 
@@ -45,7 +45,7 @@
     </div>
     {{- end }}
 
-    {{- if not .MarkdownBeforeDir }}{{- if .MarkdownContent }}
+    {{- if not .MarkdownBeforeDir }}{{- if .WriteMarkdown }}
     {{ template "markdown" . }}
     {{- end }}{{- end }}
   </div>
@@ -55,6 +55,6 @@
 
 {{- define "markdown" }}
 <div class="card-large">
-  <div class="markdown-body">{{- .MarkdownContent | unsafeHTML }}</div>
+  <div class="markdown-body">{{- call .WriteMarkdown }}</div>
 </div>
 {{- end }}
