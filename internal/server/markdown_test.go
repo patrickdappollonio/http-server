@@ -229,11 +229,27 @@ var limitedPages = []limitedPage{
 		reason: "more than 10000 lines",
 	},
 	{
-		name:   "lines in one table",
-		within: "a|b\n-|-\n" + strings.Repeat("|\n", 9_998),
+		name:   "cells of one long table",
+		within: "a|b\n-|-\n" + strings.Repeat("|\n", 49_999),
 		page:   "<th>b</th>",
-		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 9_999),
+		over:   "a|b\n-|-\n" + strings.Repeat("|\n", 50_000),
+		reason: "100000 table cells",
+	},
+	// A link definition looks like the title of a table until it is taken out
+	{
+		name:   "lines under a link definition that looks like the title of a table",
+		within: "[a]: b|c\n-|-\n" + strings.Repeat("|\n", 9_998),
+		page:   "<p>-|-\n|\n",
+		over:   "[a]: b|c\n-|-\n" + strings.Repeat("|\n", 9_999),
 		reason: "more than 10000 lines",
+	},
+	// The parser compares each of these with all the others
+	{
+		name:   "escaped pipes in code inside tables",
+		within: "a|b\n-|-\n" + strings.Repeat("`\\|`|\n", 2_000),
+		page:   "<td><code>|</code></td>",
+		over:   "a|b\n-|-\n" + strings.Repeat("`\\|`|\n", 2_001),
+		reason: "more than 2000 escaped pipes in tables",
 	},
 	{
 		name:   "references to footnotes",
