@@ -492,8 +492,10 @@ func TestFolderOfAContainerThatEndsIsNotTakenFromThisOne(t *testing.T) {
 		}
 
 		// The container ends while visitors get its file.
-		for theirs.Load() < 16 && !t.Failed() {
-			runtime.Gosched()
+		for waited := time.Now(); theirs.Load() < 16 && !t.Failed(); runtime.Gosched() {
+			if time.Since(waited) > 10*time.Second {
+				t.Errorf("GET /page.txt in round %d got the file of that container %d times in 10 seconds, want 16", round, theirs.Load())
+			}
 		}
 		stop()
 		close(ended)

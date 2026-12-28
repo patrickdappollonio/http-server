@@ -770,8 +770,8 @@ func TestCustomNotFoundPage(t *testing.T) {
 }
 
 // Someone who can write to the served folder keeps exchanging a folder in it
-// with a link to a folder outside. A request that arrives in between gets the
-// folder, a 404 or an error, never anything from outside.
+// with a link to a folder outside. A request for a file that arrives in between
+// gets the file or a 404, never an error or anything from outside.
 func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
 	served := newSite(t, map[string]string{"d/f.txt": "inside"})
 	parent := filepath.Dir(served)
@@ -833,6 +833,9 @@ func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
 				status, body := visit("/d/f.txt")
 				if strings.Contains(body, outsideContent) || status == http.StatusOK && body != "inside" {
 					t.Errorf("GET /d/f.txt = %d %q, want nothing but the file in the served folder", status, body)
+				}
+				if status >= http.StatusInternalServerError {
+					t.Errorf("GET /d/f.txt = %d %q, want the file or a 404, no error of the server", status, body)
 				}
 				if status == http.StatusOK {
 					served200.Add(1)
