@@ -855,6 +855,60 @@ func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t 
 	}
 }
 
+// A process works in a folder that is mounted over later. Its link to that
+// folder still leads to what is below the new mount, by the path of what covers
+// it, and the page is given through that link.
+func TestCustomNotFoundPageInAFolderMountedOverIsTheOneNamed(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	for name, shown := range map[string]bool{"a folder outside": false, "a folder of the served folder": true} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			pages := filepath.Join(parent, "errors")
+			writeFiles(t, parent, map[string]string{
+				"site/errors/404.html": "custom page",
+				"errors/404.html":      "custom page",
+				"private.html":         "private content",
+			})
+			if shown {
+				mountAt(t, pages, "--bind", filepath.Join(parent, "site", "errors"))
+			}
+			worker := exec.CommandContext(t.Context(), "sleep", "60")
+			worker.Dir = pages
+			if err := worker.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				worker.Process.Kill()
+				worker.Wait()
+			})
+			mountAt(t, pages, "-t", "tmpfs", "none")
+			writeFiles(t, pages, map[string]string{"404.html": "page of the new mount"})
+
+			addr := startSite(t, &Server{
+				Path:               filepath.Join(parent, "site"),
+				CustomNotFoundPage: fmt.Sprintf("/proc/%d/cwd/404.html", worker.Process.Pid),
+			})
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+			if !shown {
+				return
+			}
+
+			if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /missing with the page a link = %d %q, want the plain 404", got.status, got.body)
+			}
+		})
+	}
+}
+
 // The page is on a volume of its own, as a Kubernetes ConfigMap is, behind
 // links there that lead to the version in use.
 func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
