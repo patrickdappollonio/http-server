@@ -88,7 +88,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 	}
 
 	links := linkTargets{}
-	location, err := evalLinksFrom(links, root, name, false)
+	location, err := evalLinksFrom(links, root, name, keepNone)
 	if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
@@ -414,8 +414,13 @@ func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
 	}
 
+	// Requests keep no link on the way to the page: visitors' files can hold it.
+	keep := keepKnown
+	if byMounts {
+		keep = keepAll
+	}
 	links := linkTargets{}
-	location, err := evalLinks(links, page)
+	location, err := evalSetting(links, page, keep)
 	if err != nil {
 		return "", "", err
 	}
@@ -817,8 +822,8 @@ func isLink(info os.FileInfo) bool {
 
 // readLink returns the text of the link at location, in folder, or an empty one
 // and the path to go on from if there is no link there, or none whose text says
-// where it leads. With keep, it reads a link of /proc through its keptLink.
-func readLink(folder, location string, keep bool) (string, string, error) {
+// where it leads. It reads a link of /proc through its keptLink, if keep has one.
+func readLink(folder, location string, keep keeping) (string, string, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
@@ -847,7 +852,7 @@ func readLink(folder, location string, keep bool) (string, string, error) {
 		return target, location, nil
 	}
 	through := location
-	if keep && filepath.IsAbs(target) {
+	if _, known := keptLinks.Load(location); keep == keepAll && filepath.IsAbs(target) || keep == keepKnown && known {
 		kept, err := keepLink(folder, location)
 		if err != nil {
 			return "", "", err
@@ -884,6 +889,15 @@ type keptLink struct {
 // good once that process ends, while its path leads to the next process with
 // that number.
 var keptLinks sync.Map
+
+// keeping says which links of a path are looked up in keptLinks.
+type keeping int
+
+const (
+	keepNone  keeping = iota // For the paths of visitors.
+	keepKnown                // Those that are there already.
+	keepAll                  // All, and those that are missing are added.
+)
 
 // keepLink returns the keptLink for the link at location, in folder, and opens
 // folder to make it if there is none.
@@ -976,17 +990,22 @@ func (l linkTargets) followed() bool {
 	return false
 }
 
-// evalLinks resolves every link in the absolute path that a setting names.
-// Unlike filepath.EvalSymlinks, it also follows Windows directory junctions. It
-// reads each link once, and remembers it if links is not nil.
+// evalLinks resolves every link in the absolute path that a setting names, and
+// keeps those of /proc. Unlike filepath.EvalSymlinks, it also follows Windows
+// directory junctions. It reads each link once, and remembers it if links is not
+// nil.
 func evalLinks(links linkTargets, location string) (string, error) {
-	volume := filepath.VolumeName(location)
-	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):], true)
+	return evalSetting(links, location, keepAll)
 }
 
-// evalLinksFrom is evalLinks for name inside folder, a path free of links. With
-// keep, the path goes through the links that keepLink kept.
-func evalLinksFrom(links linkTargets, folder, name string, keep bool) (string, error) {
+// evalSetting is evalLinks with a choice of the links to keep.
+func evalSetting(links linkTargets, location string, keep keeping) (string, error) {
+	volume := filepath.VolumeName(location)
+	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):], keep)
+}
+
+// evalLinksFrom is evalSetting for name inside folder, a path free of links.
+func evalLinksFrom(links linkTargets, folder, name string, keep keeping) (string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
@@ -1011,7 +1030,7 @@ func evalLinksFrom(links linkTargets, folder, name string, keep bool) (string, e
 		}
 
 		next := filepath.Join(resolved, segment)
-		if kept, ok := keptLinks.Load(next); ok && keep && kept.(keptLink).elsewhere { //nolint:forcetypeassert // keptLinks has nothing else
+		if kept, ok := keptLinks.Load(next); ok && keep != keepNone && kept.(keptLink).elsewhere { //nolint:forcetypeassert // keptLinks has nothing else
 			resolved = kept.(keptLink).through //nolint:forcetypeassert // keptLinks has nothing else
 			continue
 		}
