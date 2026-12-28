@@ -358,7 +358,7 @@ priv fn record_sample(move timings: Vec<Timing>, requests: u64, server_metrics: 
         t.cpu_end = std.num.max(t.cpu_end, b.cpu_end)
         t.server_start = std.num.min(t.server_start, b.server_start)
         t.server_end = std.num.max(t.server_end, b.server_end)
-        for value in b.latency { results.latency.push(value) }
+        results.latency.append_copy(b.latency)
     }
     let elapsed = (t.end - t.start).to_f64()
     results.rates.push(requests.to_f64() * 1_000_000_000.0 / elapsed)
@@ -366,7 +366,7 @@ priv fn record_sample(move timings: Vec<Timing>, requests: u64, server_metrics: 
     if server_metrics {
         results.server_cpu.push((t.server_end - t.server_start).to_f64() / requests.to_f64() / 1000.0)
     }
-    for value in t.latency { results.latency.push(value) }
+    results.latency.append_copy(t.latency)
     if results.latency.len() - previous != requests { fail Failure { message: "incomplete request count" } }
 }
 
