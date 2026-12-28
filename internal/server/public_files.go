@@ -302,8 +302,12 @@ func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
 	}
 	defer held.Close()
 
-	if info, err := held.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil, busy //nolint:wrapcheck // the error already names the path
+	info, err := held.Stat()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errReplaced
 	}
 	return os.OpenFile("/proc/self/fd/"+strconv.FormatUint(uint64(held.Fd()), 10), os.O_RDONLY, 0) //nolint:wrapcheck // the error already names the path
 }
