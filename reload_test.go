@@ -914,12 +914,19 @@ func TestReloadLetsGoOfDeletedSettingsAndRules(t *testing.T) {
 		s.write(t, "_redirections", fmt.Sprintf("/old /to-%d temporary\n", i))
 		s.reload(t, reloadApplied)
 	}
+	for i := range 40 {
+		s.write(t, ".http-server.yaml", fmt.Sprintf("titel: title %d\n", i))
+		s.reload(t, reloadRejected)
+		s.write(t, ".http-server.yaml", fmt.Sprintf("title: title %d\n", i))
+		s.write(t, "_redirections", fmt.Sprintf("/old /to-%d\n", i))
+		s.reload(t, reloadRejected)
+	}
 
 	if !loggingWaitFor(func() bool {
 		s.visit(t, "/", "")
 		return open() <= before+4
 	}) {
-		t.Errorf("the program holds %d files open after 40 reloads, and %d after the first: %q", open(), before, s.openFiles(t))
+		t.Errorf("the program holds %d files open after many reloads, and %d after the first: %q", open(), before, s.openFiles(t))
 	}
 	if !kept("/kept.txt") {
 		t.Errorf("the program holds %q open, want the old settings file that still has a name too", s.openFiles(t))
