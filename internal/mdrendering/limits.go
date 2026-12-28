@@ -23,6 +23,10 @@ import (
 const (
 	maxNesting = 40
 	maxTime    = 3 * time.Second
+
+	// The parser works on a paragraph as a whole, with no way to stop it, and
+	// the time that takes grows with the square of the lines.
+	maxParagraphLines = 10_000
 )
 
 // ErrOverLimit is returned for Markdown that takes too much to turn into a page.
@@ -116,6 +120,14 @@ func (m *meter) OpenedBlocks() []parser.Block {
 	m.checkTime()
 
 	blocks := m.Context.OpenedBlocks()
+
+	if len(blocks) > 0 {
+		// A table is a paragraph until its last line
+		last, ok := blocks[len(blocks)-1].Node.(*ast.Paragraph)
+		if ok && last.Lines().Len() > maxParagraphLines {
+			panic(overLimit(fmt.Sprintf("it has a paragraph or table of more than %d lines", maxParagraphLines)))
+		}
+	}
 
 	m.left.nestedLines -= int64(len(blocks))
 	if m.left.nestedLines < 0 {
