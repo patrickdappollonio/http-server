@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bufio"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -216,4 +219,77 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// otherRoot starts a process that has root as its root folder, as a process in
+// a container does, and returns its number.
+func otherRoot(t *testing.T, root string) int {
+	t.Helper()
+
+	// The shell needs no program after its root folder changes: read is its own.
+	cmd := exec.CommandContext(t.Context(), "unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+		`mount --bind "$1" "$1" && cd "$1" && mkdir -p old && pivot_root . old && echo ready && read -r wait`, "sh", root)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failure strings.Builder
+	cmd.Stderr = &failure
+	if err := cmd.Start(); err != nil {
+		t.Skipf("no process with another root folder can be started here: %v", err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		cmd.Wait()
+	})
+
+	if line, _ := bufio.NewReader(stdout).ReadString('\n'); line != "ready\n" {
+		stdin.Close()
+		cmd.Wait()
+		t.Skipf("no process can get another root folder here: %s", failure.String())
+	}
+	return cmd.Process.Pid
+}
+
+// Both roots have a folder with the same path, and the link to the root of the
+// other process reads "/" like the path of this one.
+func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "this container", "own.txt": "this container"})
+	container := t.TempDir()
+	theirs := filepath.Join(container, served)
+	writeFiles(t, theirs, map[string]string{"page.txt": "that container", "sub/inner.txt": "inner"})
+	link(t, "sub/inner.txt", theirs, "relative.txt")
+	link(t, "../page.txt", theirs, "sub/up.txt")
+	link(t, filepath.Join(served, "page.txt"), theirs, "absolute.txt")
+
+	root := fmt.Sprintf("/proc/%d/root", otherRoot(t, container))
+	if text, err := os.Readlink(root); err != nil || text != "/" {
+		t.Skipf("%s reads %q, %v, want \"/\"", root, text, err)
+	}
+
+	t.Run("the served folder", func(t *testing.T) {
+		addr := startSite(t, &Server{Path: root + served})
+
+		wantBody(t, addr, "/page.txt", "that container")
+		wantBody(t, addr, "/sub/inner.txt", "inner")
+		wantBody(t, addr, "/relative.txt", "inner")
+		wantBody(t, addr, "/sub/up.txt", "that container")
+		wantBody(t, addr, "/?output=plain-list", "sub/\npage.txt\nrelative.txt\n")
+		wantNotFound(t, addr, "/own.txt")
+		wantNotFound(t, addr, "/absolute.txt")
+	})
+
+	t.Run("the custom 404 page", func(t *testing.T) {
+		page := filepath.Join(filepath.Dir(served), "404.html")
+		writeFiles(t, container, map[string]string{page: "their page"})
+		addr := startSite(t, &Server{Path: served, CustomNotFoundPage: root + page})
+
+		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "their page" {
+			t.Errorf("GET /missing = %d %q, want 404 with the page of that container", got.status, got.body)
+		}
+	})
 }
