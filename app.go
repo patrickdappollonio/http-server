@@ -311,9 +311,9 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 }
 
 // hasContents reports whether info describes a file with stored contents, unlike
-// a folder, a pipe or a device.
+// a folder, a pipe or a device. Go reports cloud files on Windows as irregular.
 func hasContents(info fs.FileInfo) bool {
-	return info.Mode().IsRegular()
+	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
 // invalidYAML describes a parse error of the settings file without quoting it.
