@@ -1,12 +1,15 @@
 package server
 
 import (
+	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // markdownPages returns a site whose Markdown is content everywhere it can be
@@ -398,6 +401,36 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			}
 			wantLimitWarnings(t, logged.String(), tt.reason, 2)
 		})
+	}
+}
+
+func TestVisitorsWhoLeaveStopTheWorkForThem(t *testing.T) {
+	const visitors = 5
+
+	var logged serverLog
+	files := map[string]string{"folder/README.md": strings.Repeat("*a_ ", 64<<10)}
+	addr := startSite(t, &Server{Path: newSite(t, files), LogOutput: &logged, MarkdownMaxSize: "256K"})
+
+	for i := range visitors {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		target := []string{"/folder/", "/folder/README.md"}[i%2]
+		if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(300*time.Millisecond, func() { conn.Close() })
+	}
+
+	// The log has a request once the server is done with it
+	time.Sleep(1500 * time.Millisecond)
+	if got := strings.Count(logged.String(), "served in"); got != visitors {
+		t.Errorf("the server is done with %d requests a second after %d visitors left, want all", got, visitors)
+	}
+	if strings.Contains(logged.String(), "[WARNING]") {
+		t.Errorf("the log warns about visitors who left: %q", logged.String())
 	}
 }
 
