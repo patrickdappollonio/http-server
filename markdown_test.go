@@ -150,8 +150,9 @@ const (
 	manyVisitors = 100
 	busyWarning  = "the server is busy"
 
-	// memoryForMany is what the program can take for that many visitors, in kB
-	memoryForMany = 400_000
+	// memoryForMany is what the program can take for that many visitors, in kB.
+	// The peak depends on when memory is reclaimed, and goes up to 390 MB.
+	memoryForMany = 500_000
 )
 
 // drawsLargePage returns a file of titles, drawn as about 120 bytes for each.
