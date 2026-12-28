@@ -196,6 +196,45 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 	}
 }
 
+// Someone who can write to the served folder keeps exchanging something in it
+// with a link to what the server has no permission to read. A request that
+// arrives in between gets the public file or a 404, never an error.
+func TestExchangingForALinkToSomethingUnreadableIsNoErrorOfTheServer(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    string
+		exchanged string
+		linkTo    string
+		want      string
+	}{
+		{name: "a folder for a link to one outside", target: "/d/page.txt", exchanged: "d", linkTo: "../locked", want: "public"},
+		{name: "a folder for a link to one inside", target: "/d/page.txt", exchanged: "d", linkTo: "locked", want: "public"},
+		{name: "a listed folder for a link to one inside", target: "/d/?output=plain-list", exchanged: "d", linkTo: "locked", want: "page.txt\n"},
+		{name: "a file for a link to one inside", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: "../locked.txt", want: "public"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"d/page.txt": "public", "locked/page.txt": "locked", "locked.txt": "locked"})
+			writeFiles(t, filepath.Dir(served), map[string]string{"locked/page.txt": "locked"})
+			link(t, tt.linkTo, served, tt.exchanged+".link")
+			for _, locked := range []string{"../locked", "locked", "locked.txt"} {
+				lockFolder(t, filepath.Join(served, locked))
+			}
+			addr := startSite(t, &Server{Path: served})
+			keepExchanging(t, filepath.Join(served, tt.exchanged), filepath.Join(served, tt.exchanged+".link"))
+
+			visitFor(t, 2*time.Second, addr, tt.target, func(status int, body string) bool {
+				right := status == http.StatusOK && body == tt.want
+				if !right && status != http.StatusNotFound {
+					t.Errorf("GET %s = %d %q, want %q or a 404", tt.target, status, body, tt.want)
+				}
+				return right
+			})
+		})
+	}
+}
+
 // openPipes returns the named pipes below folder that this process has open.
 func openPipes(t *testing.T, folder string) []string {
 	t.Helper()
