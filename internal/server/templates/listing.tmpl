@@ -3,7 +3,7 @@
 
 <section id="directory-listing">
   <div class="container">
-    {{- if .MarkdownBeforeDir }}{{- with .MarkdownContent }}
+    {{- if .MarkdownBeforeDir }}{{- if .MarkdownContent }}
     {{ template "markdown" . }}
     {{- end }}{{- end }}
 
