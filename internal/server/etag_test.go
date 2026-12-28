@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math/rand/v2"
 	"net"
@@ -572,7 +573,8 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		{name: "file with data added at its end", target: "/file.txt", size: 1 << 20, change: extend, complete: true},
 		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
 	} {
-		for _, coding := range []string{"", "gzip", "zstd"} {
+		// With "identity", the server compresses and the visitor asks it not to.
+		for _, coding := range []string{"", "identity", "gzip", "zstd"} {
 			// An answer to HTTP/1.0 ends where the connection closes when it has no
 			// Content-Length, as compressed answers do: reverse proxies often ask so.
 			for _, proto := range []string{"HTTP/1.1", "HTTP/1.0"} {
@@ -586,6 +588,12 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					if tt.known != "" {
 						headers = append(headers, "If-None-Match: "+tt.known)
 					}
+
+					// net/http reports what it makes of a connection to the standard
+					// logger, which the program prints with the rest of its log.
+					var alsoLogged serverLog
+					log.SetOutput(&alsoLogged)
+					defer log.SetOutput(os.Stderr)
 
 					s.Path = newSite(t, map[string]string{"file.txt": ""})
 					location := filepath.Join(s.Path, "file.txt")
@@ -611,7 +619,7 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 
 					if tt.complete {
 						etag := etagOf(content)
-						if coding != "" {
+						if coding == "gzip" || coding == "zstd" {
 							etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
 						}
 						if err != nil || got.status != http.StatusOK || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
@@ -631,13 +639,19 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") {
 						t.Errorf("the server logged %q, want the line of the request and no panic", log)
 					}
+					for line := range strings.Lines(alsoLogged.String()) {
+						if !strings.Contains(line, "Gzip enabled for all requests") {
+							t.Errorf("the server also logged %q, want nothing else about the download", line)
+						}
+					}
 				})
 			}
 		}
 	}
 }
 
-// decoded returns body without its coding, "gzip", "zstd", or "" for none.
+// decoded returns body without its coding, "gzip", "zstd", or any other for
+// none.
 func decoded(t *testing.T, coding, body string) string {
 	t.Helper()
 
