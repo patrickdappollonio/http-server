@@ -650,6 +650,53 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 	}
 }
 
+// A visitor who goes away ends a download early too, and no file changed.
+func TestDownloadThatItsVisitorLeavesIsLoggedWithoutWarning(t *testing.T) {
+	random := make([]byte, 3<<20)
+	rand.NewChaCha8([32]byte{}).Read(random)
+	text := hex.EncodeToString(random)
+
+	for _, tt := range []struct {
+		name    string
+		size    int
+		headers []string
+	}{
+		{name: "file", size: 1 << 20},
+		{name: "file compressed", size: 1 << 20, headers: []string{"Accept-Encoding: gzip"}},
+		{name: "file above the ETag limit", size: 6 << 20},
+		{name: "file above the ETag limit compressed", size: 6 << 20, headers: []string{"Accept-Encoding: gzip"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged serverLog
+			s := &Server{GzipEnabled: len(tt.headers) > 0, LogOutput: &logged, Path: newSite(t, map[string]string{"file.txt": text[:tt.size]})}
+			addr := startSlowSite(t, s)
+
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+				t.Fatal(err)
+			}
+			lines := append([]string{"GET /file.txt HTTP/1.1", "Host: example.com"}, tt.headers...)
+			fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
+			if _, err := conn.Read(make([]byte, 1)); err != nil {
+				t.Fatalf("GET /file.txt got no answer: %v", err)
+			}
+			conn.Close()
+
+			const line = `GET "/file.txt" -- HTTP/1.1 200 OK`
+			for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
+				time.Sleep(time.Millisecond)
+			}
+			if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "[WARNING]") {
+				t.Errorf("the server logged %q, want the line of the request and no warning", log)
+			}
+		})
+	}
+}
+
 // decoded returns body without its coding, "gzip", "zstd", or any other for
 // none.
 func decoded(t *testing.T, coding, body string) string {
