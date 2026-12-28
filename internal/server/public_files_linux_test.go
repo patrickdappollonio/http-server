@@ -126,6 +126,23 @@ func visitFor(t *testing.T, duration time.Duration, addr, target string, right f
 	}
 }
 
+// leaseFor takes a write lease on file and gives it up after a while. Until
+// then, the system answers a program that opens the file that the file is busy.
+func leaseFor(t *testing.T, file string, held time.Duration) {
+	t.Helper()
+
+	holder, err := os.OpenFile(file, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	giveUp := sync.OnceFunc(func() { holder.Close() })
+	t.Cleanup(giveUp)
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, holder.Fd(), syscall.F_SETLEASE, syscall.F_WRLCK); errno != 0 {
+		t.Skipf("no lease can be taken on a file here: %v", errno)
+	}
+	time.AfterFunc(held, giveUp)
+}
+
 // Someone who can write to the served folder keeps exchanging something in it
 // with a link to a hidden file or folder, or to a folder outside. A request
 // that arrives in between gets the public file or a 404.
@@ -138,6 +155,7 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 		exchanged string
 		linkTo    string
 		want      string
+		leased    string
 	}{
 		{name: "a folder", target: "/d/page.txt", exchanged: "d", linkTo: ".http-server.d", want: "public"},
 		{name: "a folder further up", target: "/up/in/deep/page.txt", exchanged: "up/in", linkTo: "../.http-server.d", want: "public"},
@@ -145,6 +163,7 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 		{name: "a file", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: ".http-server.txt", want: "public"},
 		{name: "a folder for a link leading outside", target: "/d/page.txt", exchanged: "d", linkTo: "../outside", want: "public"},
 		{name: "a listed folder for a link leading outside", target: "/d/?output=plain-list", exchanged: "d", linkTo: "../outside", want: "page.txt\n"},
+		{name: "a file under a write lease", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: ".http-server.txt", want: "public", leased: "d/page.txt"},
 	}
 
 	for _, tt := range tests {
@@ -160,6 +179,9 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 			writeFiles(t, filepath.Dir(served), map[string]string{"outside/page.txt": hidden, "outside/" + hidden: hidden})
 			link(t, tt.linkTo, served, tt.exchanged+".link")
 			addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server"})
+			if tt.leased != "" {
+				leaseFor(t, filepath.Join(served, filepath.FromSlash(tt.leased)), 300*time.Millisecond)
+			}
 			keepExchanging(t, filepath.Join(served, tt.exchanged), filepath.Join(served, tt.exchanged+".link"))
 
 			visitFor(t, 2*time.Second, addr, tt.target, func(status int, body string) bool {
@@ -203,8 +225,10 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 		target    string
 		exchanged string
 		want      string
+		leased    bool
 	}{
 		{name: "a file", target: "/d/page.txt", exchanged: "site/d/page.txt", want: "public"},
+		{name: "a file under a write lease", target: "/d/page.txt", exchanged: "site/d/page.txt", want: "public", leased: true},
 		{name: "the folder of a file", target: "/d/page.txt", exchanged: "site/d", want: "public"},
 		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "site/d", want: "page.txt\n"},
 		{name: "the served folder", target: "/d/page.txt", exchanged: "site", want: "public"},
@@ -219,6 +243,9 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 
 			pipe(t, parent, "pipe")
 			names := []string{filepath.Join(parent, tt.exchanged), filepath.Join(parent, "pipe")}
+			if tt.leased {
+				leaseFor(t, names[0], 300*time.Millisecond)
+			}
 			stop := keepExchanging(t, names[0], names[1])
 
 			// The site can't stop while a request waits for a writer.
