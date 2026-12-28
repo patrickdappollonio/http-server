@@ -95,6 +95,11 @@ func (s *Server) Validate() error {
 				return fmt.Errorf("unable to process custom 404 page at %s", page)
 			}
 
+			// It can also name the file that a link leads to
+			if failed, ok := errors.AsType[*fs.PathError](err); ok && MayHoldSecret(failed.Path) {
+				err = failed.Err
+			}
+
 			return fmt.Errorf("unable to process custom 404 page at %s: %w", page, err)
 		}
 	}
