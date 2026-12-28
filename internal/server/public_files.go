@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -387,20 +388,28 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 	}
 
 	// The operator chose the page, but not where links in the served folder lead.
-	inside, isInside := pathInFolder(root, folder, location)
+	inside, isInside, err := pathInFolder(root, folder, location)
+	if err != nil {
+		return "", "", err
+	}
+	if isInside && !s.hasFiltered(inside) {
+		return root, inside, nil
+	}
 	for link, target := range links {
 		if target == "" {
 			continue
 		}
-		if _, ok := pathInFolder(root, folder, link); !ok {
+		_, ok, err := pathInFolder(root, folder, link)
+		if err != nil {
+			return "", "", err
+		}
+		if !ok {
 			continue
 		}
 		if !isInside {
 			return "", "", errOutside
 		}
-		if s.hasFiltered(inside) {
-			return "", "", errPrivate
-		}
+		return "", "", errPrivate
 	}
 
 	if !isInside {
@@ -412,7 +421,7 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 // pathInFolder returns the path that location, free of links, has inside the
 // folder at root that info describes. The folder can have other paths too:
 // mounts, or other spellings where letter case makes no difference.
-func pathInFolder(root string, info os.FileInfo, location string) (string, bool) {
+func pathInFolder(root string, info os.FileInfo, location string) (string, bool, error) {
 	for parent := location; ; parent = filepath.Dir(parent) {
 		found := parent == root
 		if !found {
@@ -421,12 +430,105 @@ func pathInFolder(root string, info os.FileInfo, location string) (string, bool)
 		}
 		if found {
 			inside, err := filepath.Rel(parent, location)
-			return inside, err == nil
+			return inside, err == nil, nil
 		}
 		if parent == filepath.Dir(parent) {
-			return "", false
+			return pathByMounts(root, location)
 		}
 	}
+}
+
+// pathByMounts is pathInFolder for a location that a mount of a folder below
+// root leads to: no folder above such a location is root. Only Linux tells. It
+// fails with errReplaced if a link took the place of a folder of location.
+func pathByMounts(root, location string) (string, bool, error) {
+	if runtime.GOOS != "linux" {
+		return "", false, nil
+	}
+
+	served, _, err := mountOf(root)
+	if err != nil {
+		return "", false, nil
+	}
+	parent := filepath.Dir(location)
+	reached, opened, err := mountOf(parent)
+	if err != nil {
+		return "", false, err
+	}
+
+	// On the mount of root, a folder above location would be root.
+	if opened == parent && reached == served {
+		return "", false, nil
+	}
+
+	mounts, err := readMounts()
+	if err != nil {
+		return "", false, nil
+	}
+	mount, known := mounts[reached]
+	if !known {
+		return "", false, nil
+	}
+	if opened != parent {
+		return "", false, errReplaced
+	}
+
+	there, ok := mount.pathOnDevice(parent)
+	if !ok {
+		return "", false, nil
+	}
+	there = filepath.Join(there, filepath.Base(location))
+
+	if at, known := mounts[served]; known && at.device == mount.device {
+		if here, ok := at.pathOnDevice(root); ok {
+			if inside, err := filepath.Rel(here, there); err == nil && filepath.IsLocal(inside) {
+				return inside, true, nil
+			}
+		}
+	}
+	for _, other := range mounts {
+		below, err := filepath.Rel(root, other.point)
+		if err != nil || !filepath.IsLocal(below) || other.device != mount.device {
+			continue
+		}
+		if inside, err := filepath.Rel(other.folder, there); err == nil && filepath.IsLocal(inside) {
+			return filepath.Join(below, inside), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// mounted is a line of /proc/self/mountinfo: the device that has the files of
+// a mount, the path on it of the folder that is mounted, and where it is.
+type mounted struct{ device, folder, point string }
+
+// readMounts returns the mounts of this process by their number.
+func readMounts() (map[string]mounted, error) {
+	text, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	// Linux writes a space in a path, and what else would end it, as an octal code.
+	path := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+	mounts := map[string]mounted{}
+	for line := range strings.Lines(string(text)) {
+		if fields := strings.Fields(line); len(fields) > 4 {
+			mounts[fields[0]] = mounted{device: fields[2], folder: path.Replace(fields[3]), point: path.Replace(fields[4])}
+		}
+	}
+	return mounts, nil
+}
+
+// pathOnDevice returns the path that folder, reached through m, has on the
+// device of m. It is the same through every mount of that device.
+func (m mounted) pathOnDevice(folder string) (string, bool) {
+	below, err := filepath.Rel(m.point, folder)
+	if err != nil || !filepath.IsLocal(below) {
+		return "", false
+	}
+	return filepath.Join(m.folder, below), true
 }
 
 // openNotFoundPage opens the custom 404 page. Any failure gets another look: a
@@ -606,11 +708,11 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 	}
 
 	// One folder holds other files for a process that has other mounts below it.
-	there, err := mountOf(link)
+	there, _, err := mountOf(link)
 	if err != nil {
 		return false, err
 	}
-	here, err := mountOf(text)
+	here, _, err := mountOf(text)
 	return err != nil || there != here, nil
 }
 
@@ -618,25 +720,31 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 // package does not have it for every processor.
 const oPath = 0x200000
 
-// mountOf returns the number that Linux gives the mount that location is on.
-// A process with mounts of its own has other numbers for all of them.
-func mountOf(location string) (string, error) {
+// mountOf returns the number that Linux gives the mount that location is on,
+// and the path of what it opened there, which is another one behind a link. A
+// process with mounts of its own has other numbers for all of them.
+func mountOf(location string) (string, string, error) {
 	f, err := os.OpenFile(location, oPath, 0)
 	if err != nil {
-		return "", err //nolint:wrapcheck // the error already names the path
+		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
 	defer f.Close()
 
-	about, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
+	descriptor := strconv.Itoa(int(f.Fd()))
+	opened, err := os.Readlink("/proc/self/fd/" + descriptor)
 	if err != nil {
-		return "", err //nolint:wrapcheck // the error already names the path
+		return "", "", err //nolint:wrapcheck // the error already names the path
+	}
+	about, err := os.ReadFile("/proc/self/fdinfo/" + descriptor)
+	if err != nil {
+		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
 	for line := range strings.Lines(string(about)) {
 		if number, ok := strings.CutPrefix(line, "mnt_id:"); ok {
-			return strings.TrimSpace(number), nil
+			return strings.TrimSpace(number), opened, nil
 		}
 	}
-	return "", fmt.Errorf("unable to find the mount of %q", location)
+	return "", "", fmt.Errorf("unable to find the mount of %q", location)
 }
 
 // linkTargets has the text of links by their path, and an empty one for what is
