@@ -295,6 +295,37 @@ func wantHeadLikeGet(t *testing.T, addr, target string, headers ...string) {
 	}
 }
 
+func TestHeadIsLoggedWithoutBytes(t *testing.T) {
+	var logged serverLog
+	addr := startSite(t, &Server{GzipEnabled: true, LogOutput: &logged, Path: newSite(t, map[string]string{
+		"tiny.txt":  "hello",
+		"large.txt": strings.Repeat("hello ", 200_000),
+	})})
+
+	for _, tt := range []struct {
+		name, target string
+		headers      []string
+	}{
+		{name: "file too small to compress", target: "/tiny.txt"},
+		{name: "part of a file", target: "/large.txt", headers: []string{"Range: bytes=6-10"}},
+		{name: "generated page too small to compress", target: "/?output=json"},
+		{name: "compressed file", target: "/large.txt"},
+	} {
+		for _, coding := range []string{"gzip", "zstd"} {
+			t.Run(tt.name+" "+coding, func(t *testing.T) {
+				earlier := len(logged.String())
+
+				request(t, addr, http.MethodHead, tt.target, append([]string{"Accept-Encoding: " + coding}, tt.headers...)...)
+
+				line := strings.TrimSpace(logged.String()[earlier:])
+				if !strings.HasPrefix(line, `HEAD "`+tt.target+`"`) || !strings.HasSuffix(line, "; 0 bytes)") {
+					t.Errorf("HEAD %s with %q is logged as %q, want one line of the request with 0 bytes", tt.target, tt.headers, line)
+				}
+			})
+		}
+	}
+}
+
 func TestCompressedAnswersHaveTheirOwnETag(t *testing.T) {
 	text := strings.Repeat("hello ", 200_000)
 	addr := startSite(t, &Server{GzipEnabled: true, Path: newSite(t, map[string]string{
