@@ -1021,6 +1021,50 @@ func TestCustomNotFoundPageIsNotMixedUpWithOneThatCoversIt(t *testing.T) {
 	}
 }
 
+// A new version takes the place of the served folder, and the page is given by a
+// mount of a folder in the old one, or of a folder that only the old one shows.
+func TestCustomNotFoundPageByAMountOfAFolderThatWasServedFollowsNoLinkThere(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	for name, mounted := range map[string][2]string{
+		"a folder of the old version mounted outside": {"site/errors", "errors"},
+		"a folder outside mounted in the old version": {"errors", "site/errors"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
+			writeFiles(t, parent, map[string]string{
+				mounted[0] + "/404.html":  "custom page",
+				mounted[1] + "/empty.txt": "",
+				"new/page.txt":            "page",
+				"private.html":            "private content",
+			})
+			mountAt(t, at(mounted[1]), "--bind", at(mounted[0]))
+			addr := startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("errors/404.html")})
+			if got := get(t, addr, "/missing"); got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			if err := os.Remove(at("site/errors/404.html")); err != nil {
+				t.Fatal(err)
+			}
+			link(t, at("private.html"), parent, "site/errors/404.html")
+			if err := exchange(at("site"), at("new")); err != nil {
+				t.Skipf("two folders can't be exchanged in one step here: %v", err)
+			}
+			got := get(t, addr, "/missing")
+			if err := exchange(at("site"), at("new")); err != nil {
+				t.Fatal(err)
+			}
+			if got.status != http.StatusNotFound || got.body != "404 not found" {
+				t.Errorf("GET /missing with the new version = %d %q, want the plain 404", got.status, got.body)
+			}
+		})
+	}
+}
+
 // The served folder and the page are on volumes of their own, as in Kubernetes,
 // and the page is behind links there that lead to the version in use.
 func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {

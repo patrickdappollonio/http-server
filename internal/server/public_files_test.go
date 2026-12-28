@@ -1371,6 +1371,40 @@ func TestListingOfManyEntriesItFailsToLookUpIsQuickAndLogsOneWarning(t *testing.
 	}
 }
 
+// The link that --path names is switched to another folder, and the page stays
+// in the one that was served: whoever could write there may have left a link.
+func TestCustomNotFoundPageInAFolderThatWasServedFollowsNoLinkThere(t *testing.T) {
+	for _, replaced := range []string{"v1/errors/404.html", "v1/errors"} {
+		t.Run(replaced, func(t *testing.T) {
+			parent := t.TempDir()
+			writeFiles(t, parent, map[string]string{
+				"v1/errors/404.html": "custom page",
+				"v2/page.txt":        "page",
+				"404.html":           outsideContent,
+			})
+			link(t, "v1", parent, "current")
+			addr := startSite(t, &Server{
+				Path:               filepath.Join(parent, "current"),
+				CustomNotFoundPage: filepath.Join(parent, "v1", "errors", "404.html"),
+			})
+			if got := get(t, addr, "/missing"); got.body != "custom page" {
+				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+
+			if err := os.RemoveAll(filepath.Join(parent, filepath.FromSlash(replaced))); err != nil {
+				t.Fatal(err)
+			}
+			link(t, filepath.Join(parent, strings.TrimPrefix(replaced, "v1/errors")), parent, replaced)
+			for _, served := range []string{"v1", "v2"} {
+				relink(t, served, parent, "current")
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+					t.Errorf("GET /missing with %s served = %d %q, want the plain 404", served, got.status, got.body)
+				}
+			}
+		})
+	}
+}
+
 // The page can come from a mount that Kubernetes switches to a new version,
 // deleting the old one right after.
 func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
