@@ -988,24 +988,77 @@ func TestReloadKeepsRejectedSettingsAndRulesPrivate(t *testing.T) {
 		wantPrivate(t, s, "after the reload that rejected it", "broken.txt")
 	})
 
+	// A mistake in the settings ends the reload before it gets to the rules.
+	for name, mistake := range map[string]string{
+		"rules next to settings that are invalid YAML":    "title: \"New title\n",
+		"rules next to settings with an unknown one":      "titel: New title\n",
+		"rules next to settings that fail the last check": "custom-css-file: missing.css\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := reloadStart(t, bin, map[string]string{settings: running}, nil)
+
+			s.write(t, settings, mistake)
+			s.write(t, rules, "/old /"+secret+" temporary\n")
+			s.reload(t, reloadRejected)
+
+			if err := os.Rename(filepath.Join(s.dir, rules), filepath.Join(s.dir, "unread.txt")); err != nil {
+				t.Fatal(err)
+			}
+			wantPrivate(t, s, "after the reload that did not read it", "unread.txt")
+
+			s.reload(t, reloadRejected)
+			wantPrivate(t, s, "after another rejected reload", "unread.txt")
+
+			s.write(t, settings, running)
+			s.reload(t, reloadApplied)
+			wantPrivate(t, s, "after a reload that was applied", "unread.txt")
+		})
+	}
+
+	t.Run("a link to rules in the folder that rejected settings name", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{settings: running, "inner/page.txt": "page"}, nil)
+		s.write(t, "first.txt", "/old /"+secret+" temporary\n")
+		s.write(t, "second.txt", "/old /"+secret+" temporary\n")
+
+		s.write(t, settings, "path: inner\ntitel: New title\n")
+		s.link(t, "../first.txt", "inner/"+rules)
+		s.reload(t, reloadRejected)
+		wantPrivate(t, s, "after the reload that did not read it", "first.txt")
+
+		s.link(t, "../second.txt", "inner/"+rules)
+		wantPrivate(t, s, "once the link leads elsewhere", "first.txt")
+		wantPrivate(t, s, "once the link leads elsewhere", "second.txt")
+
+		s.write(t, settings, running)
+		s.reload(t, reloadApplied)
+		wantPrivate(t, s, "after a reload that was applied", "first.txt")
+		wantPrivate(t, s, "after a reload that was applied", "second.txt")
+	})
+
 	for _, tt := range []struct {
 		name  string
 		files map[string]string
+		link  string
 	}{
-		{"a link that leads elsewhere now", map[string]string{settings: running}},
-		{"a link where there was no settings file", nil},
+		{"a link that leads elsewhere now", map[string]string{settings: running}, settings},
+		{"a link where there was no settings file", nil, settings},
+		{"a link with another of the names a settings file can have", map[string]string{settings: running}, ".http-server.yml"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := reloadStart(t, bin, tt.files, nil)
 			s.write(t, "bad.txt", "password: "+secret+"\n")
 			s.write(t, "good.txt", "title: Good title\n")
 
-			s.link(t, "bad.txt", settings)
+			if err := os.RemoveAll(filepath.Join(s.dir, settings)); err != nil {
+				t.Fatal(err)
+			}
+			s.link(t, "bad.txt", tt.link)
 			s.reload(t, reloadRejected)
 			wantPrivate(t, s, "after the reload that rejected it", "bad.txt")
 
-			s.link(t, "good.txt", settings)
+			s.link(t, "good.txt", tt.link)
 			wantPrivate(t, s, "once the link leads elsewhere", "bad.txt")
+			wantPrivate(t, s, "once the link leads elsewhere", "good.txt")
 
 			s.reload(t, reloadApplied)
 			s.wantVisit(t, "/", "", http.StatusOK, "Good title")
@@ -1013,6 +1066,15 @@ func TestReloadKeepsRejectedSettingsAndRulesPrivate(t *testing.T) {
 			wantPrivate(t, s, "after a reload that was applied", "good.txt")
 		})
 	}
+
+	t.Run("a link to a settings file that comes later", func(t *testing.T) {
+		s := reloadStart(t, bin, nil, nil)
+		s.link(t, "later.txt", settings)
+		s.reload(t, reloadRejected)
+
+		s.write(t, "later.txt", "password: "+secret+"\n")
+		wantPrivate(t, s, "once the link leads to a file", "later.txt")
+	})
 }
 
 // The program holds the files it read open, so that no new file gets the
