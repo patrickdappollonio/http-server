@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -420,5 +422,126 @@ func askWithoutReading(t *testing.T, addr, target string, headers ...string) {
 	fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
 	if _, err := conn.Read(make([]byte, 1)); err != nil {
 		t.Fatalf("GET %s got no answer: %v", target, err)
+	}
+}
+
+func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
+	random := make([]byte, 3<<20)
+	rand.NewChaCha8([32]byte{}).Read(random)
+	text := hex.EncodeToString(random)
+
+	shorten := func(location string) error { return os.Truncate(location, 1000) }
+
+	for _, tt := range []struct {
+		name   string
+		target string // "/missing" makes the file the custom 404 page
+		size   int
+		status int // of the custom 404 page
+		change func(location string) error
+	}{
+		{name: "file made shorter", target: "/file.txt", size: 1 << 20, change: shorten},
+		{name: "file above the ETag limit made shorter", target: "/file.txt", size: 6 << 20, change: shorten},
+		{name: "custom 404 page made shorter", target: "/missing", size: 1 << 20, change: shorten},
+		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten},
+	} {
+		for _, coding := range []string{"", "gzip", "zstd"} {
+			t.Run(strings.TrimSpace(tt.name+" "+coding), func(t *testing.T) {
+				var logged serverLog
+				s := &Server{GzipEnabled: coding != "", LogOutput: &logged}
+				var headers []string
+				if coding != "" {
+					headers = []string{"Accept-Encoding: " + coding}
+				}
+
+				s.Path = newSite(t, map[string]string{"file.txt": ""})
+				location := filepath.Join(s.Path, "file.txt")
+				if tt.target == "/missing" {
+					location = filepath.Join(filepath.Dir(s.Path), "404.html")
+					s.CustomNotFoundPage, s.CustomNotFoundStatusCode = location, tt.status
+				}
+				if err := os.WriteFile(location, []byte(text[:tt.size]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				rest := startDownload(t, startSlowSite(t, s), tt.target, headers...)
+				if err := tt.change(location); err != nil {
+					t.Fatal(err)
+				}
+				got, err := rest()
+
+				if err == nil {
+					t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
+				}
+				if log := logged.String(); !strings.Contains(log, `GET "`+tt.target+`" -- HTTP/1.1 `) || strings.Contains(log, "panic") {
+					t.Errorf("the server logged %q, want the line of the request and no panic", log)
+				}
+			})
+		}
+	}
+}
+
+// startSlowSite is startSite for visitors on a slow line: the system takes
+// only a few kilobytes of an answer off the server before the visitor reads.
+func startSlowSite(t *testing.T, s *Server) string {
+	t.Helper()
+
+	startSite(t, s)
+	ts := httptest.NewUnstartedServer(s.router())
+	ts.Listener = smallWriteBuffers{ts.Listener}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String()
+}
+
+type smallWriteBuffers struct{ net.Listener }
+
+func (l smallWriteBuffers) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return conn, conn.(*net.TCPConn).SetWriteBuffer(32 << 10)
+}
+
+// startDownload asks for target and waits until the server starts to answer.
+// The function it returns reads the answer, which is not complete if that
+// returns an error.
+func startDownload(t *testing.T, addr, target string, headers ...string) func() (visit, error) {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := append([]string{"GET " + target + " HTTP/1.1", "Host: example.com"}, headers...)
+	fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	if _, err := reader.Peek(1); err != nil {
+		t.Fatalf("GET %s got no answer: %v", target, err)
+	}
+
+	return func() (visit, error) {
+		if err := conn.(*net.TCPConn).SetReadBuffer(1 << 20); err != nil {
+			return visit{}, fmt.Errorf("unable to read the answer to GET %s faster: %w", target, err)
+		}
+		resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			return visit{}, fmt.Errorf("GET %s got no answer: %w", target, err)
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			err = fmt.Errorf("unable to read the answer to GET %s: %w", target, err)
+		}
+		return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}, err
 	}
 }
