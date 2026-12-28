@@ -103,6 +103,8 @@ func (m *meter) checkTime() {
 
 // Get implements parser.Context. The parser calls it for each bracket, and
 // text full of brackets is what takes it the longest.
+//
+//nolint:ireturn // parser.Context has this signature
 func (m *meter) Get(key parser.ContextKey) any {
 	m.checkTime()
 	return m.Context.Get(key)
