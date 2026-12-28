@@ -23,6 +23,7 @@ priv linear struct Transfer {
     summary: str = ""
     failed: bool = false
     direct: bool = false
+    send_buffered: bool = false
     chunk_size: u64 = FILE_CHUNK
 }
 
@@ -82,6 +83,26 @@ priv fn send_section(socket: std.sync.Shared<std.os.Fd>, mut response: Transfer)
     }
     response.direct = false
     prepare_section(mut response)?
+}
+
+priv fn process_section(socket: std.sync.Shared<std.os.Fd>, mut response: Transfer)
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let current = response.current
+    let offset = response.offset
+    if response.direct { send_section(socket, mut response)? }
+    else { prepare_section(mut response)? }
+    if response.direct || !response.send_buffered { return }
+    let data = std.mem.replace(mut response.tx, std.bytes.Bytes.new())
+    let n = match (socket.with { fd => try std.sys.Net.send_from(fd, data, 0) }) {
+        .Ok(count) => count,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => 0,
+        .Err(error) => fail operation("send response", error.kind),
+    }
+    response.size += n
+    if n < data.len() {
+        response.current = current
+        response.offset = offset + n
+    }
 }
 
 priv fn prepare_section(mut response: Transfer) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -187,11 +208,11 @@ priv fn worker_loop(move worker: Worker) needs { std.sys.Net, std.sys.Fs, std.sy
                         job.request = .None
                     } else {
                         try {
-                            if job.response.direct { send_section(job.socket, mut job.response)? }
-                            else { prepare_section(mut job.response)? }
+                            process_section(job.socket, mut job.response)?
                         } catch {
-                            std.sys.IoError { kind, .. } => {
-                                let action = if job.response.direct && !(kind is .UnexpectedEof) { "send response" } else { "read file" }
+                            std.sys.IoError { kind, path } => {
+                                let sending = path == "send response" || (job.response.direct && !(kind is .UnexpectedEof))
+                                let action = if sending { "send response" } else { "read file" }
                                 log_line("[ERROR] $action: ${kind.message()} after ${job.response.size} bytes")
                                 job.response.failed = true
                             },

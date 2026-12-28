@@ -262,8 +262,8 @@ priv layer ShortFileSend(sent: u64, blocked: bool): std.sys.Net needs { std.sys.
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64>
         fails { std.sys.IoError } {
         if blocked { fail std.sys.io(.WouldBlock, "") }
-        assert offset == 97 + sent && len == 300001 - sent
-        .Some(std.num.min(len, 100000))
+        assert offset == 97 + sent && len == std.num.min(2 * 1024 * 1024, 2_397_153 - sent)
+        .Some(if sent == 0 { len } else { std.num.min(len, 100000) })
     }
     ..
 }
@@ -274,16 +274,16 @@ test "short file sends and backpressure resume within the requested range" {
         let dir = std.r#test.TempDir.with_prefix("sendfile")?
         defer dir.close_quiet()
         let path = dir.join("file")?
-        std.sys.write_text(path, std.text.repeat("data", 80000))?
+        std.sys.write_text(path, std.text.repeat("data", 600000))?
         let client = fake_client(10)
         defer close_client(move client)
         client.response.files.push_linear(std.sys.Fs.open(path, .Read)?)
         prepare_reply(mut client.response, Request {}, Reply {
-            status: 206, size: 300001, file: true, sections: [Section { start: 97, length: 300001 }]
+            status: 206, size: 2_397_153, file: true, sections: [Section { start: 97, length: 2_397_153 }]
         })
         assert client.response.direct
         client.response.tx.clear()
-        for sent in [0u64, 100000, 200000, 300000] {
+        for sent in [0u64, 2_097_152, 2_197_152, 2_297_152, 2_397_152] {
             provide { ShortFileSend(sent, true) } {
                 send_section(client.socket, mut client.response)?
             }
@@ -293,7 +293,7 @@ test "short file sends and backpressure resume within the requested range" {
                 send_section(client.socket, mut client.response)?
             }
         }
-        assert client.response.current == 1 && client.response.size == 300001
+        assert client.response.current == 1 && client.response.size == 2_397_153
         assert client.response.tx.is_empty()
     }
 }
@@ -336,5 +336,52 @@ test "buffered file fallback preserves the unsent range and shrinks under pressu
             assert !job.response.direct && job.response.size == 2345
             assert std.bytes.eq(job.response.tx, content[2442..2442 + n])
         }
+    }
+}
+
+priv layer LimitedSend(expected: Vec<u8>, limit: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        assert std.bytes.eq(tx.view_of()[from..tx.len()], expected)
+        if limit == 0 { fail std.sys.io(.WouldBlock, "") }
+        std.num.min(tx.len() - from, limit)
+    }
+    ..
+}
+
+test "stalled fallback readers leave room for in-flight jobs and resume from the last write" {
+    provide { std.sys.Host, FakeSocket, UnsupportedFileSend } {
+        let dir = std.r#test.TempDir.with_prefix("pressure")?
+        defer dir.close_quiet()
+        let path = dir.join("file")?
+        let content = std.rand.stream_bytes(0, FILE_CHUNK + 97)
+        std.sys.Fs.write(path, content)?
+        let jobs = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.close_drain(move jobs) { move item => discard_job(move item) }
+        let clients = Clients { peers: Vec.new_linear<Client>(), indices: Map.new() }
+        defer {
+            let Clients { peers, .. } = move clients
+            for peer in move peers { close_client(move peer) }
+        }
+        clients.buffered_bytes = 120 * LARGE_CHUNK
+        clients.busy = 8
+        let client = fake_client(10)
+        defer close_client(move client)
+        client.response.files.push_linear(std.sys.Fs.open(path, .Read)?)
+        client.response.sections = [Section { start: 97, length: FILE_CHUNK }]
+        client.response.direct = !(std.os.target() is .Windows)
+        for limit in [0u64, 1234, FILE_CHUNK] {
+            let sent = client.response.size
+            submit(jobs, mut clients, mut client, .None)
+            let job = match jobs.try_recv() { .Ok(item) => item, .Err(_) => fail NotFound {} }
+            defer discard_job(move job)
+            provide { LimitedSend(content.slice(97 + sent, content.len()), limit) } {
+                process_section(job.socket, mut job.response)?
+            }
+            assert job.response.tx.cap() == 0 && !receiving(job.response)
+            assert job.response.size == std.num.min(FILE_CHUNK, sent + limit)
+            finish_transfer(std.mem.replace(mut client.response, std.mem.replace(mut job.response, transfer())))
+            clients.busy -= 1
+        }
+        assert client.response.current == 1 && client.response.size == FILE_CHUNK
     }
 }

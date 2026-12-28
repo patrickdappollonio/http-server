@@ -106,10 +106,10 @@ priv fn reject(mut client: Client, mut next: u64, r: Request, status: u64, reaso
 
 priv fn submit(jobs: std.sync.Channel<Job>, mut clients: Clients, mut client: Client, move request: Option<Request>)
     needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
-    if request.is_none() && !client.response.gzip && client.response.parts.boundary.is_empty() {
-        client.response.chunk_size = if clients.buffered_bytes + (clients.busy + 1) * LARGE_CHUNK <= MAX_BUFFERED_BYTES / 2 {
-            LARGE_CHUNK
-        } else { FILE_CHUNK }
+    if request.is_none() && !client.response.gzip && !client.response.chunked && client.response.parts.boundary.is_empty() {
+        let reserved = (clients.busy + 1) * LARGE_CHUNK
+        client.response.send_buffered = clients.buffered_bytes + reserved > MAX_BUFFERED_BYTES / 2
+        client.response.chunk_size = if client.response.send_buffered { FILE_CHUNK } else { LARGE_CHUNK }
     }
     let job = Job {
         socket: client.socket.share()
@@ -250,7 +250,7 @@ priv fn dispatch_request(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job
 }
 
 priv fn receiving(response: Transfer) -> bool {
-    response.tx.is_empty() && !response.direct
+    response.tx.is_empty() && !response.direct && !response.send_buffered
 }
 
 priv fn receive_client(socket: std.sync.Shared<std.os.Fd>, mut rx: std.bytes.Bytes) -> u64
@@ -427,7 +427,8 @@ priv fn receive_results(c: Config, rules: Vec<Rule>, jobs: std.sync.Channel<Job>
         std.sync.Shared.release_atomic(move cancelled)
         finish_transfer(std.mem.replace(mut client.response, move response))
         client.pending = false
-        let complete = client.response.direct && client.response.current == client.response.sections.len()
+        let complete = (client.response.direct || client.response.send_buffered) &&
+            !client.response.failed && client.response.current == client.response.sections.len()
         let active = !complete || advance_client(c, rules, jobs, mut clients, mut client, draining)
         retain_client(mut poller, mut clients, move client, active)
     }
