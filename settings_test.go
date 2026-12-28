@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"io/fs"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/patrickdappollonio/http-server/internal/server"
@@ -945,6 +947,10 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"a custom 404 page inside a file", settingsRun{
 			Args:  []string{"--custom-404", "plain.txt/jwt-hunter2-fake"},
 			Files: map[string]string{"plain.txt": "fake text"},
+		}, "custom-404"},
+		{"a custom 404 page that is a link leading to itself", settingsRun{
+			Args:  []string{"--custom-404", "password=hunter2-fake.html"},
+			Setup: settingsLink("password=hunter2-fake.html", "password=hunter2-fake.html"),
 		}, "custom-404"},
 		{"a custom 404 page in the environment", settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}}, "custom-404"},
 		{"a custom 404 page in the settings file", settingsRun{Files: map[string]string{file: "custom-404: hunter2-fake=1\n"}}, "custom-404"},
@@ -2098,9 +2104,10 @@ func settingsValueJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
 
 	refusals := []struct {
-		name string
-		run  settingsRun
-		want []string
+		name   string
+		run    settingsRun
+		want   []string
+		absent []string
 	}{
 		{
 			name: "a port that is a service address in the environment",
@@ -2216,6 +2223,12 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			},
 			want: []string{"\"custom-css-file\"", "variable CUSTOM_CSS_FILE", "can't be served to visitors", "\"path\"", file},
 		},
+		{
+			name:   "a stylesheet in the command line outside the served folder that nothing sets",
+			run:    settingsRun{Args: []string{"--custom-css-file", "../theme-fake.css"}},
+			want:   []string{"\"custom-css-file\"", "the command line", "outside the server's path"},
+			absent: []string{"\"path\" setting was read from"},
+		},
 	}
 
 	for _, tt := range refusals {
@@ -2224,6 +2237,7 @@ func settingsValueJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, tt.want...)
 			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000", "40414041", "hunter")
+			settingsExpectAbsent(t, out, tt.absent...)
 		})
 	}
 
@@ -2339,6 +2353,17 @@ func settingsLink(target, name string) func(t *testing.T, dir string) {
 			t.Skipf("unable to create a link: %v", err)
 		}
 	}
+}
+
+// settingsUTF16 encodes text as UTF-16 in the given byte order, after the mark
+// that tells a reader which order it is.
+func settingsUTF16(order binary.AppendByteOrder, text string) string {
+	encoded := order.AppendUint16(nil, 0xFEFF)
+	for _, unit := range utf16.Encode([]rune(text)) {
+		encoded = order.AppendUint16(encoded, unit)
+	}
+
+	return string(encoded)
 }
 
 // settingsFileJourneys covers the settings file being found, read and parsed.
@@ -2513,6 +2538,11 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key before the mark of an empty document", "title: My site\n  jwt-key my-secret-fake\n---\n", "line 2", "jwt-key"},
 		{"a JWT key in a file with Windows line ends", "title: My site\r\n  jwt-key my-secret-fake\r\ncors: true\r\n", "line 2", "jwt-key"},
 		{"a password alone on its line in a file with Windows line ends", "cors: true\r\ntitle: My site\r\n  password\r\n", "line 3", "password"},
+		{"a JWT key under lines that end in a carriage return", "cors: true\rtitle: My site\r  jwt-key my-secret-fake\r", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a next line character", "cors: true\u0085title: My site\u0085  jwt-key my-secret-fake\u0085", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a line separator", "cors: true\u2028title: My site\u2028  jwt-key my-secret-fake\u2028", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a paragraph separator", "cors: true\u2029title: My site\u2029  jwt-key my-secret-fake\u2029", "line 3", "jwt-key"},
+		{"a JWT key under UTF-8 text that begins with a byte order mark", "\ufeffcors: true\ntitle: My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
 	}
 
 	for _, tt := range joined {
@@ -2541,6 +2571,18 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a list in brackets with an item named like a setting on its own line", "title: My site\nforce-download-extensions: [jpg,\n  path]\n", "My site"},
 		{"a list with an item named like a setting", "title: My site\nforce-download-extensions:\n  - jpg\n  - path\n", "My site"},
 		{"a comment that begins with the name of a setting after the document", "title: My site\n...\n# password is set elsewhere\n", "My site"},
+		{"a setting with a space before its colon", "title: My site\npath : .\n", "My site"},
+		{"an unquoted value whose next lines are a web address and a Windows path", "title: My site\n  http://example.com/fake\n  C:\\site\\fake\n", "My site http://example.com/fake C:\\site\\fake"},
+		{"a web address on the line after its setting", "title:\n  http://example.com/fake\n", "http://example.com/fake"},
+		{"a value on the line after its setting", "title:\n  My site\ncors: true\n", "My site"},
+		{"a value in quotes on the line after its setting that begins with the name of a setting", "title:\n  \"password is not asked\"\n", "password is not asked"},
+		{"a value in double quotes whose next line has the name of a setting and a colon", "title: \"My site\n  password:none\"\n", "My site password:none"},
+		{"a value in a | block whose next line has the name of a setting and a colon", "title: |-\n  My site\n  password:none\n", "My site\npassword:none"},
+		{"a value with a tag that comes after a comment", "title: !!str\n  # a note\n  My site\n", "My site"},
+		{"a list with an item named like a setting on a line of its own", "title: My site\nforce-download-extensions:\n  -\n    path\n  - jpg\n", "My site"},
+		{"settings merged from a mapping written over several lines", "<<:\n  title: My site\n  cors: true\n", "My site"},
+		{"a UTF-16 file, low byte first, with a value over two lines", settingsUTF16(binary.LittleEndian, "title: My site\r\n  has no password\r\npath : .\r\n"), "My site has no password"},
+		{"a UTF-16 file, high byte first, with a value over two lines", settingsUTF16(binary.BigEndian, "title: My site\n  has no password\npath : .\n"), "My site has no password"},
 	}
 
 	for _, tt := range wrapped {
@@ -2911,6 +2953,13 @@ func TestServedFolderMustBeReadable(t *testing.T) {
 		}.start(t, bin).refused(t)
 
 		settingsExpectContains(t, out, `"site"`, "the command line", "permission denied")
+	})
+
+	t.Run("the folder the server starts in, with no path set, is not said to be read from anywhere", func(t *testing.T) {
+		out := settingsRun{Setup: lock("")}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "permission denied")
+		settingsExpectAbsent(t, out, "read from")
 	})
 
 	t.Run("a folder from the environment whose name may hold a secret is not named, but the variable is", func(t *testing.T) {
