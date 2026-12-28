@@ -1,0 +1,12 @@
+# Run passwd extraction on the host platform so multi-arch scratch packaging needs no QEMU.
+FROM --platform=$BUILDPLATFORM alpine:3.24 AS passwd
+RUN grep '^nobody:' /etc/passwd > /etc/nobody
+
+FROM scratch
+ARG TARGETARCH
+WORKDIR /html
+COPY --from=passwd /etc/nobody /etc/passwd
+COPY --chmod=0755 dist/${TARGETARCH}/http-server /http-server
+USER nobody
+EXPOSE 5000
+ENTRYPOINT ["/http-server"]

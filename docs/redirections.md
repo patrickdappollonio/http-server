@@ -9,6 +9,7 @@
     - [Querystring parameter match](#querystring-parameter-match)
     - [Maintaining querystring parameters](#maintaining-querystring-parameters)
     - [Escaping colons in URLs](#escaping-colons-in-urls)
+  - [Redirections and JWT authentication](#redirections-and-jwt-authentication)
   - [Inspecting redirections](#inspecting-redirections)
 
 > [!WARNING]
@@ -48,7 +49,7 @@ The syntax is quite simple, it follows the pattern:
 Where:
 
 * `[old]` is the path, relative to the root of `http-server` where the redirection should happen.
-* `[new]` is the path where the request should be redirected to. This path can be relative to `http-server` or absolute to a different URL.
+* `[new]` is the path where the request should be redirected to. This path can be relative to `http-server` or absolute to a different URL. A target starting with a single `/` stays on the site: backslashes, tabs, and line breaks in it are percent-encoded (for example `\` as `%5C`), since browsers can otherwise read them as another host.
 * `[permanent|temporary]` is the type of redirection. Use `permanent` for a `301` status code or `temporary` for a `302` status code.
 
 Any value in the URL not covered by a match expression will be removed from the URL when redirecting. The same applies for querystring parameters.
@@ -149,6 +150,21 @@ Since colons (`:`) play such an important part of the redirection engine, using 
 
 This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
+## Redirections and JWT authentication
+
+When [JWT authentication](authentication.md#jwt-authentication) is enabled, tokens stay on `http-server`:
+
+* A target starting with a single `/` stays on the site and keeps the `token` query parameter when the rule carries it (for example with `?!`).
+* Relative targets without a leading `/` (such as `newpage.txt`) are treated as off-site and drop the token, causing a `401` response. Write `/newpage.txt` to keep visitors signed in.
+* Any other target (including full URLs naming the site's own domain, such as `https://example.com/new`) leaves the site and strips every request token: the `Authorization` header token and every `token` query parameter value. A captured value or other query parameter containing a copy of a signed-token-shaped value is removed as a whole. If captured values could combine to form a token, or if the request exceeded the 64 KiB per-request token-indexing cap, all captured values and maintained query parameters are removed. Text written directly by the rule in the target is unchanged.
+* Startup fails if a rule captures the `token` parameter and redirects off-site, for example:
+
+```bash
+/go?token=:t https://www.example.com/?session=:t temporary
+```
+
+Without JWT authentication, `token` is handled like any other query parameter.
+
 ## Inspecting redirections
 
 `http-server` logs will report redirections. Consider the following redirections file:
@@ -176,3 +192,5 @@ And the `http-server` logs will report the redirection:
 ```bash
 2024/09/27 22:35:59 REDIR "/foo/bar/baz" -> "https://www.patrickdap.com/foo/bar/baz" (status: 302)
 ```
+
+Every `token` query parameter value is logged as `REDACTED`, and copies of signed-token-shaped values from the `Authorization` header or `token` parameters elsewhere in the URL are written as `REDACTED` too (see [JWT authentication](authentication.md#jwt-authentication)). Up to 64 KiB of token values are indexed per request; past that cap, the entire query string is logged as `REDACTED`, and copies of skipped tokens in the URL path are left as written.

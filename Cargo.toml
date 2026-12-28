@@ -1,0 +1,52 @@
+[package]
+name = "http-server"
+version = "2.10.3"
+edition = "2024"
+
+[lib]
+name = "http_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "http-server"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1.11"
+chrono = "0.4"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+hmac-sha256 = "1.1"
+http = "1.4"
+http-body = "1.0"
+http-body-util = "0.1"
+httpdate = "1.0"
+hyper = { version = "1.10", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+libc = "0.2"
+percent-encoding = "2.3"
+pulldown-cmark = "0.12"
+regex = "1.12"
+rust-embed = { version = "8.11", features = ["debug-embed"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = "0.6"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "signal", "sync", "time"] }
+url = "2.5"
+
+[dev-dependencies]
+filetime = "0.2"
+tempfile = "3.27"
+
+[profile.release]
+opt-level = "z"   # Optimize for size.
+lto = true        # Enable link time optimization.
+codegen-units = 1 # Reduce parallel code generation units.
+debug = 0         # No debug information
+strip = true

@@ -1,0 +1,107 @@
+name: Update shared image tags
+on:
+  release:
+    types: [published, unpublished, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Each run reads the current published releases when it executes, so runs converge without guaranteed ordering.
+concurrency:
+  group: update-image-tags
+  cancel-in-progress: false
+
+jobs:
+  update-tags:
+    name: Update GHCR Shared Tags
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compute candidate stable releases
+        id: compute
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          raw_releases=$(
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
+              --jq '.[] | select((.draft | not) and (.prerelease | not)) | .tag_name'
+          )
+          matched=""
+          if matched=$(printf '%s\n' "$raw_releases" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'); then
+            :
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              exit "$rc"
+            fi
+            matched=""
+          fi
+          if [ -z "$matched" ]; then
+            echo "No published stable releases found; leaving shared tags unchanged."
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          stable_tags=$(
+            printf '%s\n' "$matched" \
+              | sed 's/^v//' \
+              | sort -t. -k1,1nr -k2,2nr -k3,3nr -u \
+              | sed 's/^/v/'
+          )
+          {
+            echo "has_updates=true"
+            echo "stable_tags<<EOF"
+            printf '%s\n' "$stable_tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Candidate stable releases (highest first):\n%s\n' "$stable_tags"
+      - name: Set up Docker Buildx
+        if: steps.compute.outputs.has_updates == 'true'
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        if: steps.compute.outputs.has_updates == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Update shared GHCR image tags
+        if: steps.compute.outputs.has_updates == 'true'
+        env:
+          IMAGE: ghcr.io/patrickdappollonio/docker-http-server
+          STABLE_TAGS: ${{ steps.compute.outputs.stable_tags }}
+        run: |
+          set -euo pipefail
+          majors=$(printf '%s\n' "$STABLE_TAGS" | sed -E 's/^v([0-9]+)\..*/\1/' | sort -nr -u)
+          latest_src=""
+          while read -r major; do
+            [ -n "$major" ] || continue
+            candidates=$(printf '%s\n' "$STABLE_TAGS" | grep -E "^v${major}\.")
+            major_src=""
+            while read -r candidate; do
+              [ -n "$candidate" ] || continue
+              if docker buildx imagetools inspect "${IMAGE}:${candidate}" >/dev/null 2>&1; then
+                major_src="$candidate"
+                break
+              fi
+              echo "Skipping ${IMAGE}:${candidate} (no GHCR manifest found)"
+            done <<< "$candidates"
+            if [ -z "$major_src" ]; then
+              echo "No GHCR manifest found for v${major}; skipping ${IMAGE}:v${major}"
+              continue
+            fi
+            if [ -z "$latest_src" ]; then
+              latest_src="$major_src"
+            fi
+            echo "Updating ${IMAGE}:v${major} -> ${IMAGE}:${major_src}"
+            docker buildx imagetools create --tag "${IMAGE}:v${major}" "${IMAGE}:${major_src}"
+            echo "Updated ${IMAGE}:v${major} -> ${IMAGE}:${major_src}"
+          done <<< "$majors"
+          if [ -n "$latest_src" ]; then
+            echo "Updating ${IMAGE}:latest -> ${IMAGE}:${latest_src}"
+            docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${latest_src}"
+            echo "Updated ${IMAGE}:latest -> ${IMAGE}:${latest_src}"
+          else
+            echo "No published stable releases have a GHCR manifest; leaving shared tags unchanged."
+          fi

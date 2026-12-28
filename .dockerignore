@@ -1,4 +1,11 @@
+.git/
 .github/
+target/
+.worktrees/
+.cos-scratch/
+docs/
+img/
+file-server.afdesign
 LICENSE
 README.md
 renovate.json

@@ -4,34 +4,432 @@ on:
     tags:
       - "*"
 
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
 jobs:
-  goreleaser:
-    name: Release Application
+  test:
+    name: Test Application
     runs-on: ubuntu-latest
+    outputs:
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@v1
         with:
-          fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v7
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          go-version-file: go.mod
-      - name: Test application
-        run: go test ./...
-      - name: Login to Docker Hub
+          shared-key: test-ubuntu
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+      - name: Resolve release metadata
+        id: release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          is_prerelease="true"
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            is_prerelease="false"
+          fi
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: Build (${{ matrix.os_label }}/${{ matrix.arch_label }})
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os_label: linux
+            arch_label: x86_64
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            binary: http-server
+            rustflags: "-C target-feature=+crt-static"
+          - runner: ubuntu-24.04-arm
+            os_label: linux
+            arch_label: arm64
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            binary: http-server
+            rustflags: "-C target-feature=+crt-static"
+          - runner: macos-15-intel
+            os_label: darwin
+            arch_label: x86_64
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            binary: http-server
+            rustflags: ""
+          - runner: macos-latest
+            os_label: darwin
+            arch_label: arm64
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            binary: http-server
+            rustflags: ""
+          - runner: windows-latest
+            os_label: windows
+            arch_label: x86_64
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            binary: http-server.exe
+            rustflags: ""
+          - runner: windows-11-arm
+            os_label: windows
+            arch_label: arm64
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            binary: http-server.exe
+            rustflags: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install musl tools
+        if: matrix.os_label == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET: ${{ matrix.target }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target "$CARGO_TARGET" --bin http-server
+      - name: Smoke-test binary (Unix)
+        if: matrix.os_label != 'windows'
+        shell: bash
+        env:
+          BIN: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version_out=$("$BIN" --version)
+          echo "$version_out"
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)($|[-+]) ]]; then
+            expected="http-server version ${TAG#v}"
+            if [ "$version_out" != "$expected" ]; then
+              echo "Unexpected --version output: got '$version_out', want '$expected'" >&2
+              exit 1
+            fi
+          else
+            echo "$version_out" | grep -q '^http-server version '
+          fi
+          tmpdir=$(mktemp -d)
+          log="$tmpdir/server.log"
+          echo "ok" > "$tmpdir/hello.txt"
+          "$BIN" -p 18080 -d "$tmpdir" >"$log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" >/dev/null 2>&1 || true; wait "$server_pid" >/dev/null 2>&1 || true; rm -rf "$tmpdir"' EXIT
+          healthy=false
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$server_pid" >/dev/null 2>&1; then
+              cat "$log" >&2
+              exit 1
+            fi
+            if [ "$(curl -sf http://127.0.0.1:18080/_/health || true)" = "OK" ]; then
+              healthy=true
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$healthy" != "true" ]; then
+            cat "$log" >&2
+            exit 1
+          fi
+          test "$(curl -sf http://127.0.0.1:18080/hello.txt)" = "ok"
+      - name: Smoke-test binary (Windows)
+        if: matrix.os_label == 'windows'
+        shell: pwsh
+        env:
+          BIN: target\${{ matrix.target }}\release\${{ matrix.binary }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionOut = (& $env:BIN --version | Out-String).Trim()
+          Write-Output $versionOut
+          if ($env:TAG -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)($|[-+])') {
+            $expected = "http-server version $($env:TAG.Substring(1))"
+            if ($versionOut -cne $expected) {
+              throw "Unexpected --version output: got '$versionOut', want '$expected'"
+            }
+          } elseif ($versionOut -cnotmatch '^http-server version ') {
+            throw "Unexpected --version output: $versionOut"
+          }
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $tmpDir | Out-Null
+          Set-Content -Path (Join-Path $tmpDir "hello.txt") -Value "ok" -NoNewline
+          $proc = Start-Process -FilePath $env:BIN -ArgumentList @("-p", "18080", "-d", "`"$tmpDir`"") -PassThru -NoNewWindow
+          try {
+            $healthy = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) {
+                throw "http-server exited early with code $($proc.ExitCode)"
+              }
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18080/_/health" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200 -and $resp.Content.Trim() -eq "OK") {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $healthy) {
+              throw "Health check did not succeed"
+            }
+            $fileResp = Invoke-WebRequest -Uri "http://127.0.0.1:18080/hello.txt" -UseBasicParsing -TimeoutSec 2
+            if ($fileResp.Content -ne "ok") {
+              throw "Unexpected file body: $($fileResp.Content)"
+            }
+          } finally {
+            if (-not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+              $proc.WaitForExit()
+            }
+            Remove-Item -Recurse -Force $tmpDir
+          }
+      - name: Package archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          ARCHIVE_NAME: http-server_${{ matrix.os_label }}_${{ matrix.arch_label }}.tar.gz
+          BIN: target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pkg
+          cp "$BIN" LICENSE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/$ARCHIVE_NAME" http-server LICENSE README.md
+      - name: Package archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          ARCHIVE_NAME: http-server_${{ matrix.os_label }}_${{ matrix.arch_label }}.zip
+          BIN: target\${{ matrix.target }}\release\${{ matrix.binary }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist\pkg | Out-Null
+          Copy-Item $env:BIN, LICENSE, README.md dist\pkg\
+          Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$env:ARCHIVE_NAME" -Force
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.os_label }}-${{ matrix.arch_label }}
+          path: dist/http-server_${{ matrix.os_label }}_${{ matrix.arch_label }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - test
+      - build-binaries
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-gh
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum http-server_* > checksums.txt
+      - name: Resolve latest release flag
+        id: release_latest
+        env:
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.test.outputs.is_prerelease }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          is_latest="false"
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            raw_releases=$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate \
+                --jq '.[] | select((.draft | not) and (.prerelease | not)) | .tag_name'
+            )
+            matched=""
+            if matched=$(printf '%s\n' "$raw_releases" | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'); then
+              :
+            else
+              rc=$?
+              if [ "$rc" -ne 1 ]; then
+                exit "$rc"
+              fi
+              matched=""
+            fi
+            all_stable=$(
+              printf '%s\n%s\n' "$matched" "$TAG" \
+                | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+                | sed 's/^v//' \
+                | sort -t. -k1,1n -k2,2n -k3,3n -u \
+                | sed 's/^/v/'
+            )
+            highest_overall=$(printf '%s\n' "$all_stable" | tail -n 1)
+            if [ "$TAG" = "$highest_overall" ]; then
+              is_latest="true"
+            fi
+          fi
+          echo "is_latest=${is_latest}" >> "$GITHUB_OUTPUT"
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/http-server_*
+            dist/checksums.txt
+          generate_release_notes: true
+          prerelease: ${{ needs.test.outputs.is_prerelease }}
+          make_latest: ${{ steps.release_latest.outputs.is_latest }}
+
+  publish-docker:
+    name: Publish Container Image
+    needs:
+      - test
+      - build-binaries
+      - publish-release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-linux-*
+          path: downloaded
+      - name: Prepare prebuilt binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf downloaded/release-linux-x86_64/http-server_linux_x86_64.tar.gz -C dist/amd64 http-server
+          tar -xzf downloaded/release-linux-arm64/http-server_linux_arm64.tar.gz -C dist/arm64 http-server
+          chmod 0755 dist/amd64/http-server dist/arm64/http-server
+      - name: Resolve container metadata
+        id: tags
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/patrickdappollonio/docker-http-server"
+          {
+            echo "tag=${image}:${TAG}"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build local image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.prebuilt
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: http-server:release-smoke
+      - name: Smoke-test container image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version_out=$(docker run --rm http-server:release-smoke --version)
+          echo "$version_out"
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)($|[-+]) ]]; then
+            expected="http-server version ${TAG#v}"
+            if [ "$version_out" != "$expected" ]; then
+              echo "Unexpected --version output: got '$version_out', want '$expected'" >&2
+              exit 1
+            fi
+          else
+            echo "$version_out" | grep -q '^http-server version '
+          fi
+          tmpdir=$(mktemp -d)
+          trap 'docker rm -f http-server-release-smoke >/dev/null 2>&1 || true; rm -rf "$tmpdir"' EXIT
+          echo "ok" > "$tmpdir/hello.txt"
+          chmod 755 "$tmpdir"
+          chmod 644 "$tmpdir/hello.txt"
+          docker run -d --name http-server-release-smoke -p 127.0.0.1:18081:5000 -v "$tmpdir:/html:ro" http-server:release-smoke
+          healthy=false
+          for _ in $(seq 1 30); do
+            if [ "$(curl -sf http://127.0.0.1:18081/_/health || true)" = "OK" ]; then
+              healthy=true
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$healthy" != "true" ]; then
+            docker logs http-server-release-smoke >&2 || true
+            exit 1
+          fi
+          test "$(curl -sf http://127.0.0.1:18081/hello.txt)" = "ok"
+      - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
-          registry: "ghcr.io"
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Release application to Github
-        uses: goreleaser/goreleaser-action@v7
+      - name: Build and push multi-arch container image
+        uses: docker/build-push-action@v7
         with:
-          distribution: goreleaser
-          version: latest
-          args: release --clean
+          context: .
+          file: Dockerfile.prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tag }}
+          labels: |
+            org.opencontainers.image.title=http-server
+            org.opencontainers.image.description=http-server version ${{ steps.tags.outputs.version }}. See release notes at https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version }}
+            org.opencontainers.image.created=${{ steps.tags.outputs.created }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Dispatch shared image tag update
+        if: needs.test.outputs.is_prerelease == 'false'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # GITHUB_TOKEN releases do not emit downstream release events, so dispatch on the default branch.
+          default_branch=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+          gh workflow run update-image-tags.yaml --ref "$default_branch"
