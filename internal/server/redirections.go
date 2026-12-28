@@ -63,16 +63,9 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 			return loadedContent{}, err
 		}
 
-		dir, base := filepath.Dir(file), filepath.Base(file)
-		if dir == file {
-			return loadedContent{}, errIrregular
-		}
-		if boundary != "" {
-			rel, relErr := filepath.Rel(boundary, file)
-			if relErr != nil || !filepath.IsLocal(rel) {
-				return loadedContent{}, errOtherRoot
-			}
-			dir, base = boundary, rel
+		dir, base, err := rulesTarget(root, boundary, file)
+		if err != nil {
+			return loadedContent{}, err
 		}
 
 		res, err := useInside(dir, base, readLoadedRegularFile)
@@ -83,6 +76,24 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 		return res, err
 	})
 	return result.data, result.loaded, withPath(err, s.getPathToRedirectionsFile())
+}
+
+// rulesTarget returns the folder and relative path to open file inside,
+// refusing targets outside boundary and starting at root when file is in it.
+func rulesTarget(root, boundary, file string) (string, string, error) {
+	dir, base := filepath.Dir(file), filepath.Base(file)
+	if dir == file {
+		return "", "", errIrregular
+	}
+	if boundary != "" {
+		if rel, err := filepath.Rel(boundary, file); err != nil || !filepath.IsLocal(rel) {
+			return "", "", errOtherRoot
+		}
+	}
+	if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) {
+		return root, rel, nil
+	}
+	return dir, base, nil
 }
 
 // readLoadedRegularFile reads base in folder without following symlinks,
