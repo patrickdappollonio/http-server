@@ -41,6 +41,10 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		{"image aligned to the center", "![photo](a.png#align-center)\n", []string{`<img src="a.png" align="center" alt="photo">`}},
 		{"image aligned to the left", "![photo](a.png#align-left)\n", []string{`<img src="a.png" align="left" alt="photo">`}},
 		{"image address with an entity", "![photo](a.png?x=1&amp;y=2)\n", []string{`<img src="a.png?x=1&amp;y=2" alt="photo">`}},
+		{"image with a title", "![logo](a.png \"Logo\")\n", []string{`<img src="a.png" alt="logo" title="Logo">`}},
+		{"image with a title that has HTML", "![logo](a.png#align-left '<b class=\"x\"> & more')\n", []string{
+			`<img src="a.png" align="left" alt="logo" title="&lt;b class=&quot;x&quot;&gt; &amp; more">`,
+		}},
 		{"embedded image", "![photo](data:image/png;base64,AAAA)\n", []string{`<img src="data:image/png;base64,AAAA" alt="photo">`}},
 		{"links", "[site](https://example.com/?a=1&b=2) <https://example.org> [file](notes.txt)\n", []string{
 			`<a href="https://example.com/?a=1&amp;b=2">site</a>`, `<a href="https://example.org">`, `<a href="notes.txt">file</a>`,
