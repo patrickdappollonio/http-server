@@ -549,16 +549,14 @@ func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
 var errFileChanged = errors.New("file changed while it was read")
 
 const (
-	// growWait is how long a file with a new modification time gets to show a
-	// larger size, looked at every growCheck: data being added to a file moves
-	// its time first.
+	// Data being added to a file moves its time before its size: growWait is
+	// how long the size gets to follow, looked at every growCheck.
 	growWait  = 100 * time.Millisecond
 	growCheck = time.Millisecond
 )
 
 // steadyContent is the content that f had at info. Reading it fails once f is
-// shorter than that or, at the same size, modified since: data added to the
-// end of f leaves the content as it was.
+// shorter or, at the same size, modified: data added to its end changes nothing.
 type steadyContent struct {
 	*io.SectionReader
 	f    *os.File

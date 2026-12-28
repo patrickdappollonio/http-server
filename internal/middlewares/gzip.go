@@ -18,8 +18,7 @@ import (
 // Gzip is a middleware that compresses answers for the visitors who accept it.
 // The ETag of a compressed answer is the one next gives it with the name of the
 // compression at its end, such as "abc-gzip". Next only sees its own ETags.
-// An answer that ends before the Content-Length that next gave it breaks the
-// connection, as it does without compression.
+// An answer that ends short of its Content-Length breaks the connection.
 func Gzip(next http.Handler) http.Handler {
 	compressed := compress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		answer := &lengthWriter{ResponseWriter: w}
@@ -189,8 +188,8 @@ func (w *lengthWriter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// cutOff makes the server close the connection of w in place of ending the
-// answer, without a line in the log of its own.
+// cutOff makes the server close the connection of w where it would end the
+// answer. A deadline does it, not a panic, which would skip the log line.
 func cutOff(w http.ResponseWriter) {
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0)); err != nil {
 		panic(http.ErrAbortHandler)
