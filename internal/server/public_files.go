@@ -42,7 +42,7 @@ var (
 // errServedFolder is returned for a served folder that can't be looked up.
 var errServedFolder = errors.New("unable to find the served folder")
 
-// errImpossible is returned for paths behind a link that no file can have.
+// errImpossible is returned for paths that no file can have.
 var errImpossible = errors.New("no file can have this path")
 
 // localName converts the URL path of a file, without its path prefix, to a name
@@ -85,11 +85,14 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
-		if errors.Is(err, fs.ErrNotExist) || !hasLink(root, name) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", "", err
 		}
 		if isImpossible(name, err) {
 			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
+		}
+		if !hasLink(root, name) {
+			return "", "", err
 		}
 
 		// Visitors must not learn what a link leads to, so this is a refusal too.
