@@ -303,6 +303,13 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			over:   strings.Repeat("*a_ ", 64<<10),
 			reason: "longer than 3s",
 		},
+		// Each mark that ends nothing is dropped after a look at all the ones before it
+		limitedPage{
+			name:   "time, with marks of emphasis that end nothing",
+			size:   "256K",
+			over:   "a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
+			reason: "longer than 3s",
+		},
 	)
 
 	for _, tt := range tests {
