@@ -717,11 +717,11 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 	if !filepath.IsAbs(text) {
 		text = folder + string(filepath.Separator) + text
 	}
-	linked, err := os.Stat(link)
+	linked, err := os.Stat(link) //nolint:gosec // only compares where links lead; files are opened through os.Root
 	if err != nil {
 		return false, err //nolint:wrapcheck // the error already names the path
 	}
-	read, err := os.Stat(text)
+	read, err := os.Stat(text) //nolint:gosec // only compares where links lead; files are opened through os.Root
 	if err != nil || !os.SameFile(linked, read) {
 		return true, nil //nolint:nilerr // a text that leads nowhere does not say where the link leads
 	}
@@ -732,7 +732,7 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 		return false, err
 	}
 	here, _, err := mountOf(text)
-	return err != nil || there != here, nil
+	return err != nil || there != here, nil //nolint:nilerr // a text that leads nowhere does not say where the link leads
 }
 
 // oPath is O_PATH of Linux, which opens a file only to refer to it. The syscall
@@ -753,7 +753,7 @@ func mountOf(location string) (string, string, error) {
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
-	about, err := os.ReadFile("/proc/self/fdinfo/" + descriptor)
+	about, err := os.ReadFile("/proc/self/fdinfo/" + descriptor) //nolint:gosec // descriptor is a number
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
