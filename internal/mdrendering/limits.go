@@ -97,6 +97,7 @@ func Convert(ctx context.Context, source []byte, w *bytes.Buffer, limits Limits,
 
 	md := goldmark.New(append(options, goldmark.WithParserOptions(
 		parser.WithParagraphTransformers(util.Prioritized(m, beforeTables)),
+		parser.WithInlineParsers(util.Prioritized(m, beforeCode)),
 	))...)
 	document := md.Parser().Parse(reader, parser.WithContext(m))
 
@@ -134,6 +135,21 @@ func (m *meter) checkTime() {
 func (m *meter) Get(key parser.ContextKey) any {
 	m.checkTime()
 	return m.Context.Get(key)
+}
+
+// beforeCode is a priority ahead of the one that looks for code in a line.
+const beforeCode = 99
+
+// Trigger implements parser.InlineParser. At each of these characters the parser
+// can read the rest of the paragraph, and tells the context nothing as it does.
+func (m *meter) Trigger() []byte { return []byte{'`', '~'} }
+
+// Parse implements parser.InlineParser. It leaves the text to the other parsers.
+//
+//nolint:ireturn // parser.InlineParser has this signature
+func (m *meter) Parse(ast.Node, text.Reader, parser.Context) ast.Node {
+	m.checkTime()
+	return nil
 }
 
 // Set implements parser.Context. The parser keeps the references to footnotes
