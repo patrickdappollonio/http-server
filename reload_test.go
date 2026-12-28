@@ -701,6 +701,35 @@ func TestReloadDoesNotAnnounceGzipAgain(t *testing.T) {
 	settingsExpectAbsent(t, s.reload(t, reloadApplied), line)
 }
 
+// What a server works out from its settings has to be there after a reload too.
+func TestReloadPreparesTheNewServerAsStartupDoes(t *testing.T) {
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": "title: First title\n",
+		"theme.css":         "body {}",
+		"other.css":         "body {}",
+	}, nil)
+
+	s.write(t, ".http-server.yaml", "custom-css-file: theme.css\nforce-download-extensions: [css]\n")
+	s.reload(t, reloadApplied)
+
+	for target, want := range map[string]string{"/theme.css": "", "/other.css": `attachment; filename="other.css"`} {
+		got := s.visit(t, target, "")
+		if got.Status != http.StatusOK || got.Header.Get("Content-Disposition") != want {
+			t.Errorf("GET %s = %d with Content-Disposition %q, want 200 with %q", target, got.Status, got.Header.Get("Content-Disposition"), want)
+		}
+	}
+
+	// Browsers keep the assets of a page for as long as their address has the same version.
+	const asset = "/_/development/assets/style.css"
+	s.wantVisit(t, "/", "", http.StatusOK, `href="`+asset+`"`)
+	s.wantVisit(t, asset, "", http.StatusOK, "")
+
+	s.write(t, ".http-server.yaml", "jwt-key: fake-short-key\n")
+	logged := s.reload(t, reloadApplied)
+	settingsExpectContains(t, logged, "[WARNING] >>> JWT key is less than 32 characters")
+	settingsExpectAbsent(t, logged, "fake-short-key")
+}
+
 func TestReloadDoesNotApplyAChangedPort(t *testing.T) {
 	first, second := loggingFreePort(t), loggingFreePort(t)
 	s := reloadStart(t, loggingBuild(t), map[string]string{
