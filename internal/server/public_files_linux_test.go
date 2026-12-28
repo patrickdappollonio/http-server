@@ -1515,3 +1515,65 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 		})
 	}
 }
+
+// The answer and the log are the same as where there is a /proc.
+func TestMissingPermissionWithoutProcIsAnErrorAndNamedInTheLog(t *testing.T) {
+	// Without its bounding set, the root user of that process has to have the
+	// permissions that files give.
+	if !inAnotherProcess(t, []string{
+		"unshare", "--user", "--map-root-user", "--mount",
+		"sh", "-c", `mount -t tmpfs none /proc && exec setpriv --bounding-set=-all "$@"`, "sh",
+	}, "true") {
+		return
+	}
+	if hasProc() {
+		t.Skip("there is a /proc here")
+	}
+
+	const inAnswer, inPage = "see application logs", "404 not found"
+	tests := []struct {
+		name       string
+		locked     string
+		target     string
+		wantStatus int
+		want       string
+	}{
+		{name: "a file", locked: "served/docs/page.txt", target: "/docs/page.txt", wantStatus: http.StatusInternalServerError, want: inAnswer},
+		{name: "the folder of a file", locked: "served/docs", target: "/docs/page.txt", wantStatus: http.StatusInternalServerError, want: inAnswer},
+		{name: "a listed folder", locked: "served/docs", target: "/docs/", wantStatus: http.StatusInternalServerError, want: inAnswer},
+		{name: "a file behind a link", locked: "served/docs/page.txt", target: "/linked.txt", wantStatus: http.StatusNotFound, want: inPage},
+		{name: "the custom 404 page", locked: "404.html", target: "/missing", wantStatus: http.StatusNotFound, want: inPage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"docs/page.txt": "page"})
+			parent := filepath.Dir(served)
+			writeFiles(t, parent, map[string]string{"404.html": "custom page"})
+			link(t, "docs/page.txt", served, "linked.txt")
+			var logged serverLog
+			s := &Server{Path: served, LogOutput: &logged}
+			if tt.locked == "404.html" {
+				s.CustomNotFoundPage = filepath.Join(parent, "404.html")
+			}
+			addr := startSite(t, s)
+
+			locked := filepath.Join(parent, filepath.FromSlash(tt.locked))
+			if err := os.Chmod(locked, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(locked, 0o755) })
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Skip("this user can read a file whatever its mode")
+			}
+
+			if got := get(t, addr, tt.target); got.status != tt.wantStatus || !strings.Contains(got.body, tt.want) {
+				t.Errorf("GET %s = %d %q, want %d with %q", tt.target, got.status, got.body, tt.wantStatus, tt.want)
+			}
+			if !strings.Contains(logged.String(), "permission denied") {
+				t.Errorf("GET %s logged %q, want it to name the missing permission", tt.target, logged.String())
+			}
+		})
+	}
+}
