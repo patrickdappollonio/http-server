@@ -638,6 +638,7 @@ func TestReloadAndStartupGiveEveryVisitorTheWholeBanner(t *testing.T) {
 		"site/_redirections": "/old /new temporary\n",
 		"site/page.txt":      "page",
 		"site/docs/index.md": "# Docs",
+		"site/big.bin":       strings.Repeat("0123456789abcdef", 2<<20),
 	}, nil)
 
 	for i := range 6 {
@@ -658,6 +659,42 @@ func TestReloadAndStartupGiveEveryVisitorTheWholeBanner(t *testing.T) {
 			})
 		}
 		group.Wait()
+	}
+
+	// The race detector has nothing to say about a request that is over when the
+	// reload begins: a download is not, and the listings read most settings.
+	for i, outcome := range []string{reloadApplied, reloadRejected, reloadApplied, reloadRejected} {
+		rest := reloadDownload(t, s)
+		stop := make(chan struct{})
+		var group sync.WaitGroup
+		for range visitors {
+			group.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if answer, err := s.tryVisit("/", ""); err != nil || answer.Status != http.StatusOK {
+						t.Errorf("GET / during a reload = %d with error %v, want 200", answer.Status, err)
+						return
+					}
+				}
+			})
+		}
+
+		content := settings(i)
+		if outcome == reloadRejected {
+			content += "titel: New title\n"
+		}
+		s.write(t, ".http-server.yaml", content)
+		s.reload(t, outcome)
+
+		close(stop)
+		group.Wait()
+		if n, err := rest(); err != nil {
+			t.Errorf("the download ended after %d bytes with error %v", n, err)
+		}
 	}
 
 	if _, race, found := strings.Cut(s.log.String(), "WARNING: DATA RACE"); found {
