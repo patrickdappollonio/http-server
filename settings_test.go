@@ -2128,6 +2128,17 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	t.Run("a custom 404 page that links to the settings file in use stops startup saying so", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{file: "title: fake\n"},
+			Args:  []string{"--custom-404", "404-fake.html"},
+			Setup: settingsLink(file, "404-fake.html"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "\"404-fake.html\"", "it is the settings file")
+		settingsExpectAbsent(t, out, "another name")
+	})
+
 	// The time claims are only checked when the setting is on, and the
 	// token used here has none.
 	words := []struct {

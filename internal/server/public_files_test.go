@@ -739,13 +739,37 @@ func TestCustomNotFoundPage(t *testing.T) {
 		},
 	}
 
+	const (
+		folder = "it is a folder"
+		own    = "it is the settings file or the redirections file of this server"
+		hidden = "is hidden from visitors: use another name"
+	)
+
+	reasons := map[string]string{
+		"a folder":                    folder,
+		"the settings file":           own,
+		"a settings name":             hidden,
+		"another rules name":          hidden,
+		"the rules file":              own,
+		"the rules name":              own,
+		"a link to a settings name":   hidden,
+		"a copy of the settings file": own,
+	}
+
 	for name, choose := range wrong {
-		t.Run(name+" stops startup", func(t *testing.T) {
+		t.Run(name+" stops startup with the reason that applies", func(t *testing.T) {
 			served, s := newFiles(t)
 			s.CustomNotFoundPage = choose(t, served)
 
-			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "not found") {
-				t.Errorf("Validate() with a custom 404 page that is %s = %v, want an error about the page", name, err)
+			err := s.Validate()
+			if err == nil {
+				t.Fatalf("Validate() accepted a custom 404 page that is %s", name)
+			}
+
+			for _, reason := range []string{folder, own, hidden} {
+				if got, want := strings.Contains(err.Error(), reason), reason == reasons[name]; got != want {
+					t.Errorf("Validate() with a custom 404 page that is %s = %q, says %q = %v, want %v", name, err, reason, got, want)
+				}
 			}
 		})
 
