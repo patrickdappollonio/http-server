@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -78,8 +79,10 @@ func keepExchanging(t *testing.T, a, b string) func() {
 }
 
 // visitFor has several visitors ask for target again and again for a while,
-// and passes every answer to check. A request without an answer fails the test.
-func visitFor(t *testing.T, duration time.Duration, addr, target string, check func(status int, body string)) {
+// and asks right about every answer. It fails the test for a request without an
+// answer, for an answer that is an error of the server, and if right accepts
+// none: a site that only fails shows nothing hidden either.
+func visitFor(t *testing.T, duration time.Duration, addr, target string, right func(status int, body string) bool) {
 	t.Helper()
 
 	client := &http.Client{
@@ -89,6 +92,7 @@ func visitFor(t *testing.T, duration time.Duration, addr, target string, check f
 	defer client.CloseIdleConnections()
 
 	deadline := time.Now().Add(duration)
+	var answers, accepted atomic.Int64
 	var visitors sync.WaitGroup
 	for range 8 {
 		visitors.Go(func() {
@@ -104,16 +108,27 @@ func visitFor(t *testing.T, duration time.Duration, addr, target string, check f
 					t.Errorf("unable to read the answer to GET %s: %v", target, err)
 					return
 				}
-				check(resp.StatusCode, string(body))
+
+				answers.Add(1)
+				if resp.StatusCode >= http.StatusInternalServerError {
+					t.Errorf("GET %s = %d %q, want no error of the server", target, resp.StatusCode, body)
+				}
+				if right(resp.StatusCode, string(body)) {
+					accepted.Add(1)
+				}
 			}
 		})
 	}
 	visitors.Wait()
+
+	if accepted.Load() == 0 {
+		t.Errorf("GET %s got the right answer 0 times out of %d", target, answers.Load())
+	}
 }
 
 // Someone who can write to the served folder keeps exchanging something in it
-// with a link to a hidden file or folder. A request that arrives in between
-// gets the public file or an error.
+// with a link to a hidden file or folder, or to a folder outside. A request
+// that arrives in between gets the public file or a 404.
 func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 	const hidden = "hidden content"
 
@@ -128,6 +143,8 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 		{name: "a folder further up", target: "/up/in/deep/page.txt", exchanged: "up/in", linkTo: "../.http-server.d", want: "public"},
 		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "d", linkTo: ".http-server.d", want: "page.txt\n"},
 		{name: "a file", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: ".http-server.txt", want: "public"},
+		{name: "a folder for a link leading outside", target: "/d/page.txt", exchanged: "d", linkTo: "../outside", want: "public"},
+		{name: "a listed folder for a link leading outside", target: "/d/?output=plain-list", exchanged: "d", linkTo: "../outside", want: "page.txt\n"},
 	}
 
 	for _, tt := range tests {
@@ -140,14 +157,17 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 				".http-server.d/deep/page.txt": hidden,
 				".http-server.d/" + hidden:     hidden,
 			})
+			writeFiles(t, filepath.Dir(served), map[string]string{"outside/page.txt": hidden, "outside/" + hidden: hidden})
 			link(t, tt.linkTo, served, tt.exchanged+".link")
 			addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server"})
 			keepExchanging(t, filepath.Join(served, tt.exchanged), filepath.Join(served, tt.exchanged+".link"))
 
-			visitFor(t, 2*time.Second, addr, tt.target, func(status int, body string) {
-				if strings.Contains(body, hidden) || status == http.StatusOK && body != tt.want {
-					t.Errorf("GET %s = %d %q, want %q or an error", tt.target, status, body, tt.want)
+			visitFor(t, 2*time.Second, addr, tt.target, func(status int, body string) bool {
+				right := status == http.StatusOK && body == tt.want
+				if !right && (status != http.StatusNotFound || strings.Contains(body, hidden)) {
+					t.Errorf("GET %s = %d %q, want %q or a 404", tt.target, status, body, tt.want)
 				}
+				return right
 			})
 		})
 	}
@@ -182,12 +202,13 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 		name      string
 		target    string
 		exchanged string
+		want      string
 	}{
-		{name: "a file", target: "/d/page.txt", exchanged: "site/d/page.txt"},
-		{name: "the folder of a file", target: "/d/page.txt", exchanged: "site/d"},
-		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "site/d"},
-		{name: "the served folder", target: "/d/page.txt", exchanged: "site"},
-		{name: "the custom 404 page", target: "/missing", exchanged: "404.html"},
+		{name: "a file", target: "/d/page.txt", exchanged: "site/d/page.txt", want: "public"},
+		{name: "the folder of a file", target: "/d/page.txt", exchanged: "site/d", want: "public"},
+		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "site/d", want: "page.txt\n"},
+		{name: "the served folder", target: "/d/page.txt", exchanged: "site", want: "public"},
+		{name: "the custom 404 page", target: "/missing", exchanged: "404.html", want: "custom page"},
 	}
 
 	for _, tt := range tests {
@@ -213,7 +234,7 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 				}
 			})
 
-			visitFor(t, 2*time.Second, addr, tt.target, func(int, string) {})
+			visitFor(t, 2*time.Second, addr, tt.target, func(_ int, body string) bool { return body == tt.want })
 			if pipes := openPipes(t, parent); len(pipes) > 0 {
 				t.Errorf("GET %s left the pipes %q open", tt.target, pipes)
 			}
@@ -262,10 +283,11 @@ func TestExchangesOnTheWayToTheCustomNotFoundPageShowNothingPrivate(t *testing.T
 			addr := startSite(t, &Server{Path: at(tt.path), CustomNotFoundPage: at(tt.page), ConfigFilePrefix: ".http-server"})
 			keepExchanging(t, at(tt.exchanged[0]), at(tt.exchanged[1]))
 
-			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) {
+			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
 				if body != "custom page" && body != "404 not found" {
 					t.Errorf("GET /missing = %d %q, want the custom page or the plain 404", status, body)
 				}
+				return body == "custom page"
 			})
 		})
 	}

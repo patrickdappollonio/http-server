@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -824,12 +825,17 @@ func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
 	outsideSize := fmt.Sprintf(`"size":%d,`, len(outsideContent))
 	deadline := time.Now().Add(2 * time.Second)
 
+	var served200 atomic.Int64
 	var visitors sync.WaitGroup
 	for range 8 {
 		visitors.Go(func() {
 			for time.Now().Before(deadline) && !t.Failed() {
-				if status, body := visit("/d/f.txt"); strings.Contains(body, outsideContent) || status == http.StatusOK && body != "inside" {
+				status, body := visit("/d/f.txt")
+				if strings.Contains(body, outsideContent) || status == http.StatusOK && body != "inside" {
 					t.Errorf("GET /d/f.txt = %d %q, want nothing but the file in the served folder", status, body)
+				}
+				if status == http.StatusOK {
+					served200.Add(1)
 				}
 
 				if _, body := visit("/d/?output=json"); strings.Contains(body, "secret.txt") || strings.Contains(body, outsideSize) {
@@ -839,6 +845,11 @@ func TestSwappingAFolderForALinkServesNothingFromOutside(t *testing.T) {
 		})
 	}
 	visitors.Wait()
+
+	// A site that only fails serves nothing from outside either.
+	if served200.Load() == 0 {
+		t.Error("GET /d/f.txt never got the file in the served folder")
+	}
 }
 
 // The os package has no exported error for a path that leads out of a root, so
