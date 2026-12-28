@@ -1,6 +1,8 @@
 //! File download policy utilities.
 
 use std::fs;
+#[cfg(any(not(unix), test))]
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// Reports whether `filename` should be served as a forced attachment download.
@@ -79,6 +81,22 @@ fn normalize_path(raw: &str) -> NormalizedPath {
         return NormalizedPath::Cleaned(cleaned.to_string_lossy().to_lowercase());
     }
     NormalizedPath::Cleaned(raw.to_lowercase())
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn normalize_non_unix_dir_open_error(
+    path: &Path,
+    err: io::Error,
+    not_regular_msg: &'static str,
+) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
+    ) && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    {
+        return io::Error::new(io::ErrorKind::InvalidInput, not_regular_msg);
+    }
+    err
 }
 
 fn paths_match(a: &NormalizedPath, b: &NormalizedPath) -> bool {
@@ -273,6 +291,60 @@ mod tests {
                 should_force_download(&upper_css.to_string_lossy(), &exts, &skips),
                 "distinct-case Theme.css on Linux must not be exempted by theme.css"
             );
+        }
+    }
+
+    #[test]
+    fn normalize_non_unix_dir_open_error_maps_only_directory_errors() {
+        const MSG: &str = "path is not a regular file";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        fs::write(&file, "port: 8080\n").unwrap();
+        let missing = dir.path().join("missing.yaml");
+
+        for (label, path, kind, want_kind) in [
+            (
+                "dir perm",
+                dir.path(),
+                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                "dir is_dir",
+                dir.path(),
+                io::ErrorKind::IsADirectory,
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                "dir missing",
+                dir.path(),
+                io::ErrorKind::NotFound,
+                io::ErrorKind::NotFound,
+            ),
+            (
+                "file perm",
+                file.as_path(),
+                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                "file is_dir",
+                file.as_path(),
+                io::ErrorKind::IsADirectory,
+                io::ErrorKind::IsADirectory,
+            ),
+            (
+                "missing",
+                missing.as_path(),
+                io::ErrorKind::NotFound,
+                io::ErrorKind::NotFound,
+            ),
+        ] {
+            let got = normalize_non_unix_dir_open_error(path, io::Error::from(kind), MSG);
+            assert_eq!(got.kind(), want_kind, "case: {label}");
+            if want_kind == io::ErrorKind::InvalidInput {
+                assert_eq!(got.to_string(), MSG, "case: {label}");
+            }
         }
     }
 }

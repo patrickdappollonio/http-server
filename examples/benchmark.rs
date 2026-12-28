@@ -364,6 +364,7 @@ fn is_bind_conflict(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("address already in use")
         || lower.contains("eaddrinuse")
+        || lower.contains("only one usage of each socket address")
         || lower.contains("cannot assign requested address")
 }
 
@@ -3287,6 +3288,9 @@ mod tests {
     fn lifecycle_helpers_detect_bind_conflict_and_stop_status() {
         assert!(is_bind_conflict("Error: bind: address already in use"));
         assert!(is_bind_conflict("EADDRINUSE on 127.0.0.1:8080"));
+        assert!(is_bind_conflict(
+            "Only one usage of each socket address (protocol/network address/port) is normally permitted."
+        ));
         assert!(!is_bind_conflict("permission denied"));
 
         let ok_status = Command::new("true").status().expect("run true");

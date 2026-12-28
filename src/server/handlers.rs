@@ -1603,7 +1603,7 @@ async fn read_open_regular_file_ref(
     Ok(Some(buf))
 }
 
-fn format_content_disposition(filename: &OsStr) -> Vec<u8> {
+pub(super) fn format_content_disposition(filename: &OsStr) -> Vec<u8> {
     #[cfg(unix)]
     let raw_bytes: &[u8] = {
         use std::os::unix::ffi::OsStrExt;

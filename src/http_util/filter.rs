@@ -1264,16 +1264,44 @@ fn open_contained_inner(
 
 #[cfg(not(unix))]
 fn open_contained_entry_non_unix(path: &Path) -> io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_BACKUP_SEMANTICS is required by CreateFileW to open directory handles.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        open_contained_entry_with(path, fs::File::open, |p| {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(p)
+        })
     }
-    opts.open(path)
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn open_contained_entry_with<'a>(
+    path: &'a Path,
+    open_plain: impl FnOnce(&'a Path) -> io::Result<fs::File>,
+    open_dir: impl FnOnce(&'a Path) -> io::Result<fs::File>,
+) -> io::Result<fs::File> {
+    match open_plain(path) {
+        Ok(file) => Ok(file),
+        Err(err)
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && fs::metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            let file = open_dir(path)?;
+            if !file.metadata()?.is_dir() {
+                return Err(err);
+            }
+            Ok(file)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn open_custom_not_found_inner(
@@ -2452,6 +2480,57 @@ mod tests {
                 Err(PathResolveError::Forbidden)
             ),
             "symlink loop exceeding MAX_SYMLINK_DEPTH must return Forbidden"
+        );
+    }
+
+    #[test]
+    fn open_contained_entry_uses_dir_fallback_only_for_directories() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("doc.txt");
+        fs::write(&file_path, b"hello").unwrap();
+
+        let opened = open_contained_entry_with(&file_path, fs::File::open, |_| {
+            panic!("directory fallback must not run for readable regular files")
+        });
+        assert!(opened.is_ok());
+
+        let file_denied = open_contained_entry_with(
+            &file_path,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |_| panic!("directory fallback must not run for regular files"),
+        );
+        assert_eq!(
+            file_denied.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let dir_missing = open_contained_entry_with(
+            dir.path(),
+            |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+            |_| panic!("directory fallback must not run for non-PermissionDenied errors"),
+        );
+        assert_eq!(dir_missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        let mut dir_fallback_called = false;
+        let dir_opened = open_contained_entry_with(
+            dir.path(),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |p| {
+                dir_fallback_called = true;
+                fs::File::open(p)
+            },
+        );
+        assert!(dir_fallback_called);
+        assert!(dir_opened.unwrap().metadata().unwrap().is_dir());
+
+        let swapped_to_file = open_contained_entry_with(
+            dir.path(),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |_| fs::File::open(&file_path),
+        );
+        assert_eq!(
+            swapped_to_file.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 }

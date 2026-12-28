@@ -158,11 +158,7 @@ impl SpawnedServer {
                 Err(err) => {
                     let out = server.stop();
                     last_err = format!("{err}\nstdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
-                    if !out
-                        .stderr
-                        .to_ascii_lowercase()
-                        .contains("address already in use")
-                    {
+                    if !is_bind_conflict(&out.stderr) {
                         panic!("server failed to start cleanly: {last_err}");
                     }
                 }
@@ -413,6 +409,26 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn is_bind_conflict(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("address already in use")
+        || lower.contains("only one usage of each socket address")
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bind_conflict;
+
+    #[test]
+    fn bind_conflict_matches_unix_and_windows_errors() {
+        assert!(is_bind_conflict("bind: address already in use"));
+        assert!(is_bind_conflict(
+            "Only one usage of each socket address (protocol/network address/port) is normally permitted."
+        ));
+        assert!(!is_bind_conflict("permission denied"));
+    }
 }

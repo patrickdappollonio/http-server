@@ -1680,6 +1680,15 @@ async fn force_download_sends_content_disposition_for_non_ascii_and_non_utf8_nam
     let _ = srv.stop().await;
 }
 
+#[test]
+fn format_content_disposition_escapes_quotes_and_backslashes() {
+    use std::ffi::OsStr;
+    assert_eq!(
+        handlers::format_content_disposition(OsStr::new("a\"b\\c.html")),
+        br#"attachment; filename="a\"b\\c.html""#
+    );
+}
+
 #[tokio::test]
 async fn non_ascii_redirect_location_percent_encodes_instead_of_500() {
     let dir = TempDir::new().unwrap();

@@ -492,8 +492,7 @@ mod tests {
         );
         assert_eq!(format_pretty_time(&zero_fixed), "Jan 2, 2006 3:04pm +0000");
 
-        // Compare Local timestamps against the OS zone abbreviation when `date -d` is available,
-        // and always verify we do not emit chrono's colon-separated numeric offset.
+        // Unix compares Local timestamps against `date -d`; non-Unix checks `[+-]HHMM` against the offset.
         for (y, m, d, h) in [(2024, 1, 15, 17), (2024, 7, 15, 16)] {
             let local_dt = Utc
                 .with_ymd_and_hms(y, m, d, h, 0, 0)
@@ -526,9 +525,23 @@ mod tests {
             }
             #[cfg(not(unix))]
             {
-                let expected_offset = format_offset_hhmm(local_dt.offset().fix());
-                assert_eq!(rfc_zone, expected_offset, "local RFC1123 {rfc:?}");
-                assert_eq!(pretty_zone, expected_offset, "local pretty {pretty:?}");
+                let total_secs = local_dt.offset().fix().local_minus_utc();
+                let bytes = rfc_zone.as_bytes();
+                let expected_sign = if total_secs < 0 { b'-' } else { b'+' };
+                assert!(
+                    bytes.len() == 5
+                        && bytes[0] == expected_sign
+                        && bytes[1..].iter().all(u8::is_ascii_digit),
+                    "expected [+-]HHMM offset, got {rfc_zone:?} in {rfc:?}"
+                );
+                let hours: i32 = rfc_zone[1..3].parse().unwrap();
+                let mins: i32 = rfc_zone[3..5].parse().unwrap();
+                let sign = if bytes[0] == b'-' { -1 } else { 1 };
+                let parsed_secs = sign * (hours * 3600 + mins * 60);
+                assert!(
+                    hours < 24 && mins < 60 && parsed_secs == total_secs,
+                    "offset {rfc_zone:?} ({parsed_secs}s) != {total_secs}s in {rfc:?}"
+                );
             }
         }
     }

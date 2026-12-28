@@ -1319,22 +1319,6 @@ fn load_yaml_config(
     Ok(None)
 }
 
-#[cfg(any(not(unix), test))]
-fn normalize_non_unix_dir_open_error(
-    path: &Path,
-    err: io::Error,
-    not_regular_msg: &'static str,
-) -> io::Error {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
-    ) && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-    {
-        return io::Error::new(io::ErrorKind::InvalidInput, not_regular_msg);
-    }
-    err
-}
-
 // Check fstat after O_NONBLOCK open: on Linux, reading a FIFO with no writer returns EOF.
 fn open_regular_config(path: &Path) -> io::Result<File> {
     const NOT_REGULAR_MSG: &str = "configuration path is not a regular file";
@@ -1348,9 +1332,9 @@ fn open_regular_config(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let file = opts.open(path)?;
     #[cfg(not(unix))]
-    let file = opts
-        .open(path)
-        .map_err(|err| normalize_non_unix_dir_open_error(path, err, NOT_REGULAR_MSG))?;
+    let file = opts.open(path).map_err(|err| {
+        crate::fileutil::normalize_non_unix_dir_open_error(path, err, NOT_REGULAR_MSG)
+    })?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR_MSG));
     }
@@ -2113,28 +2097,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let err = open_regular_config(dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "got {err}");
-
-        let mapped_dir_perm = normalize_non_unix_dir_open_error(
-            dir.path(),
-            io::Error::from(io::ErrorKind::PermissionDenied),
-            "configuration path is not a regular file",
-        );
-        assert_eq!(mapped_dir_perm.kind(), io::ErrorKind::InvalidInput);
-        let mapped_dir_is_dir = normalize_non_unix_dir_open_error(
-            dir.path(),
-            io::Error::from(io::ErrorKind::IsADirectory),
-            "configuration path is not a regular file",
-        );
-        assert_eq!(mapped_dir_is_dir.kind(), io::ErrorKind::InvalidInput);
-
-        let regular = dir.path().join(".http-server.yaml");
-        fs::write(&regular, "port: 8080\n").unwrap();
-        let kept_file_perm = normalize_non_unix_dir_open_error(
-            &regular,
-            io::Error::from(io::ErrorKind::PermissionDenied),
-            "configuration path is not a regular file",
-        );
-        assert_eq!(kept_file_perm.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
