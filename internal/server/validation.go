@@ -55,6 +55,11 @@ func (s *Server) Validate() error {
 		return errors.New("a password was set without a username: set both the username and password settings, or neither")
 	}
 
+	// Checking the dates of tokens turns no login on
+	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
+		return errors.New("the \"ensure-unexpired-jwt\" setting is on but the JWT key is missing, so the site would be open to everyone: set the \"jwt-key\" setting, or turn off \"ensure-unexpired-jwt\"")
+	}
+
 	// Remember the settings file in use before anything re-points its path
 	if s.LoadedSettings == nil {
 		if info, err := os.Stat(s.SettingsFile); err == nil {
