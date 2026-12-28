@@ -51,7 +51,7 @@ func (s *Server) assetETags() map[string]func() string {
 
 		info, err := entry.Info()
 		if err != nil || !s.hasETag(0, info.Size()) {
-			return err
+			return err //nolint:wrapcheck // the error already names the path
 		}
 
 		etags[name] = sync.OnceValue(func() string {

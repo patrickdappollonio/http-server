@@ -129,7 +129,7 @@ func (w *headWriter) WriteHeader(statusCode int) {
 	w.ResponseWriter.WriteHeader(statusCode)
 	if length := w.Header().Get("Content-Length"); length != "" && length != "0" {
 		w.answer.placeholder = true
-		w.ResponseWriter.Write([]byte{0})
+		w.Write([]byte{0})
 	}
 }
 

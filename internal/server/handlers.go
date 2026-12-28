@@ -527,6 +527,8 @@ func (s *Server) hasETag(statusCode int, size int64) bool {
 // fingerprint returns the ETag of f and the content it stands for, which leaves
 // out anything added to f since info. If f changed in the meantime, or can't be
 // read to its end, it returns f itself and no ETag.
+//
+//nolint:ireturn // the content is the file or a check around it
 func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
 	buf := fileBuffers.Get().(*[smallFile]byte)
 	defer fileBuffers.Put(buf)

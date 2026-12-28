@@ -157,7 +157,7 @@ func (w *etagResponseWriter) Write(p []byte) (int, error) {
 		}
 
 		if int64(w.buf.Len()+len(p)) <= w.maxSize {
-			return w.buf.Write(p)
+			return w.buf.Write(p) //nolint:wrapcheck // passes the write on as it is
 		}
 
 		// The page is too large to keep: send what there is of it
