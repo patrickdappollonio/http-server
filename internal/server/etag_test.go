@@ -3,11 +3,17 @@ package server
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -192,5 +198,168 @@ func wantRevalidation(t *testing.T, addr, target string, headers ...string) {
 				t.Errorf("%s %s with If-None-Match %s and %q has a body of %d bytes, want none", method, target, tt.known, headers, len(got.body))
 			}
 		}
+	}
+}
+
+func TestUnchangedFileIsNotSentAgain(t *testing.T) {
+	addr := startSite(t, &Server{Path: newSite(t, map[string]string{
+		"small.txt": "hello",
+		"large.txt": strings.Repeat("a", 1<<20),
+	})})
+
+	for _, target := range []string{"/small.txt", "/large.txt", "/_/assets/style.css"} {
+		wantRevalidation(t, addr, target)
+	}
+}
+
+func TestPartsOfFileCarryItsETag(t *testing.T) {
+	small, large := strings.Repeat("0123456789", 1<<10), strings.Repeat("0123456789", 100<<10)
+	addr := startSite(t, &Server{Path: newSite(t, map[string]string{"small.txt": small, "large.txt": large})})
+
+	for target, content := range map[string]string{"/small.txt": small, "/large.txt": large} {
+		etag := etagOf(content)
+		for _, tt := range []struct {
+			ifRange string
+			status  int
+			body    string
+		}{
+			{"", http.StatusPartialContent, content[5000:5010]},
+			{etag, http.StatusPartialContent, content[5000:5010]},
+			{etagOf("other"), http.StatusOK, content},
+			{"W/" + etag, http.StatusOK, content},
+		} {
+			headers := []string{"Range: bytes=5000-5009"}
+			if tt.ifRange != "" {
+				headers = append(headers, "If-Range: "+tt.ifRange)
+			}
+
+			got := get(t, addr, target, headers...)
+
+			if got.status != tt.status || got.body != tt.body {
+				t.Errorf("GET %s with %q = %d with %d bytes, want %d with %d bytes of its content", target, headers, got.status, len(got.body), tt.status, len(tt.body))
+			}
+			if got.header.Get("ETag") != etag {
+				t.Errorf("GET %s with %q has ETag %q, want %q", target, headers, got.header.Get("ETag"), etag)
+			}
+		}
+
+		several := get(t, addr, target, "Range: bytes=0-9,5000-5009")
+		if several.status != http.StatusPartialContent || several.header.Get("ETag") != etag || strings.Count(several.body, "\r\n0123456789\r\n") != 2 {
+			t.Errorf("GET %s for two parts = %d with ETag %q and body %q, want 206 with ETag %q and both parts", target, several.status, several.header.Get("ETag"), several.body, etag)
+		}
+	}
+}
+
+func TestHeadHasTheHeadersOfGet(t *testing.T) {
+	served := newSite(t, map[string]string{
+		"small.txt": strings.Repeat("hello ", 2000),
+		"large.txt": strings.Repeat("hello ", 200_000),
+		"above.txt": strings.Repeat("hello ", 1_000_000),
+		"empty.txt": "",
+		"image.png": strings.Repeat("\x89PNG", 2000),
+	})
+	notFoundPage := filepath.Join(filepath.Dir(served), "404.html")
+	writeFiles(t, filepath.Dir(served), map[string]string{"404.html": strings.Repeat("gone ", 1000)})
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: notFoundPage})
+
+	for _, target := range []string{"/small.txt", "/large.txt", "/above.txt", "/empty.txt", "/image.png", "/", "/_/assets/style.css", "/missing"} {
+		wantHeadLikeGet(t, addr, target)
+	}
+	wantHeadLikeGet(t, addr, "/small.txt", "Range: bytes=5-9")
+}
+
+// wantHeadLikeGet checks that asking for only the headers of target gives the
+// ones that come with its content.
+func wantHeadLikeGet(t *testing.T, addr, target string, headers ...string) {
+	t.Helper()
+
+	full := get(t, addr, target, headers...)
+	head := request(t, addr, http.MethodHead, target, headers...)
+
+	full.header.Del("Date")
+	head.header.Del("Date")
+	if head.status != full.status || !maps.EqualFunc(head.header, full.header, slices.Equal) {
+		t.Errorf("HEAD %s with %q = %d %v, want what GET gives: %d %v", target, headers, head.status, head.header, full.status, full.header)
+	}
+	if head.body != "" {
+		t.Errorf("HEAD %s with %q has a body of %d bytes, want none", target, headers, len(head.body))
+	}
+}
+
+func TestUnreadDownloadsNeedLittleMemory(t *testing.T) {
+	const visitors, limitMB = 100, 40
+
+	random := make([]byte, 3<<20)
+	rand.NewChaCha8([32]byte{}).Read(random)
+	text := hex.EncodeToString(random)
+	served := newSite(t, map[string]string{"5M.txt": text[:5_000_000], "6M.txt": text})
+	notFoundPage := filepath.Join(filepath.Dir(served), "404.html")
+	writeFiles(t, filepath.Dir(served), map[string]string{"404.html": text[:5_000_000]})
+
+	for _, tt := range []struct {
+		name, target string
+		headers      []string
+		server       Server
+	}{
+		{name: "file", target: "/5M.txt"},
+		{name: "file above the ETag limit", target: "/6M.txt"},
+		{name: "part of a file", target: "/5M.txt", headers: []string{"Range: bytes=1-4999999"}},
+		{name: "several parts of a file", target: "/5M.txt", headers: []string{"Range: bytes=1-2400000,2500000-4999999"}},
+		{name: "file compressed with gzip", target: "/5M.txt", headers: []string{"Accept-Encoding: gzip"}, server: Server{GzipEnabled: true}},
+		{name: "file compressed with zstd", target: "/5M.txt", headers: []string{"Accept-Encoding: zstd"}, server: Server{GzipEnabled: true}},
+		{name: "file that comes with the program", target: "/_/assets/mermaid-11.17.2.min.js"},
+		{name: "custom 404 page", target: "/missing", server: Server{CustomNotFoundPage: notFoundPage}},
+		{name: "custom 404 page sent as found", target: "/missing", server: Server{CustomNotFoundPage: notFoundPage, CustomNotFoundStatusCode: http.StatusOK}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := tt.server
+			s.Path = served
+			addr := startSite(t, &s)
+			get(t, addr, tt.target, tt.headers...)
+
+			before := memoryInUse()
+			for range visitors {
+				askWithoutReading(t, addr, tt.target, tt.headers...)
+			}
+			used := (memoryInUse() - before) >> 20
+
+			if used > limitMB {
+				t.Errorf("%d visitors who don't read their answer use %d MB of memory, want at most %d MB", visitors, used, limitMB)
+			}
+		})
+	}
+}
+
+// memoryInUse leaves out what earlier downloads gave back: a sync.Pool lets go
+// of it in the second collection.
+func memoryInUse() int64 {
+	runtime.GC()
+	runtime.GC()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return int64(stats.HeapAlloc + stats.StackInuse)
+}
+
+// askWithoutReading asks for target, waits until the server starts to answer,
+// and leaves the rest of the answer unread until the test ends.
+func askWithoutReading(t *testing.T, addr, target string, headers ...string) {
+	t.Helper()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := append([]string{"GET " + target + " HTTP/1.1", "Host: example.com"}, headers...)
+	fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
+	if _, err := conn.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("GET %s got no answer: %v", target, err)
 	}
 }
