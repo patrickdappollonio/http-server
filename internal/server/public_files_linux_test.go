@@ -740,10 +740,16 @@ func TestCustomNotFoundPageThroughAMountOfAnotherProcessIsNotSent(t *testing.T) 
 	if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
 		t.Fatal(err)
 	}
-	link(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
-	wantPlain("with the page replaced by a link")
+	link(t, "../private.html", parent, "site/errors/404.html")
+	wantPlain("with the page replaced by a relative link")
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
-		t.Errorf("Validate() = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
+		t.Errorf("Validate() with relative link = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
+	}
+
+	relink(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
+	wantPlain("with the page replaced by a full-path link")
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "another process") {
+		t.Errorf("Validate() with full-path link = %v, want an error refusing the full-path link inside another process's root", err)
 	}
 }
 
