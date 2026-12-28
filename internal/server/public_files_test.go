@@ -1526,15 +1526,24 @@ func TestCustomNotFoundPageOutsideTheServedFolderFollowsLinks(t *testing.T) {
 // The link that --path names lies in the folder it leads to, and the page is
 // not behind it.
 func TestCustomNotFoundPageOutsideAServedFolderGivenByALinkInIt(t *testing.T) {
-	served := newSite(t, map[string]string{"page.txt": "page"})
-	parent := filepath.Dir(served)
-	writeFiles(t, parent, map[string]string{"404.html": "custom page"})
-	link(t, ".", served, "html")
-	addr := startSite(t, &Server{Path: filepath.Join(served, "html"), CustomNotFoundPage: filepath.Join(parent, "404.html")})
+	for _, target := range []string{".", "../served"} {
+		t.Run("a link to "+target, func(t *testing.T) {
+			// Not tried on Windows itself: Wine takes no such link for a folder.
+			if target == "." && runtime.GOOS == "windows" {
+				t.Skip("a link to the folder it is in may not work here")
+			}
 
-	wantBody(t, addr, "/page.txt", "page")
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			served := newSite(t, map[string]string{"page.txt": "page"})
+			parent := filepath.Dir(served)
+			writeFiles(t, parent, map[string]string{"404.html": "custom page"})
+			link(t, target, served, "html")
+			addr := startSite(t, &Server{Path: filepath.Join(served, "html"), CustomNotFoundPage: filepath.Join(parent, "404.html")})
+
+			wantBody(t, addr, "/page.txt", "page")
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+			}
+		})
 	}
 }
 
