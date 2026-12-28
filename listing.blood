@@ -41,8 +41,11 @@ priv fn listing_date(zone: Option<time.TimeZone>, t: std.time.Timestamp, pretty:
         let period = if hour < 12 { "am" } else { "pm" }
         return "$month ${dt.date.day.to_u64()}, ${dt.date.year} $clock:$minute$period $abbrev"
     }
+    if offset == 0 {
+        dt.time.nano = std.time.Nano(0)
+        return std.time.format_datetime_utc(dt)
+    }
     let stamp = std.time.format_civil(dt, "%FT%T")
-    if offset == 0 { return "${stamp}Z" }
     stamp.push(listing_offset(offset, ":"))
     stamp
 }
@@ -56,38 +59,55 @@ priv fn listing_offset(offset: i64, separator: str) -> str {
     stamp
 }
 
-@derive(std.Json)
-priv struct ListingJsonEntry {
-    name: str,
-    size: u64,
-    is_directory: bool,
-    mod_time: str,
-    path: str,
+priv fn push_json_path(mut out: std.bytes.Bytes, path: str) {
+    if path.contains("\0") {
+        push_json_string(mut out, display_path(path))
+    } else {
+        push_json_string(mut out, path)
+    }
 }
 
-@derive(std.Json)
-priv struct ListingJson {
-    current_path: str,
-    parent_path: str,
-    files: Vec<ListingJsonEntry>,
+priv fn push_json_string(mut out: std.bytes.Bytes, value: str) {
+    if !value.contains("&") && !value.contains("<") && !value.contains(">") &&
+        !value.contains("\u{2028}") && !value.contains("\u{2029}") {
+        std.json.push_str(mut out, value)
+        return
+    }
+    out.push_str(std.json.encode(value)
+        .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029"))
 }
 
 priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> Page needs { std.sys.Clock } {
-    let response = ListingJson { current_path: display_path(url), parent_path: display_path(parent), files: [] }
+    let out = std.bytes.Bytes.with_capacity(64 + files.len() * 128)
+    out.push_str("{\"current_path\":")
+    push_json_path(mut out, url)
+    out.push_str(",\"parent_path\":")
+    push_json_path(mut out, parent)
+    out.push_str(",\"files\":[")
+    let stamp = ""
+    let previous: i64 = 0
     for file in files {
-        response.files.push(ListingJsonEntry {
-            name: display_path(file.name),
-            size: file.size,
-            is_directory: file.directory,
-            mod_time: listing_date(zone, file.modified, false),
-            path: display_path(listing_path(url, file)),
-        })
+        if !stamp.is_empty() { out.push_byte(',') }
+        let second = std.i64.div_floor(file.modified.ns, 1_000_000_000)
+        if stamp.is_empty() || second != previous || zone.is_none() {
+            stamp = listing_date(zone, file.modified, false)
+            previous = second
+        }
+        out.push_str("{\"name\":")
+        push_json_path(mut out, file.name)
+        out.push_str(",\"size\":")
+        out.push_u64(file.size)
+        out.push_str(",\"is_directory\":")
+        out.push_str(if file.directory { "true" } else { "false" })
+        out.push_str(",\"mod_time\":\"")
+        out.push_str(stamp)
+        out.push_str("\",\"path\":")
+        push_json_path(mut out, listing_path(url, file))
+        out.push_byte('}')
     }
-    let json = std.json.encode(response)
-        .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
-    json.push("\n")
-    Page { status: 200, content_type: "application/json", body: json }
+    out.push_str("]}\n")
+    Page { status: 200, content_type: "application/json", body: out.into_str_lossy() }
 }
 
 priv fn listing_columns(raw: str) -> str {

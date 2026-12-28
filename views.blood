@@ -88,25 +88,26 @@ priv fn listing_files(c: Config, root: str, disk: str, stat: std.sys.Stat) -> Re
     let entries = read_entries(c, root, move dir, disk) catch {
         std.sys.IoError { kind, path } => return .Err(page_io_failure("read directory", path, kind)),
     }
-    let files: Vec<ListingEntry> = []
+    let files: Vec<ListingEntry> = Vec.with_capacity(entries.len())
     for entry in entries {
-        let path = disk_join(disk, entry.name)
         let meta = entry.stat
         if meta.kind is .Other { continue }
-        let source = if meta.kind is .Symlink {
-            entry.target.clone() ?? continue
-        } else { PageSource { path: path.clone(), stat: meta } }
-        let hidden = private_input(c, source.stat) catch {
-            std.sys.IoError { kind, .. } => return .Err(page_failure("check file", path, kind)),
+        let source_stat = if meta.kind is .Symlink {
+            let .Some(target) = entry.target else { continue }
+            target.stat
+        } else { meta }
+        let hidden = private_input(c, source_stat) catch {
+            std.sys.IoError { kind, .. } => return .Err(page_failure("check file", disk_join(disk, entry.name), kind)),
         }
         if hidden { continue }
-        let markdown: Option<PageSource> = if source.stat.kind is .File && listing_index(entry.name) {
-            .Some(move source)
+        let markdown: Option<PageSource> = if source_stat.kind is .File && listing_index(entry.name) {
+            if meta.kind is .Symlink { entry.target.clone() }
+            else { .Some(PageSource { path: disk_join(disk, entry.name), stat: meta }) }
         } else { .None }
         files.push(ListingEntry {
             markdown,
             name: entry.name.clone(),
-            sort_key: std.text.lower(display_path(entry.name)),
+            sort_key: if entry.name.contains("\0") { std.text.lower(display_path(entry.name)) } else { std.text.lower(entry.name) },
             directory: meta.kind is .Dir,
             size: meta.len,
             modified: meta.modified,
