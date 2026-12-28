@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -549,6 +550,15 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 	}
 	rewrite := func(location string) error { return write(location, os.O_WRONLY, text[1<<20:2<<20]) }
 	extend := func(location string) error { return write(location, os.O_WRONLY|os.O_APPEND, "more") }
+	// Data that is added to a file moves its time a moment before its size.
+	extendSlowly := func(location string) error {
+		now := time.Now()
+		if err := os.Chtimes(location, now, now); err != nil {
+			return err
+		}
+		time.AfterFunc(20*time.Millisecond, func() { extend(location) })
+		return nil
+	}
 	replace := func(location string) error {
 		if err := write(location+".new", os.O_WRONLY|os.O_CREATE, "another"); err != nil {
 			return err
@@ -583,6 +593,7 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 			logged: `/docs/REDACTED/new\nline.txt?token=REDACTED`, named: "docs/REDACTED/new\nline.txt", size: 1 << 20, change: shorten,
 		},
 		{name: "file with data added at its end", target: "/file.txt", size: 1 << 20, change: extend, complete: true},
+		{name: "file with data added at its end a moment after its time moved", target: "/file.txt", size: 1 << 20, change: extendSlowly, complete: true},
 		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
 	} {
 		// With "identity", the server compresses and the visitor asks it not to.
@@ -680,6 +691,107 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The server looks at a file after each read, so what it sends is what the file
+// had when it looked. Here the file is rewritten where the server has just
+// read, while the server waits for the size of a file whose time moved, and
+// then grows. A look before the read would be followed by a read of the new
+// content, sent as if it were the old one.
+func TestDownloadHasNoContentWrittenAfterItsFileWasChecked(t *testing.T) {
+	random := make([]byte, 3<<20)
+	rand.NewChaCha8([32]byte{}).Read(random)
+	text := hex.EncodeToString(random)
+
+	// The server reads this much at a time.
+	const size, step = 1 << 20, 32 << 10
+	content := text[:size]
+	s := &Server{Path: newSite(t, map[string]string{"file.txt": content})}
+	location := filepath.Join(s.Path, "file.txt")
+	earlier := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(location, earlier, earlier); err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.Dial("tcp", startSlowSite(t, s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprint(conn, "GET /file.txt HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	answer := make([]byte, 1)
+	if _, err := conn.Read(answer); err != nil {
+		t.Fatalf("GET /file.txt got no answer: %v", err)
+	}
+
+	now := time.Now()
+	if err := os.Chtimes(location, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// The answer comes to a halt where the server waits for the file.
+	if err := conn.(*net.TCPConn).SetReadBuffer(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	for buf := make([]byte, 64<<10); ; {
+		if err := conn.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, err := conn.Read(buf)
+		answer = append(answer, buf[:n]...)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("the download ended after %d bytes with error %v, want it to wait for the file", len(answer), err)
+		}
+	}
+	headers := bytes.Index(answer, []byte("\r\n\r\n")) + len("\r\n\r\n")
+	read := len(answer) - headers
+	if headers < 4 || read%step != 0 || read+step > size {
+		t.Fatalf("the download waits after %d bytes of the file, want it to wait between two reads of %d bytes", read, step)
+	}
+
+	f, err := os.OpenFile(location, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte(text[2<<20:2<<20+step]), int64(read)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("more"), size); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(io.MultiReader(bytes.NewReader(answer), conn)), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("ETag") != etagOf(content) {
+		t.Fatalf("the download = %d with ETag %q, %d bytes and error %v, want 200 with ETag %q and the %d bytes the file had", resp.StatusCode, resp.Header.Get("ETag"), len(body), err, etagOf(content), size)
+	}
+	if string(body) != content {
+		t.Errorf("the download has the ETag of the content the file had, and other content from byte %d on", len(commonPrefix(string(body), content)))
+	}
+}
+
+// commonPrefix returns the start that a and b share.
+func commonPrefix(a, b string) string {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return a[:n]
 }
 
 // A visitor who goes away ends a download early too, and no file changed.
