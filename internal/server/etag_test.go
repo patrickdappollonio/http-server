@@ -437,9 +437,11 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		target string // "/missing" makes the file the custom 404 page
 		size   int
 		status int // of the custom 404 page
+		known  string
 		change func(location string) error
 	}{
 		{name: "file made shorter", target: "/file.txt", size: 1 << 20, change: shorten},
+		{name: "file made shorter for a visitor with an older compressed copy", target: "/file.txt", size: 1 << 20, known: `"0-gzip"`, change: shorten},
 		{name: "file above the ETag limit made shorter", target: "/file.txt", size: 6 << 20, change: shorten},
 		{name: "custom 404 page made shorter", target: "/missing", size: 1 << 20, change: shorten},
 		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten},
@@ -450,7 +452,10 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 				s := &Server{GzipEnabled: coding != "", LogOutput: &logged}
 				var headers []string
 				if coding != "" {
-					headers = []string{"Accept-Encoding: " + coding}
+					headers = append(headers, "Accept-Encoding: "+coding)
+				}
+				if tt.known != "" {
+					headers = append(headers, "If-None-Match: "+tt.known)
 				}
 
 				s.Path = newSite(t, map[string]string{"file.txt": ""})
