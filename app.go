@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -982,7 +983,7 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 		}
 
 		for number := first; number <= last; number++ {
-			written := strings.TrimLeft(lines[number-1], " \t")
+			written := strings.TrimLeftFunc(lines[number-1], looksBlank)
 
 			name, colon := settingAtStart(written, known)
 			if name == "" {
@@ -1052,10 +1053,10 @@ func startsLine(lines []string, n *yaml.Node) bool {
 }
 
 // settingAtStart returns the known setting that text begins with, in any letter case and
-// with "_" for "-", when a space, a tab, "=", ":" or nothing follows it, and whether ":" does.
+// with "_" for "-", when a blank, "=", ":" or nothing follows it, and whether ":" does.
 func settingAtStart(text string, known []string) (string, bool) {
 	colon := false
-	if i := strings.IndexAny(text, " \t=:"); i >= 0 {
+	if i := strings.IndexFunc(text, func(r rune) bool { return r == '=' || r == ':' || looksBlank(r) }); i >= 0 {
 		colon = text[i] == ':'
 		text = text[:i]
 	}
@@ -1066,6 +1067,15 @@ func settingAtStart(text string, known []string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// looksBlank reports whether r shows as a space or as nothing at all, as some
+// characters in text copied from a web page do.
+func looksBlank(r rune) bool {
+	const blankBraille = '\u2800' // Unicode files it under symbols
+
+	return r == blankBraille || unicode.IsSpace(r) || !unicode.IsGraphic(r) ||
+		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // settingsEntry is a name in the settings file and what was written for it.
