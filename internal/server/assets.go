@@ -3,6 +3,7 @@ package server
 import (
 	"embed"
 	"net/http"
+	"path"
 )
 
 // Assets contains all the assets in the server/assets folder
@@ -22,6 +23,13 @@ func (s *Server) serveAssets(prefix string) func(http.ResponseWriter, *http.Requ
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Set the cache control header
 		w.Header().Set("Cache-Control", "public, max-age=31536000")
+
+		// The type the system has for a script can be one that browsers, told
+		// not to guess, don't run
+		if path.Ext(r.URL.Path) == ".js" {
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		}
+
 		fs.ServeHTTP(w, r)
 	}
 }
