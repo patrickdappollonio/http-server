@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/common"
@@ -937,7 +939,7 @@ var reLineEnd = regexp.MustCompile(`\r\n|[\r\n\x{85}\x{2028}\x{2029}]`)
 func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFile string) []error {
 	var problems []error
 
-	lines := reLineEnd.Split(string(text), -1)
+	lines := reLineEnd.Split(asUTF8(text), -1)
 	nodes := writtenNodes(contents)
 
 	for i, n := range nodes {
@@ -970,6 +972,28 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 	}
 
 	return problems
+}
+
+// asUTF8 returns text converted from UTF-16 when it begins with the byte order mark
+// of either order, which is when the YAML parser reads it as such.
+func asUTF8(text []byte) string {
+	var order binary.ByteOrder
+
+	switch {
+	case bytes.HasPrefix(text, []byte{0xFF, 0xFE}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(text, []byte{0xFE, 0xFF}):
+		order = binary.BigEndian
+	default:
+		return string(text)
+	}
+
+	units := make([]uint16, 0, len(text)/2)
+	for i := 2; i+1 < len(text); i += 2 {
+		units = append(units, order.Uint16(text[i:]))
+	}
+
+	return string(utf16.Decode(units))
 }
 
 // writtenNodes lists n and everything inside it in the order the file has them.
