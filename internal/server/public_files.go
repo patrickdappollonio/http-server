@@ -78,9 +78,8 @@ func localName(urlPath string) (string, bool) {
 	return filepath.FromSlash(name), filepath.IsLocal(name)
 }
 
-// resolvePublic returns the served folder and the path inside it that name
-// leads to, both free of links, along with a release function that must be
-// called once the returned paths are no longer used.
+// resolvePublic returns the served folder and path inside it for name, free of
+// links. Callers must call the returned release function when done with them.
 func (s *Server) resolvePublic(name string) (string, string, func(), error) {
 	served, err := fullPath(s.Path)
 	if err != nil {
@@ -928,9 +927,8 @@ func isLink(info os.FileInfo) bool {
 	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0
 }
 
-// readLink returns the text of the link at location, in folder, or an empty one
-// and the path to go on from if there is no link there, or none whose text says
-// where it leads (with elsewhere true).
+// readLink returns the link target at location in folder, or an empty target
+// with the path to continue from (and elsewhere true for another root or mount).
 func readLink(folder, location string, lookup *pinLookup) (string, string, bool, error) {
 	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
 	if err != nil {
@@ -1285,6 +1283,9 @@ func evalSetting(links linkTargets, location string, pinNew bool) (string, strin
 	if err != nil {
 		lookup.release()
 		return "", "", noopRelease, err
+	}
+	if lookup.snap == nil && len(lookup.owned) == 0 {
+		return resolved, boundary, noopRelease, nil
 	}
 	return resolved, boundary, lookup.release, nil
 }
