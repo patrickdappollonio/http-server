@@ -1090,6 +1090,126 @@ func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing
 	}
 }
 
+// Rejected reloads and private-file checks must never follow an out-of-root
+// _redirections link inside another process's root onto host files or leak
+// open file descriptors across repeated rejected reloads.
+func TestRejectedReloadDoesNotOpenHostFilesLinkedFromAnotherProcessRoot(t *testing.T) {
+	openFDTargets := func(t *testing.T) []string {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skipf("the open files of a process can't be listed: %v", err)
+		}
+		targets := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil {
+				targets = append(targets, target)
+			}
+		}
+		return targets
+	}
+
+	climbToHost := func(abs string) string {
+		return strings.Repeat("../", 12) + strings.TrimPrefix(abs, "/")
+	}
+
+	t.Run("repeated rejected reloads with full-path links to host files", func(t *testing.T) {
+		const reloads = 20
+		hostDir := t.TempDir()
+		hostFiles := make([]string, reloads)
+		for i := range reloads {
+			name := fmt.Sprintf("host-secret-%d.txt", i)
+			writeFiles(t, hostDir, map[string]string{name: "host secret\n"})
+			hostFiles[i] = filepath.Join(hostDir, name)
+		}
+
+		container := t.TempDir()
+		siteDir := filepath.Join(container, "site")
+		writeFiles(t, siteDir, map[string]string{
+			"page.txt":      "page",
+			"_redirections": "/old /theirs temporary\n",
+		})
+		pid, _ := otherRoot(t, container)
+		servedPath := fmt.Sprintf("/proc/%d/root/site", pid)
+
+		var logged serverLog
+		load := func(s *Server) error {
+			s.Path, s.Port, s.ETagMaxSize, s.LogOutput = servedPath, 5000, "5M", &logged
+			if err := s.Validate(); err != nil {
+				return err
+			}
+			return s.LoadRedirectionsIfEnabled()
+		}
+
+		first, site := &Server{}, &reloadable{}
+		if err := load(first); err != nil {
+			t.Fatal(err)
+		}
+		if err := site.use(first); err != nil {
+			t.Fatal(err)
+		}
+
+		before := len(openFDTargets(t))
+		for _, target := range hostFiles {
+			relink(t, target, siteDir, "_redirections")
+			earlier := len(logged.String())
+			site.reload(load, nil)
+			if text := logged.String()[earlier:]; !strings.Contains(text, "Reload not applied") {
+				t.Fatalf("reload with link to %q logged %q, want Reload not applied", target, text)
+			}
+		}
+
+		afterTargets := openFDTargets(t)
+		for _, target := range afterTargets {
+			if strings.HasPrefix(target, hostDir+string(filepath.Separator)) {
+				t.Errorf("server kept host file %q open after rejected reloads", target)
+			}
+		}
+		if after := len(afterTargets); after > before+reloads/4 {
+			t.Errorf("repeated rejected reloads left %d open files after %d before, want no file per reload", after, before)
+		}
+	})
+
+	t.Run("privateFiles does not follow out-of-root redirections link onto host", func(t *testing.T) {
+		hostDir := t.TempDir()
+		writeFiles(t, hostDir, map[string]string{"404.html": "our host 404"})
+		host404 := filepath.Join(hostDir, "404.html")
+		host404Info, err := os.Stat(host404)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		container := t.TempDir()
+		siteDir := filepath.Join(container, "site")
+		writeFiles(t, siteDir, map[string]string{"page.txt": "page"})
+		pid, _ := otherRoot(t, container)
+
+		s := &Server{
+			Path:               fmt.Sprintf("/proc/%d/root/site", pid),
+			CustomNotFoundPage: host404,
+		}
+		addr := startSite(t, s)
+
+		for _, tt := range []struct {
+			name   string
+			target string
+		}{
+			{name: "full-path link", target: host404},
+			{name: "relative link stepping back past container root", target: climbToHost(host404)},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				relink(t, tt.target, siteDir, "_redirections")
+				if isAnyOf(host404Info, s.privateFiles()) {
+					t.Errorf("privateFiles() included host file %q via %s _redirections link", host404, tt.name)
+				}
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "our host 404" {
+					t.Errorf("GET /missing = %d %q, want 404 %q", got.status, got.body, "our host 404")
+				}
+			})
+		}
+	})
+}
+
 // The link to the root of this process, or of another process with the same
 // files, reads "/" and leads nowhere else: links with full paths on the way to
 // the served folder and inside it are followed, and re-pointing a link in
@@ -1491,6 +1611,23 @@ func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *
 			wantRedirect("after the reload during which the process ended", "/second")
 			reload(site, path, "Reload not applied")
 			wantRedirect("after another reload", "/second")
+			if tt.reused {
+				oursRules := filepath.Join(ours, "_redirections")
+				oursRulesInfo, err := os.Stat(oursRules)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if isAnyOf(oursRulesInfo, site.running.privateFiles()) {
+					t.Errorf("privateFiles() included reused process's rules %q after rejected reload", oursRules)
+				}
+				if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+					for _, entry := range entries {
+						if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil && target == oursRules {
+							t.Errorf("server opened reused process's rules %q during rejected reload", oursRules)
+						}
+					}
+				}
+			}
 
 			// The same folder by a path that needs no process.
 			reload(site, theirs, "Reload applied")
