@@ -39,6 +39,9 @@ var (
 	errReplaced  = fmt.Errorf("%w: it was replaced during the request", errNotPublic)
 )
 
+// errServedFolder is returned for a served folder that can't be looked up.
+var errServedFolder = errors.New("unable to find the served folder")
+
 // errImpossible is returned for paths behind a link that no file can have.
 var errImpossible = errors.New("no file can have this path")
 
@@ -72,12 +75,12 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, err := evalLinks(served)
+	root, err := evalLinks(nil, served)
 	if err != nil {
 		return "", "", err
 	}
 
-	location, err := evalLinksFrom(root, name)
+	location, err := evalLinksFrom(nil, root, name)
 	if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
@@ -103,13 +106,16 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", errOutside
 	}
 
-	for segment := range strings.SplitSeq(inside, string(filepath.Separator)) {
-		if s.isFiltered(segment) {
-			return "", "", errPrivate
-		}
+	if s.hasFiltered(inside) {
+		return "", "", errPrivate
 	}
 
 	return root, inside, nil
+}
+
+// hasFiltered returns true if a segment of a local path is hidden from visitors.
+func (s *Server) hasFiltered(location string) bool {
+	return slices.ContainsFunc(strings.Split(location, string(filepath.Separator)), s.isFiltered)
 }
 
 // usePublic is useInside for what name leads to. A 404 gets a second look
@@ -253,11 +259,14 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 
 // openPublic opens the file that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
-	return usePublic(s, name, func(folder *os.Root, base string) (*os.File, error) {
-		return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
-			return folder.OpenFile(name, openWithoutWaiting, 0)
-		}, base)
-	})
+	return usePublic(s, name, s.openFileIn)
+}
+
+// openFileIn opens the file called base in folder, unless it is a link.
+func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
+	return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
+		return folder.OpenFile(name, openWithoutWaiting, 0)
+	}, base)
 }
 
 // openPublicFolder opens the folder that name leads to as a root of its own,
@@ -327,28 +336,81 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	return info, nil
 }
 
-// resolveNotFoundPage returns where the custom 404 page leads to, which may be
-// outside the served folder, or errNotPublic if it can't be shown to visitors.
-func (s *Server) resolveNotFoundPage() (string, error) {
+// resolveNotFoundPage returns where the custom 404 page leads to: the served
+// folder and a path inside it, or no folder and the path of a file outside. It
+// fails with errNotPublic if the page can't be shown to visitors.
+func (s *Server) resolveNotFoundPage() (string, string, error) {
+	served, err := filepath.Abs(s.Path)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+	}
 	page, err := filepath.Abs(s.CustomNotFoundPage)
 	if err != nil {
-		return "", fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
+		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
 	}
 
-	location, err := evalLinks(page)
+	links := linkTargets{}
+	root, err := evalLinks(links, served)
 	if err != nil {
-		return "", err
+		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
+	}
+	folder, err := os.Stat(root)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
+	}
+	location, err := evalLinks(links, page)
+	if err != nil {
+		return "", "", err
 	}
 
 	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
-		return "", errPrivate
+		return "", "", errPrivate
+	}
+	if err := s.checkPublicFile(os.Lstat(location)); err != nil {
+		return "", "", err
 	}
 
-	if err := s.checkPublicFile(os.Stat(location)); err != nil {
-		return "", err
+	// The operator chose the page, but not where links in the served folder lead.
+	inside, isInside := pathInFolder(root, folder, location)
+	for link, target := range links {
+		if target == "" {
+			continue
+		}
+		if _, ok := pathInFolder(root, folder, link); !ok {
+			continue
+		}
+		if !isInside {
+			return "", "", errOutside
+		}
+		if s.hasFiltered(inside) {
+			return "", "", errPrivate
+		}
 	}
 
-	return location, nil
+	if !isInside {
+		return "", location, nil
+	}
+	return root, inside, nil
+}
+
+// pathInFolder returns the path that location, free of links, has inside the
+// folder at root that info describes. The folder can have other paths too:
+// mounts, or other spellings where letter case makes no difference.
+func pathInFolder(root string, info os.FileInfo, location string) (string, bool) {
+	for parent := location; ; parent = filepath.Dir(parent) {
+		found := parent == root
+		if !found {
+			named, err := os.Lstat(parent)
+			found = err == nil && os.SameFile(named, info)
+		}
+		if found {
+			inside, err := filepath.Rel(parent, location)
+			return inside, err == nil
+		}
+		if parent == filepath.Dir(parent) {
+			return "", false
+		}
+	}
 }
 
 // openNotFoundPage opens the custom 404 page. Any failure gets another look: a
@@ -356,11 +418,14 @@ func (s *Server) resolveNotFoundPage() (string, error) {
 func (s *Server) openNotFoundPage() (*os.File, error) {
 	always := func(error) bool { return true }
 	return lookAgain(always, func() (*os.File, error) {
-		location, err := s.resolveNotFoundPage()
+		served, location, err := s.resolveNotFoundPage()
 		if err != nil {
 			return nil, err
 		}
-		return s.openChecked(os.Stat, func(name string) (*os.File, error) {
+		if served != "" {
+			return useInside(served, location, s.openFileIn)
+		}
+		return s.openChecked(os.Lstat, func(name string) (*os.File, error) {
 			return os.OpenFile(name, openWithoutWaiting, 0)
 		}, location)
 	})
@@ -471,6 +536,33 @@ func isLink(info os.FileInfo) bool {
 	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0
 }
 
+// readLink returns the text of the link at location, in folder, or an empty one
+// if there is no link there, or none whose text says where it leads.
+func readLink(folder, location string) (string, error) {
+	info, err := os.Lstat(location) //nolint:gosec // only resolves links; files are opened through os.Root
+	if err != nil {
+		return "", err //nolint:wrapcheck // the error already names the path
+	}
+	if !isLink(info) {
+		return "", nil
+	}
+
+	target, err := os.Readlink(location)
+	if err != nil {
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return "", err //nolint:wrapcheck // the error already names the path
+		}
+
+		// Windows also reports files that are not links as irregular.
+		return "", nil
+	}
+
+	if readsAsElsewhere(folder, location, info, target) {
+		return "", nil
+	}
+	return target, nil
+}
+
 // readsAsElsewhere returns true if link, in folder, leads to something else
 // than its text does. Links of /proc into another container do: their text is a
 // path there. They have no size, unlike most links.
@@ -490,21 +582,27 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) bool {
 	return err != nil || !os.SameFile(linked, read)
 }
 
+// linkTargets has the text of links by their path, and an empty one for what is
+// not a link. Paths resolved with the same one agree on where a link leads, also
+// if it is re-pointed in between.
+type linkTargets map[string]string
+
 // evalLinks resolves every link in an absolute path. Unlike
-// filepath.EvalSymlinks, it also follows Windows directory junctions.
-func evalLinks(location string) (string, error) {
+// filepath.EvalSymlinks, it also follows Windows directory junctions. It reads
+// each link once, and remembers it if links is not nil.
+func evalLinks(links linkTargets, location string) (string, error) {
 	volume := filepath.VolumeName(location)
-	return evalLinksFrom(volume+string(filepath.Separator), location[len(volume):])
+	return evalLinksFrom(links, volume+string(filepath.Separator), location[len(volume):])
 }
 
 // evalLinksFrom is evalLinks for name inside folder, a path free of links.
-func evalLinksFrom(folder, name string) (string, error) {
+func evalLinksFrom(links linkTargets, folder, name string) (string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
 	pending := strings.Split(name, separator)
 
-	for links, segments := 0, 0; len(pending) > 0; {
+	for followed, segments := 0, 0; len(pending) > 0; {
 		segment := pending[0]
 		pending = pending[1:]
 
@@ -523,35 +621,25 @@ func evalLinksFrom(folder, name string) (string, error) {
 		}
 
 		next := filepath.Join(resolved, segment)
-		info, err := os.Lstat(next) //nolint:gosec // only resolves links; files are opened through os.Root
-		if err != nil {
-			return "", err //nolint:wrapcheck // the error already names the path
-		}
-
-		if !isLink(info) {
-			resolved = next
-			continue
-		}
-
-		target, err := os.Readlink(next)
-		if err != nil {
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return "", err //nolint:wrapcheck // the error already names the path
+		target, known := links[next]
+		if !known {
+			var err error
+			if target, err = readLink(resolved, next); err != nil {
+				return "", err
 			}
+			if links != nil {
+				links[next] = target
+			}
+		}
 
-			// Windows also reports files that are not links as irregular.
+		if target == "" {
 			resolved = next
 			continue
 		}
 
-		links++
-		if links > maxLinks {
+		followed++
+		if followed > maxLinks {
 			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
-		}
-
-		if readsAsElsewhere(resolved, next, info, target) {
-			resolved = next
-			continue
 		}
 
 		target = filepath.FromSlash(target)

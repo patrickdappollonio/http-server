@@ -69,11 +69,19 @@ func (s *Server) Validate() error {
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
-		if _, err := s.resolveNotFoundPage(); err != nil {
+		// A served folder that can't be looked up has a check of its own below
+		if _, _, err := s.resolveNotFoundPage(); err != nil && !errors.Is(err, errServedFolder) {
 			page := shown("custom-404", s.CustomNotFoundPage)
 
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("custom not found file %s does not exist", page)
+			}
+
+			if errors.Is(err, errOutside) {
+				return fmt.Errorf(
+					"custom not found file %s cannot be used: a link in the served folder leads to a file outside the served folder: copy the file into it, or give the path of the file itself",
+					page,
+				)
 			}
 
 			if errors.Is(err, errNotPublic) {
