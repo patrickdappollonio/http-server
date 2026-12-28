@@ -464,8 +464,14 @@ func settingsStylesheetJourneys(t *testing.T, bin string) {
 		}.start(t, bin)
 		s.serving(t)
 
-		if got := s.get(t, "/theme.css", "", "", ""); got.Status != http.StatusOK || got.Body != "body {}" {
-			t.Errorf("GET /theme.css = %d %q, want 200 %q", got.Status, got.Body, "body {}")
+		page := s.get(t, "/", "", "", "")
+		link := regexp.MustCompile(`<link rel="stylesheet" href="([^"]*)">\s*</head>`).FindStringSubmatch(page.Body)
+		if link == nil {
+			t.Fatalf("GET / = %d without a link to the stylesheet", page.Status)
+		}
+
+		if got := s.get(t, link[1], "", "", ""); got.Status != http.StatusOK || got.Body != "body {}" {
+			t.Errorf("GET %s, which the page links to, = %d %q, want 200 %q", link[1], got.Status, got.Body, "body {}")
 		}
 	})
 }
