@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -835,6 +836,154 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 			}
 			waitingAs(t, pid, "/")
 			wantGone("after another process got its number")
+		})
+	}
+}
+
+// The process ends in the middle of a reload: after the server looked up the
+// served folder, and before it reads the rules. A lease on the stylesheet, which
+// it opens in between, makes it wait there for as long as the test needs.
+func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *testing.T) {
+	if !inOwnMounts(t, "--pid", "--fork", "--mount-proc") {
+		return
+	}
+
+	for name, tt := range map[string]struct {
+		// The process has a root folder of its own, not the one of the server.
+		container bool
+
+		// Another process gets its number, and the path leads to the folder ours.
+		reused bool
+	}{
+		"a container whose number a process outside containers gets": {container: true, reused: true},
+		"a container whose number nobody gets":                       {container: true},
+		"a process whose number one that works elsewhere gets":       {reused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ours := newSite(t, map[string]string{"_redirections": "/old /ours temporary\n"})
+			files := map[string]string{
+				"_redirections": "/old /first temporary\n",
+				"page.txt":      "page",
+				"theme.css":     "body {}",
+			}
+
+			var theirs, path string
+			var pid int
+			var stop func()
+			if tt.container {
+				container := t.TempDir()
+				theirs = filepath.Join(container, ours)
+				writeFiles(t, theirs, files)
+				pid, stop = otherRoot(t, container)
+				path = fmt.Sprintf("/proc/%d/root%s", pid, ours)
+			} else {
+				theirs = newSite(t, files)
+				pid, stop = waiting(t, filepath.Dir(theirs))
+				path = fmt.Sprintf("/proc/%d/cwd/served", pid)
+			}
+
+			var logged serverLog
+			load := func(path string) func(*Server) error {
+				return func(s *Server) error {
+					s.Path, s.CustomCSS = path, path+"/theme.css"
+					s.Port, s.ETagMaxSize, s.LogOutput = 5000, "5M", &logged
+					if err := s.Validate(); err != nil {
+						return err
+					}
+					return s.LoadRedirectionsIfEnabled()
+				}
+			}
+			reload := func(site *reloadable, path, outcome string) {
+				t.Helper()
+
+				earlier := len(logged.String())
+				site.reload(load(path), nil)
+				if text := logged.String()[earlier:]; !strings.Contains(text, outcome) {
+					t.Errorf("a reload with the path %q logged %q, want %q", path, text, outcome)
+				}
+			}
+
+			first, site := &Server{}, &reloadable{}
+			if err := load(path)(first); err != nil {
+				t.Fatal(err)
+			}
+			if err := site.use(first); err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(site)
+			t.Cleanup(ts.Close)
+			addr := ts.Listener.Addr().String()
+
+			wantRedirect := func(when, want string) {
+				t.Helper()
+				if got := get(t, addr, "/old"); got.header.Get("Location") != want {
+					t.Errorf("GET /old %s = %d to %q, want a redirect to %q", when, got.status, got.header.Get("Location"), want)
+				}
+			}
+			wantHidden := func(names ...string) {
+				t.Helper()
+				for _, name := range names {
+					wantNotFound(t, addr, "/"+name)
+				}
+				wantBody(t, addr, "/?output=plain-list", "page.txt\ntheme.css\n")
+			}
+			wantRedirect("after startup", "/first")
+
+			// The rules get a public name before new ones take their place.
+			rules := filepath.Join(theirs, "_redirections")
+			if err := os.Rename(rules, filepath.Join(theirs, "first.txt")); err != nil {
+				t.Fatal(err)
+			}
+			writeFiles(t, theirs, map[string]string{"_redirections": "/old /second temporary\n"})
+			if err := os.Link(rules, filepath.Join(theirs, "second.txt")); err != nil {
+				t.Fatal(err)
+			}
+			reload(site, path, "Reload applied")
+			wantRedirect("after a reload while the process runs", "/second")
+			wantHidden("first.txt", "second.txt")
+
+			holder, err := os.OpenFile(filepath.Join(theirs, "theme.css"), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease := func(command int, kind uintptr) (uintptr, syscall.Errno) {
+				held, _, errno := syscall.Syscall(syscall.SYS_FCNTL, holder.Fd(), uintptr(command), kind)
+				return held, errno
+			}
+			giveUp := sync.OnceFunc(func() {
+				lease(syscall.F_SETLEASE, syscall.F_UNLCK)
+				holder.Close()
+			})
+			t.Cleanup(giveUp)
+			if _, errno := lease(syscall.F_SETLEASE, syscall.F_WRLCK); errno != 0 {
+				t.Skipf("no lease can be taken on a file here: %v", errno)
+			}
+
+			var reloading sync.WaitGroup
+			reloading.Go(func() { reload(site, path, "Reload not applied") })
+			// The system wants the lease back once the server opens the file.
+			for asked := time.Now(); ; time.Sleep(time.Millisecond) {
+				if held, _ := lease(syscall.F_GETLEASE, 0); held != syscall.F_WRLCK {
+					break
+				}
+				if time.Since(asked) > 10*time.Second {
+					t.Fatal("the reload did not open the stylesheet in 10 seconds")
+				}
+			}
+			stop()
+			if tt.reused {
+				waitingAs(t, pid, filepath.Dir(ours))
+			}
+			giveUp()
+			reloading.Wait()
+			wantRedirect("after the reload during which the process ended", "/second")
+			reload(site, path, "Reload not applied")
+			wantRedirect("after another reload", "/second")
+
+			// The same folder by a path that needs no process.
+			reload(site, theirs, "Reload applied")
+			wantRedirect("after a reload with the path of the folder itself", "/second")
+			wantHidden("first.txt", "second.txt")
 		})
 	}
 }
