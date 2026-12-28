@@ -963,6 +963,8 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"a custom 404 page of several lines in the settings file", settingsRun{Files: map[string]string{file: "custom-404: |\n  404.html\n  hunter2-fake\n"}}, "custom-404"},
 		{"a custom 404 page with a colon", settingsRun{Args: []string{"--custom-404", "404.html:hunter2-fake"}}, "custom-404"},
 		{"a custom 404 page on a Windows drive with another colon", settingsRun{Args: []string{"--custom-404", "C:\\404.html:hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page with a colon after a word, which is no Windows drive", settingsRun{Args: []string{"--custom-404", "site:hunter2-fake"}}, "custom-404"},
+		{"a path with a colon after a word, which is no Windows drive", settingsRun{Args: []string{"--path", "site:hunter2-fake"}}, "path"},
 		{"a stylesheet outside the served folder joined to the next line of the settings file", settingsRun{
 			Files: map[string]string{file: "custom-css-file: ../theme.css\n  hunter2-fake\n"},
 		}, "custom-css-file"},
