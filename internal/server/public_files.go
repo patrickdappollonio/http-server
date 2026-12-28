@@ -843,7 +843,7 @@ func readLink(folder, location string, keep bool) (string, string, error) {
 
 	// The size of a link is the length of its text, except for the links of
 	// /proc to the folders of a process, which can lead elsewhere than they read.
-	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) {
+	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) || !hasProc() {
 		return target, location, nil
 	}
 	if keep {
@@ -853,6 +853,12 @@ func readLink(folder, location string, keep bool) (string, string, error) {
 		return "", location, nil
 	}
 	return target, location, nil
+}
+
+// hasProc returns true if there is a /proc, also one of other processes only.
+func hasProc() bool {
+	_, err := os.Lstat("/proc/self")
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // keptLink is the folder that has a link of /proc to the folders of a process,
