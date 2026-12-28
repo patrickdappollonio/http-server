@@ -122,7 +122,7 @@ When using markdown, consider:
 
 #### Limits
 
-A Markdown file is rendered only up to a size of 128 KB. Set another size with `--markdown-max-size` (or `MARKDOWN_MAX_SIZE`, or `markdown-max-size` in the configuration file), as a number alone or followed by `B`, `K`, `M` or `G`, as in `--markdown-max-size 512K`. A bigger size lets a single file use more memory and processor time. With `0`, every Markdown file is served as text.
+A Markdown file is rendered only up to a size of 128 KB. Set another size with `--markdown-max-size` (or `MARKDOWN_MAX_SIZE`, or `markdown-max-size` in the configuration file), as a number alone or followed by `B`, `K`, `M` or `G`, as in `--markdown-max-size 512K`. A bigger size lets a single file use more memory and processor time. With `0`, every Markdown file that isn't empty is served as text.
 
 A small file can also take a lot of work, so there are more limits:
 
@@ -139,9 +139,11 @@ A small file can also take a lot of work, so there are more limits:
 
 A file over any of them is served as Markdown text, like any other file, when a visitor opens it by its address. A directory listing leaves it out and shows the files only. With `--hide-files-in-markdown`, which hides the files, such a listing shows neither. Each such request logs a warning that says which limit the file is over.
 
-The time can run over by a second or so, or more on a slow processor, because some steps can't be stopped halfway.
+The time can run over by a second or so, or more on a slow processor.
 
-To keep memory use low, the server renders only a few files at once, and files that take long one at a time. Visitors wait for their turn, up to 5 seconds, and up to 5 more if the file takes long to render. It also limits how much it holds of rendered pages over 256 KB that visitors are still downloading: 16 MB in total with the default size, and in proportion with another size. If there is no room in time, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again.
+The server keeps a rendered page, or which limit a file is over, for up to a minute, and shares it among all visitors. A change to the file shows at once.
+
+To keep memory use low, the server renders only a few files at once, and visitors wait up to 5 seconds for the turn of theirs. It also adds no more pages over 256 KB while the ones that visitors are downloading take 64 MB in total, or in proportion with another size. In both cases, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again.
 
 #### Raw HTML
 
