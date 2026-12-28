@@ -1622,7 +1622,7 @@ func TestReloadTakesNoRulesFromElsewhereOnceTheProcessOfTheServedFolderEnded(t *
 				}
 				if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
 					for _, entry := range entries {
-						if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil && target == oursRules {
+						if fdInfo, err := os.Stat(filepath.Join("/proc/self/fd", entry.Name())); err == nil && os.SameFile(fdInfo, oursRulesInfo) {
 							t.Errorf("server opened reused process's rules %q during rejected reload", oursRules)
 						}
 					}
