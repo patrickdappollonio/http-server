@@ -18,18 +18,30 @@ blood run --release -- /path/to/release/http-server /path/to/release/http-server
 ```
 
 The benchmark creates one temporary fixture shared by both executables and
-cleans it up afterward. It runs six samples per executable, stopping each
-server before starting the next and alternating which goes first in each pair.
-Both use the same default server settings, with logs discarded. By default, each workload
-gets a persistent HTTP/1.1 connection over IPv4 loopback and eight warmup
-requests on that connection before measurement. Each request finishes before
-the next begins.
+cleans it up afterward. By default, it runs six samples in **isolated** mode.
+For each workload in each sample, it starts a fresh process for each executable,
+stopping one before starting the other. The reference runs first in odd samples
+and the candidate runs first in even samples. Both use default server settings
+and discard logs.
+
+Each workload gets a persistent HTTP/1.1 connection over IPv4 loopback and
+eight warmup requests on that connection before measurement by default.
+Each request finishes before the next begins.
 
 | Workload | Response | Timed requests per sample |
 | --- | --- | ---: |
 | `static-small` | 1 KiB binary file | 2,000 |
 | `static-large` | 8 MiB binary file | 32 |
 | `directory-json` | JSON listing of 64 fixed entries | 600 |
+
+Use `--mixed` to measure how earlier requests affect later workloads. Each
+executable runs all workloads in table order in one process per sample.
+With `--listings-only --mixed`, each process serves the 64-entry listing
+followed by the 512-entry listing. The report identifies the mode.
+
+```sh
+blood run --release -- /path/to/candidate /path/to/release/http-server --mixed
+```
 
 All responses, including warmups, must have status 200, the expected media
 type, identity encoding, and the exact expected body. The benchmark exits
@@ -105,7 +117,8 @@ process. Pass executables directly so their PIDs identify the servers.
   (`clock_getcpuclockid` and `clock_gettime`) counts user and system time
   across all server threads with nanosecond timestamps. It includes background
   activity during the timed interval. Startup and warmup precede that interval.
-- **Peak RSS** is the maximum across samples of the kernel's resident memory
-  high-water mark (`VmHWM` from `/proc/PID/status`, in KiB). Each reading
-  covers startup, warmups and all workloads through the point just before
-  shutdown. Linux RSS accounting is approximate.
+- **Peak RSS** is the highest `VmHWM` reading across all processes started
+  for each executable. The benchmark reads `/proc/PID/status` in KiB just
+  before shutdown. Each reading includes startup, warmups and either a single
+  workload in isolated mode or the full sequence in mixed mode. Linux RSS
+  accounting is approximate.

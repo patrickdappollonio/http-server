@@ -35,13 +35,14 @@ priv struct Options {
     clients: u64 = 1,
     server_metrics: bool = false,
     listings_only: bool = false,
+    mixed: bool = false,
     warmup: u64 = 8,
     requests: Option<u64> = .None,
     scratch: Option<str> = .None,
     paths: Vec<str> = [],
 }
 
-priv const HELP: str = "Usage: benchmark CANDIDATE REFERENCE [--samples N] [--warmup N] [--requests N] [--scratch DIR] [--clients N] [--server-metrics] [--listings-only]\nCompare two http-server executables over loopback. Defaults are 6 samples per server and 8 warmup requests per workload. Use --listings-only to compare 64 and 512 entries without static downloads. Use --requests to override timed counts and --scratch to choose a temporary fixture parent. Use --clients for 1 to 16 persistent connections and --server-metrics for Linux server CPU and peak RSS.\n"
+priv const HELP: str = "Usage: benchmark CANDIDATE REFERENCE [--samples N] [--warmup N] [--requests N] [--scratch DIR] [--clients N] [--server-metrics] [--listings-only] [--mixed]\nCompare two http-server executables over loopback. Defaults are 6 samples per server and 8 warmup requests per workload. Each workload starts a fresh server per sample by default. Use --mixed to share one process across workloads per sample. Use --listings-only to compare 64 and 512 entries without static downloads. Use --requests to override timed counts and --scratch to choose a temporary fixture parent. Use --clients for 1 to 16 persistent connections and --server-metrics for Linux server CPU and peak RSS.\n"
 
 priv fn options(args: Vec<str>) -> Options fails { Failure } {
     let opts = Options {}
@@ -57,6 +58,7 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
         if arg == "--" { positional = true; continue }
         if arg == "--server-metrics" { opts.server_metrics = true; continue }
         if arg == "--listings-only" { opts.listings_only = true; continue }
+        if arg == "--mixed" { opts.mixed = true; continue }
         let pos = arg.find("=") ?? arg.len()
         let key = arg[0..pos]
         let value = if pos < arg.len() { arg[pos + 1..arg.len()].clone() } else {
@@ -429,7 +431,23 @@ priv struct Server {
     peak_kib: u64 = 0,
 }
 
-priv fn sample(mut server: Server, root: str, jobs: Vec<Workload>, opts: Options)
+@derive(Copy)
+priv struct Run { server: u64, start: u64, end: u64 }
+
+priv fn schedule(jobs: Vec<Workload>, opts: Options, index: u64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let width = if opts.mixed { jobs.len() } else { 1 }
+    let start: u64 = 0
+    while start < jobs.len() {
+        for turn in 0..2 {
+            runs.push(Run { server: (index + turn) % 2, start, end: start + width })
+        }
+        start += width
+    }
+    runs
+}
+
+priv fn sample(mut server: Server, run: Run, root: str, jobs: Vec<Workload>, opts: Options)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     let port = free_port()?
     let cmd = std.sys.command(server.path)
@@ -445,7 +463,7 @@ priv fn sample(mut server: Server, root: str, jobs: Vec<Workload>, opts: Options
         ready(mut child, port)?
         let pid = child.pid()
         let clock = server_clock(opts.server_metrics, pid.to_u64())?
-        for i in 0..jobs.len() {
+        for i in run.start..run.end {
             if server.results.len() == i { server.results.push(Results {}) }
             let work = jobs[i]
             let error = try {
@@ -489,8 +507,10 @@ priv fn report(mut servers: Vec<Server>, jobs: Vec<Workload>, opts: Options) -> 
     }
     let out = ""
     for server in servers { out.push("${server.label} = ${server.path}\n") }
+    let mode = if opts.mixed { "mixed" } else { "isolated" }
+    out.push("Mode = $mode\n")
     if opts.server_metrics {
-        for server in servers { out.push("${server.label} peak RSS = ${server.peak_kib} KiB\n") }
+        for server in servers { out.push("${server.label} peak RSS across server processes = ${server.peak_kib} KiB\n") }
     }
     if opts.clients > 1 { out.push("${opts.clients} clients, warmup count per client\n") }
     out.push("${opts.samples} samples per server, ${opts.warmup} warmup requests per workload and sample\n")
@@ -548,10 +568,10 @@ priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
         std.sys.IoError { kind, path, .. } => fail Failure { message: "$path ${kind.message()}" },
     }
     for index in 0..opts.samples {
-        for turn in 0..2 {
-            let i = (index + turn) % 2
+        for run in schedule(jobs, opts, index) {
+            let i = run.server
             let error = try {
-                sample(mut servers[i], root, jobs, opts)?
+                sample(mut servers[i], run, root, jobs, opts)?
                 ""
             } catch {
                 Failure { message } => message,
@@ -664,5 +684,37 @@ test "listings only shares the request override across two directory sizes" {
         assert std.sys.Fs.list("${dir.path()}/site/listing")?.len() == 64
         assert std.sys.Fs.list("${dir.path()}/site/mixed")?.len() == 512
         assert std.sys.Fs.list("${dir.path()}/site")?.len() == 2
+    }
+}
+
+test "each workload gets a server pair per sample unless mixed" {
+    provide { std.sys.Host } {
+        for listings in [false, true] {
+            let args: Vec<str> = ["candidate", "reference"]
+            if listings { args.push("--listings-only") }
+            let isolated = options(args)?
+            args.push("--mixed")
+            let mixed = options(args)?
+            let dir = std.r#test.TempDir.with_prefix("schedule-test-")?
+            defer { dir.close() ?? () }
+            let jobs = workloads(dir.path(), isolated)?
+            let names: Vec<str> = if listings { ["directory-json", "directory-512"] } else { ["static-small", "static-large", "directory-json"] }
+            for index in 0..2 {
+                let runs = schedule(jobs, isolated, index)
+                assert runs.len() == 2 * names.len()
+                for i in 0..runs.len() {
+                    let run = runs[i]
+                    assert run.server == (index + i) % 2
+                    assert run.end == run.start + 1
+                    assert jobs[run.start].name == names[i / 2]
+                }
+                let shared = schedule(jobs, mixed, index)
+                assert shared.len() == 2
+                for i in 0..2 {
+                    assert shared[i].server == (index + i) % 2
+                    assert shared[i].start == 0 && shared[i].end == names.len()
+                }
+            }
+        }
     }
 }
