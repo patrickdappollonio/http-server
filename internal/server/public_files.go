@@ -1271,14 +1271,6 @@ func fullPath(location string) (string, error) {
 	return wd + string(filepath.Separator) + location, nil
 }
 
-// evalLinks resolves every link in the absolute path that a setting names, also
-// Windows directory junctions, and pins any /proc folder links it encounters.
-func evalLinks(links linkTargets, location string) (string, error) {
-	resolved, _, release, err := evalSetting(links, location, true)
-	release()
-	return resolved, err
-}
-
 // evalSetting resolves location and returns the resolved path, any other-process
 // root boundary it entered, and a release function for pinned /proc descriptors.
 func evalSetting(links linkTargets, location string, pinNew bool) (string, string, func(), error) {

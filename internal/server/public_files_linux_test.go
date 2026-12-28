@@ -993,7 +993,9 @@ func TestFolderOfAContainerThatEndsAsTheServerStartsIsNotTakenFromThisOne(t *tes
 			servers.Go(func() {
 				for {
 					keptLinks.Clear()
-					if root, err := evalLinks(nil, path); err == nil && root == served {
+					root, _, release, err := evalSetting(nil, path, true)
+					release()
+					if err == nil && root == served {
 						t.Errorf("the path of the folder of that container led to %q in round %d, a folder of this one", root, round)
 						return
 					}
