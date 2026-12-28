@@ -23,11 +23,16 @@ import (
 // in the directory listing page.
 var allowedIndexFiles = []string{"README.md", "README.markdown", "readme.md", "readme.markdown", "index.md", "index.markdown"}
 
-// renderMarkdownFile renders an open markdown file
+// markdownMaxBytes is the size of the largest markdown file that is rendered.
+const markdownMaxBytes = 128 << 10
+
+// renderMarkdownFile renders an open markdown file. It fails with
+// mdrendering.ErrOverLimit for one that takes too much to render.
 func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
-	// Copy the file contents to an intermediate buffer
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, f); err != nil {
+	limits := mdrendering.LimitsFor(markdownMaxBytes)
+
+	source, err := io.ReadAll(io.LimitReader(f, limits.Size+1))
+	if err != nil {
 		return fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
 	}
 
@@ -40,8 +45,8 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 		rendererOptions = append(rendererOptions, html.WithUnsafe())
 	}
 
-	// Configure goldmark
-	md := goldmark.New(
+	// Render the markdown
+	err = mdrendering.Convert(source, v, limits,
 		goldmark.WithExtensions(
 			extension.GFM, // enables Table, Strikethrough, Linkify and TaskList
 			extension.Footnote,
@@ -57,9 +62,7 @@ func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
 		),
 		goldmark.WithRendererOptions(rendererOptions...),
 	)
-
-	// Render the markdown
-	if err := md.Convert(buf.Bytes(), v); err != nil {
+	if err != nil {
 		return fmt.Errorf("unable to render markdown file %q: %w", f.Name(), err)
 	}
 

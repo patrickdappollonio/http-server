@@ -19,6 +19,7 @@ import (
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
 	"github.com/patrickdappollonio/http-server/internal/fileutil"
+	"github.com/patrickdappollonio/http-server/internal/mdrendering"
 	"github.com/patrickdappollonio/http-server/internal/middlewares"
 	"github.com/patrickdappollonio/http-server/internal/renderer"
 	isort "github.com/patrickdappollonio/http-server/internal/sort"
@@ -180,7 +181,13 @@ func (s *Server) serveReadError(err error, location string, w http.ResponseWrite
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	if err := s.renderMarkdownFile(f, &markdownContent); err != nil {
+	err := s.renderMarkdownFile(f, &markdownContent)
+	if errors.Is(err, mdrendering.ErrOverLimit) {
+		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)
+		s.serveMarkdownText(f, requestedPath, w, r)
+		return
+	}
+	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return
@@ -212,6 +219,16 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
 		return
 	}
+}
+
+// serveMarkdownText serves a markdown file, already read in part, as it is.
+func (s *Server) serveMarkdownText(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		s.serveReadError(err, location, w, r)
+		return
+	}
+
+	s.serveFile(0, f, location, w, r)
 }
 
 // FileInfo represents a file's metadata for JSON output
@@ -360,7 +377,12 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
-	if err := s.findAndGenerateMarkdown(name, files, &markdownContent); err != nil {
+	err = s.findAndGenerateMarkdown(name, files, &markdownContent)
+	if errors.Is(err, mdrendering.ErrOverLimit) {
+		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
+		err = nil
+	}
+	if err != nil {
 		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
 		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
 		return

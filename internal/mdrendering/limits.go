@@ -1,0 +1,215 @@
+package mdrendering
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+	"unicode/utf8"
+
+	"github.com/patrickdappollonio/http-server/internal/common"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	extensionast "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
+)
+
+// The limits that don't depend on the size allowed for a file.
+const (
+	maxNesting = 40
+	maxTime    = 3 * time.Second
+)
+
+// ErrOverLimit is returned for Markdown that takes too much to turn into a page.
+var ErrOverLimit = errors.New("over a limit")
+
+// Limits say how much a Markdown file can take to be turned into a page.
+type Limits struct {
+	// Size is the largest file, in bytes.
+	Size int64
+
+	cells       int64 // in all tables
+	nestedLines int64 // each line counts once for every block that is open on it
+	output      int64 // in bytes
+}
+
+// LimitsFor returns the limits for files of up to size bytes. The others grow
+// and shrink with it, except for the ones on nesting and time.
+func LimitsFor(size int64) Limits {
+	inProportion := func(limit float64) int64 {
+		const forSize = 128 << 10
+		return int64(min(limit*float64(size)/forSize, math.MaxInt64/2))
+	}
+
+	return Limits{
+		Size:        min(size, math.MaxInt64-1), // callers read one byte more to notice a larger file
+		cells:       inProportion(100_000),
+		nestedLines: inProportion(500_000),
+		output:      inProportion(8 << 20),
+	}
+}
+
+// Convert writes source to w as HTML, or returns ErrOverLimit and leaves w empty.
+func Convert(source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.Option) (err error) { //nolint:nonamedreturns // set after a panic
+	if int64(len(source)) > limits.Size {
+		return fmt.Errorf("%w: it is larger than %s", ErrOverLimit, common.Humansize(limits.Size))
+	}
+
+	m := &meter{Context: parser.NewContext(), limits: limits, left: limits, deadline: time.Now().Add(maxTime)}
+
+	// goldmark can't be told to stop, and goes on after a write fails
+	defer func() {
+		if stopped := recover(); stopped != nil {
+			over, ok := stopped.(overLimit)
+			if !ok {
+				panic(stopped)
+			}
+
+			w.Reset()
+			err = fmt.Errorf("%w: %s", ErrOverLimit, over)
+		}
+	}()
+
+	md := goldmark.New(append(options, goldmark.WithParserOptions(
+		parser.WithParagraphTransformers(util.Prioritized(m, beforeTables)),
+	))...)
+	document := md.Parser().Parse(text.NewReader(source), parser.WithContext(m))
+
+	return md.Renderer().Render(&meteredWriter{Writer: bufio.NewWriter(w), meter: m}, source, document) //nolint:wrapcheck // callers name the file
+}
+
+// overLimit is the panic that ends a conversion, and says which limit it is over.
+type overLimit string
+
+// meter stops a conversion that goes over a limit. The parser uses it as its
+// context, so it sees every block that opens and every line.
+type meter struct {
+	parser.Context
+	limits   Limits
+	left     Limits
+	deadline time.Time
+}
+
+func (m *meter) checkTime() {
+	if time.Now().After(m.deadline) {
+		panic(overLimit(fmt.Sprintf("it takes longer than %s", maxTime)))
+	}
+}
+
+// Get implements parser.Context. The parser calls it for each bracket, and
+// text full of brackets is what takes it the longest.
+func (m *meter) Get(key parser.ContextKey) any {
+	m.checkTime()
+	return m.Context.Get(key)
+}
+
+// OpenedBlocks implements parser.Context. The parser calls it for each line,
+// and keeps a record of every block in it.
+func (m *meter) OpenedBlocks() []parser.Block {
+	m.checkTime()
+
+	blocks := m.Context.OpenedBlocks()
+
+	m.left.nestedLines -= int64(len(blocks))
+	if m.left.nestedLines < 0 {
+		panic(overLimit("it has too many lines inside nested quotes, lists or callouts"))
+	}
+
+	return blocks
+}
+
+// SetOpenedBlocks implements parser.Context.
+func (m *meter) SetOpenedBlocks(blocks []parser.Block) {
+	m.Context.SetOpenedBlocks(blocks)
+
+	nesting := 0
+	for i, block := range blocks {
+		switch block.Node.(type) {
+		case *ast.Blockquote:
+			// The text of a callout is read as a quote inside it
+			if i > 0 && blocks[i-1].Node.Kind() == KindAdmonition {
+				continue
+			}
+			nesting++
+		case *Admonition, *ast.List, *extensionast.DefinitionList, *extensionast.Footnote:
+			nesting++
+		}
+	}
+
+	if nesting > maxNesting {
+		panic(overLimit(fmt.Sprintf("it has more than %d levels of nested quotes, lists or callouts", maxNesting)))
+	}
+}
+
+// beforeTables is a priority ahead of the one that turns paragraphs into tables.
+const beforeTables = 199
+
+// Transform implements parser.ParagraphTransformer. It counts the cells that
+// paragraph would have as a table: a short line makes a whole row of them.
+func (m *meter) Transform(paragraph *ast.Paragraph, reader text.Reader, _ parser.Context) {
+	lines := paragraph.Lines()
+
+	for i := 1; i < lines.Len(); i++ {
+		// A table begins with a line of names and one of dashes
+		start := ast.NewParagraph()
+		start.Lines().Append(lines.At(i - 1))
+		start.Lines().Append(lines.At(i))
+
+		parent := ast.NewDocument()
+		parent.AppendChild(parent, start)
+		extension.NewTableParagraphTransformer().Transform(start, reader, parser.NewContext())
+
+		table, ok := parent.FirstChild().(*extensionast.Table)
+		if !ok {
+			continue
+		}
+
+		rows := lines.Len() - i
+		m.left.cells -= int64(len(table.Alignments)) * int64(rows)
+		if m.left.cells < 0 {
+			panic(overLimit(fmt.Sprintf("it has more than %d table cells", m.limits.cells)))
+		}
+
+		return
+	}
+}
+
+// meteredWriter stops a conversion that writes more than its limit.
+type meteredWriter struct {
+	*bufio.Writer
+	meter *meter
+}
+
+func (w *meteredWriter) count(size int) {
+	w.meter.checkTime()
+
+	w.meter.left.output -= int64(size)
+	if w.meter.left.output < 0 {
+		panic(overLimit("its page is larger than " + common.Humansize(w.meter.limits.output)))
+	}
+}
+
+func (w *meteredWriter) Write(p []byte) (int, error) {
+	w.count(len(p))
+	return w.Writer.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
+func (w *meteredWriter) WriteString(s string) (int, error) {
+	w.count(len(s))
+	return w.Writer.WriteString(s) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
+func (w *meteredWriter) WriteByte(c byte) error {
+	w.count(1)
+	return w.Writer.WriteByte(c) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
+func (w *meteredWriter) WriteRune(r rune) (int, error) {
+	w.count(utf8.RuneLen(r))
+	return w.Writer.WriteRune(r) //nolint:wrapcheck // a writer passes errors on as they are
+}
