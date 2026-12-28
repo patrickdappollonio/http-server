@@ -97,7 +97,7 @@ When file highlighting is in use, Markdown title anchors are not supported, and 
 
 When working as a directory listing tool, if the directory contains a `README.md`, `readme.md` or `index.md` file (either with `.md` or `.markdown` extension), it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it will render _after_ the directory listing. To render it _before_ you can use `--markdown-before-dir`.
 
-Those same files also render when a visitor opens them by their own address, such as `/docs/README.md`. Any other Markdown file is served as plain Markdown text, unless `--render-all-markdown` is set, which renders every `.md` and `.markdown` file opened by its address.
+Those same files also render when a visitor opens them by their own address, such as `/docs/README.md`. Any other Markdown file is served as plain Markdown text, unless `--render-all-markdown` is set, which renders every `.md` and `.markdown` file opened by its address. Files that are too large or too complex are not rendered: see [Limits](#limits).
 
 `--disable-markdown` turns off all of the above, even when `--render-all-markdown` is also set: Markdown files are then served like any other file.
 
@@ -119,6 +119,22 @@ When using markdown, consider:
   * Code fences' syntax highlighting is not supported
   * Title anchors are not supported when file highlighting is in use, and viceversa
   * Markdown files that render as a page won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+
+#### Limits
+
+A Markdown file is rendered only up to a size of 128 KB. Set another size with `--markdown-max-size` (or `MARKDOWN_MAX_SIZE`, or `markdown-max-size` in the configuration file), as a number alone or followed by `B`, `K`, `M` or `G`, as in `--markdown-max-size 512K`. A bigger size lets a single file use more memory and processor time.
+
+A small file can also take a lot of work, so there are more limits:
+
+| Limit | With the default size | With another size |
+| --- | --- | --- |
+| Table cells, over all tables | 100,000 | in proportion |
+| Size of the rendered page | 8 MB | in proportion |
+| Lines inside quotes, lists or callouts, counted again for each level they are in, and twice for a list | 500,000 | in proportion |
+| Levels of nested quotes, lists or callouts | 40 | the same |
+| Time to render | 3 seconds | the same |
+
+A file over any of them is served as Markdown text, like any other file, when a visitor opens it by its address. A directory listing leaves it out and shows the files only. Each such request logs a warning that says which limit the file is over.
 
 #### Raw HTML
 

@@ -31,10 +31,7 @@ docker run -w / -v /srv/files:/html -p 5000:5000 ghcr.io/patrickdappollonio/dock
 
 Your own configuration file then goes in the start folder. With Docker, add `-v /etc/http-server/settings.yaml:/.http-server.yaml:ro`.
 
-Two settings behave differently with this setup:
-
-* `--custom-404` needs the full path of the page, such as `/html/404.html`.
-* `--custom-css-file` also needs a full path, and the link to the stylesheet comes out wrong: with `/html/theme.css` the pages link to `/html/theme.css` instead of `/theme.css`, so the stylesheet does not load.
+With this setup, `--custom-404` and `--custom-css-file` need the full path of the file, such as `/html/404.html` and `/html/theme.css`.
 
 ## Slow and idle connections
 
