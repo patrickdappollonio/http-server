@@ -4,6 +4,7 @@ import (
 	"html/template"
 	"io"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/patrickdappollonio/http-server/internal/redirects"
@@ -89,22 +90,21 @@ func (s *Server) SetVersion(version string) {
 	s.version = version
 }
 
-// Get path to custom CSS for rendering on the web and ensuring
-// path prefix is set if needed
+// cssURLEscaper encodes the characters that end the path of an address or begin
+// an encoded one. The page template encodes the rest.
+var cssURLEscaper = strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F")
+
+// getCustomCSSURL returns the address of the custom CSS file, from the place it
+// has inside the served folder, or an empty string without one.
 func (s *Server) getCustomCSSURL() string {
 	if s.CustomCSS == "" {
 		return ""
 	}
 
-	css := strings.TrimPrefix(s.CustomCSS, "/")
-
-	if s.PathPrefix != "" {
-		css = path.Join(s.PathPrefix, css)
+	name, ok := fileInPath(s.Path, s.CustomCSS)
+	if !ok {
+		return ""
 	}
 
-	if !strings.HasPrefix(css, "/") {
-		css = "/" + css
-	}
-
-	return css
+	return cssURLEscaper.Replace(path.Join("/", s.PathPrefix, filepath.ToSlash(name)))
 }
