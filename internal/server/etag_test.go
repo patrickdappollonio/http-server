@@ -287,7 +287,9 @@ func wantHeadLikeGet(t *testing.T, addr, target string, headers ...string) {
 }
 
 func TestUnreadDownloadsNeedLittleMemory(t *testing.T) {
-	const visitors, limitMB = 100, 40
+	// A visitor who accepts compression occupies a compressor, which alone
+	// needs close to 1 MB.
+	const visitors, limitMB, compressedLimitMB = 100, 40, 100
 
 	random := make([]byte, 3<<20)
 	rand.NewChaCha8([32]byte{}).Read(random)
@@ -323,8 +325,12 @@ func TestUnreadDownloadsNeedLittleMemory(t *testing.T) {
 			}
 			used := (memoryInUse() - before) >> 20
 
-			if used > limitMB {
-				t.Errorf("%d visitors who don't read their answer use %d MB of memory, want at most %d MB", visitors, used, limitMB)
+			limit := int64(limitMB)
+			if s.GzipEnabled {
+				limit = compressedLimitMB
+			}
+			if used > limit {
+				t.Errorf("%d visitors who don't read their answer use %d MB of memory, want at most %d MB", visitors, used, limit)
 			}
 		})
 	}
