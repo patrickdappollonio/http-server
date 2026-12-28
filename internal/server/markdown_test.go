@@ -406,7 +406,8 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 		// end in the rest of the paragraph
 		limitedPage{
 			name:   "time, with escaped backticks followed by a real one",
-			over:   strings.Repeat("\\``\n", 9_999),
+			size:   "256K",
+			over:   strings.Repeat(strings.Repeat("\\``\n", 9_999)+"\n", 6),
 			reason: "longer than 3s",
 		},
 		limitedPage{
