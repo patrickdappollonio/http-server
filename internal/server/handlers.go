@@ -565,7 +565,7 @@ const (
 )
 
 // steadyContent is the content that f had at info. Reading it fails once f is
-// shorter or, at the same size, modified: data added to its end changes nothing.
+// shorter or, at the same size, modified: a longer f passes, rewritten or not.
 type steadyContent struct {
 	*io.SectionReader
 	f    *os.File
