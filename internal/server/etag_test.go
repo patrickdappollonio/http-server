@@ -146,3 +146,51 @@ func TestSmallFileIsReadOnce(t *testing.T) {
 		t.Errorf("a visit read %d bytes, want at most %d: the file once and the answer once", perVisit, limit)
 	}
 }
+
+func TestUnchangedPageIsNotSentAgain(t *testing.T) {
+	addr := startSite(t, &Server{Path: newSite(t, map[string]string{"hello.txt": "hello"})})
+
+	for _, target := range []string{"/", "/?output=json"} {
+		wantRevalidation(t, addr, target)
+	}
+}
+
+// wantRevalidation checks that target is sent again only to visitors who have
+// another version of it, whatever way they name the versions they have.
+func wantRevalidation(t *testing.T, addr, target string, headers ...string) {
+	t.Helper()
+
+	first := get(t, addr, target, headers...)
+	etag := first.header.Get("ETag")
+	if first.status != http.StatusOK || etag == "" {
+		t.Errorf("GET %s with %q = %d with ETag %q, want 200 with an ETag", target, headers, first.status, etag)
+		return
+	}
+
+	const other = `"0000000000000000000000000000000000000000"`
+	for _, tt := range []struct {
+		known  string
+		status int
+	}{
+		{etag, http.StatusNotModified},
+		{"W/" + etag, http.StatusNotModified},
+		{other + ", " + etag, http.StatusNotModified},
+		{other + ",W/" + etag + "," + other, http.StatusNotModified},
+		{"*", http.StatusNotModified},
+		{other, http.StatusOK},
+		{other + ", W/" + other, http.StatusOK},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			got := request(t, addr, method, target, append([]string{"If-None-Match: " + tt.known}, headers...)...)
+			if got.status != tt.status {
+				t.Errorf("%s %s with If-None-Match %s and %q = %d, want %d", method, target, tt.known, headers, got.status, tt.status)
+			}
+			if tt.known != "*" && got.header.Get("ETag") != etag {
+				t.Errorf("%s %s with If-None-Match %s and %q has ETag %q, want %q", method, target, tt.known, headers, got.header.Get("ETag"), etag)
+			}
+			if tt.status == http.StatusNotModified && got.body != "" {
+				t.Errorf("%s %s with If-None-Match %s and %q has a body of %d bytes, want none", method, target, tt.known, headers, len(got.body))
+			}
+		}
+	}
+}
