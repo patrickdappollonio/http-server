@@ -1694,18 +1694,11 @@ pub(crate) fn parent_url(base: &str, loc: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+#[cfg(unix)]
 fn non_utf8_raw_name(os_name: &std::ffi::OsStr) -> Option<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = os_name.as_bytes();
-        std::str::from_utf8(bytes).err().map(|_| bytes.to_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = os_name;
-        None
-    }
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = os_name.as_bytes();
+    std::str::from_utf8(bytes).err().map(|_| bytes.to_vec())
 }
 
 fn display_attempted_path(root: &Path, rel_bytes: &[u8]) -> String {

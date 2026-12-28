@@ -512,6 +512,7 @@ mod tests {
                 "expected zone abbreviation without colon, got {rfc_zone:?} in {rfc:?}"
             );
             assert!(!rfc_zone.is_empty(), "empty zone in {rfc:?}");
+            #[cfg(unix)]
             if let Ok(output) = std::process::Command::new("date")
                 .args(["-d", &format!("@{}", local_dt.timestamp()), "+%Z"])
                 .output()
@@ -522,6 +523,12 @@ mod tests {
                     assert_eq!(rfc_zone, os_zone, "local RFC1123 {rfc:?}");
                     assert_eq!(pretty_zone, os_zone, "local pretty {pretty:?}");
                 }
+            }
+            #[cfg(not(unix))]
+            {
+                let expected_offset = format_offset_hhmm(local_dt.offset().fix());
+                assert_eq!(rfc_zone, expected_offset, "local RFC1123 {rfc:?}");
+                assert_eq!(pretty_zone, expected_offset, "local pretty {pretty:?}");
             }
         }
     }

@@ -333,12 +333,19 @@ impl RedirectEngine {
             options.custom_flags(libc::O_NONBLOCK);
         }
 
+        const NOT_REGULAR_MSG: &str = "redirects path is not a regular file";
+        #[cfg(unix)]
         let mut file = options.open(path).map_err(wrap_io)?;
+        #[cfg(not(unix))]
+        let mut file = options
+            .open(path)
+            .map_err(|err| normalize_non_unix_dir_open_error(path, err, NOT_REGULAR_MSG))
+            .map_err(wrap_io)?;
         let metadata = file.metadata().map_err(wrap_io)?;
         if !metadata.is_file() {
             return Err(wrap_io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "redirects path is not a regular file",
+                NOT_REGULAR_MSG,
             )));
         }
         #[cfg(unix)]
@@ -1002,6 +1009,22 @@ fn sanitize_redirect_target(target: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(any(not(unix), test))]
+fn normalize_non_unix_dir_open_error(
+    path: &Path,
+    err: io::Error,
+    not_regular_msg: &'static str,
+) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
+    ) && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    {
+        return io::Error::new(io::ErrorKind::InvalidInput, not_regular_msg);
+    }
+    err
 }
 
 #[cfg(test)]
@@ -1774,8 +1797,33 @@ mod tests {
             other => panic!("expected IoError for directory, got {other:?}"),
         }
 
+        let mapped_dir_perm = normalize_non_unix_dir_open_error(
+            dir.path(),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            "redirects path is not a regular file",
+        );
+        assert_eq!(mapped_dir_perm.kind(), io::ErrorKind::InvalidInput);
+        let mapped_dir_is_dir = normalize_non_unix_dir_open_error(
+            dir.path(),
+            io::Error::from(io::ErrorKind::IsADirectory),
+            "redirects path is not a regular file",
+        );
+        assert_eq!(mapped_dir_is_dir.kind(), io::ErrorKind::InvalidInput);
+        let mapped_dir_missing = normalize_non_unix_dir_open_error(
+            dir.path(),
+            io::Error::from(io::ErrorKind::NotFound),
+            "redirects path is not a regular file",
+        );
+        assert_eq!(mapped_dir_missing.kind(), io::ErrorKind::NotFound);
+
         let bad_file = dir.path().join("_redirections");
         std::fs::write(&bad_file, "invalid rule\n").unwrap();
+        let kept_file_perm = normalize_non_unix_dir_open_error(
+            &bad_file,
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            "redirects path is not a regular file",
+        );
+        assert_eq!(kept_file_perm.kind(), io::ErrorKind::PermissionDenied);
         let parse_err = RedirectEngine::from_file(&bad_file).unwrap_err();
         assert!(
             parse_err.to_string().contains(&format!(

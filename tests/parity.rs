@@ -38,10 +38,16 @@ const BASIC_SUBDIR_JSON_SHA256: &str =
 
 const ORIGIN: (&str, &str) = ("Origin", "https://example.test");
 const GZIP: (&str, &str) = ("Accept-Encoding", "gzip");
+#[cfg(unix)]
 const PLAIN_LIST_NO_REDIRECTS: &str = "\
 catalog/\ndocs/\nempty/\nhtm/\n.ordinary\n404.html\ncafé & tea+.txt\nchapter.md\ncustom.css\n\
 data.bin\nDockerfile\ndraft.CSV\nempty.dat\nhello.txt\nINDEX.MD\nlarge.txt\nlegacy.txt\n\
 README.md\nreport \"quote\".txt\nsniff\n";
+#[cfg(not(unix))]
+const PLAIN_LIST_NO_REDIRECTS: &str = "\
+catalog/\ndocs/\nempty/\nhtm/\n.ordinary\n404.html\ncafé & tea+.txt\nchapter.md\ncustom.css\n\
+data.bin\nDockerfile\ndraft.CSV\nempty.dat\nhello.txt\nINDEX.MD\nlarge.txt\nlegacy.txt\n\
+README.md\nsniff\n";
 
 struct Fixture {
     dir: TempDir,
@@ -142,6 +148,7 @@ force-download-extensions: [.txt]
         ("site/legacy.txt", &legacy_text),
         ("site/Dockerfile", b"FROM scratch\n"),
         ("site/draft.CSV", b"name,value\none,1\n"),
+        #[cfg(unix)]
         ("site/report \"quote\".txt", b"quoted attachment\n"),
         (
             "site/café & tea+.txt",
@@ -632,6 +639,7 @@ fn assert_site_file_listing_html(body: &str, prefix: &str, label: &str) {
         ("large.txt", "large.txt", "fas fa-code", "21 KB"),
         ("legacy.txt", "legacy.txt", "fas fa-code", "200 B"),
         ("README.md", "README.md", "fab fa-markdown", "273 B"),
+        #[cfg(unix)]
         (
             "report%20%22quote%22.txt",
             "report &quot;quote&quot;.txt",
@@ -707,6 +715,7 @@ fn assert_default_json_listing(body_bytes: &[u8], label: &str) {
         ("large.txt", false, Some(21_120), "/large.txt"),
         ("legacy.txt", false, Some(200), "/legacy.txt"),
         ("README.md", false, Some(273), "/README.md"),
+        #[cfg(unix)]
         (
             "report \"quote\".txt",
             false,
@@ -762,6 +771,7 @@ fn assert_default_terminal_listing(body: &str, label: &str) {
         ("FILE", "large.txt", Some("21120")),
         ("FILE", "legacy.txt", Some("200")),
         ("FILE", "README.md", Some("273")),
+        #[cfg(unix)]
         ("FILE", "report \"quote\".txt", Some("18")),
         ("FILE", "sniff", Some("29")),
     ];
@@ -801,6 +811,14 @@ fn cli_help_version_and_validation_cases() {
     let sibling_css_abs = format!(
         "--custom-css-file={}",
         safety.root().join("safe-other/theme.css").display()
+    );
+    let bad_redirects_err = format!(
+        "unable to load redirections file: redirection error on file \"{}\"",
+        Path::new("bad-redirects").join("_redirections").display()
+    );
+    let bad_pattern_err = format!(
+        "redirection error on file \"{}\"",
+        Path::new("bad-pattern").join("_redirections").display()
     );
 
     let (code_h, out_h, err_h) = run_cli(Path::new(RUST_BIN), fixture.root(), &["--help"], &[]);
@@ -1008,7 +1026,7 @@ fn cli_help_version_and_validation_cases() {
             cwd: fixture.root(),
             args: &["--path=bad-redirects"],
             must_contain: &[
-                "unable to load redirections file: redirection error on file \"bad-redirects/_redirections\"",
+                bad_redirects_err.as_str(),
                 "invalid status code on line 1: unsupported redirection status: \"unsupported\"",
             ],
             must_not_contain: &[],
@@ -1051,6 +1069,7 @@ fn cli_help_version_and_validation_cases() {
             ],
             must_not_contain: &[],
         },
+        #[cfg(unix)]
         CliErrorCase {
             name: "extra-cli/symlink-css",
             cwd: safety.root(),
@@ -1060,6 +1079,7 @@ fn cli_help_version_and_validation_cases() {
             ],
             must_not_contain: &[],
         },
+        #[cfg(unix)]
         CliErrorCase {
             name: "extra-cli/symlink-css-relative",
             cwd: safety.root(),
@@ -1074,7 +1094,7 @@ fn cli_help_version_and_validation_cases() {
             cwd: safety.root(),
             args: &["-d", "bad-pattern"],
             must_contain: &[
-                "redirection error on file \"bad-pattern/_redirections\"",
+                bad_pattern_err.as_str(),
                 "invalid use of wildcard on line 2: \"*\" can only be used at the end of a path",
             ],
             must_not_contain: &[],
@@ -1902,12 +1922,15 @@ fn presentation_hide_files_disable_markdown_and_custom_404_scenarios() {
         Some("attachment; filename=\"hello.txt\"")
     );
 
-    let r = pres.request("GET", "/report%20%22quote%22.txt", &[]);
-    assert_eq!(r.status, 200);
-    assert_eq!(
-        r.header("content-disposition"),
-        Some("attachment; filename=\"report \\\"quote\\\".txt\"")
-    );
+    #[cfg(unix)]
+    {
+        let r = pres.request("GET", "/report%20%22quote%22.txt", &[]);
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.header("content-disposition"),
+            Some("attachment; filename=\"report \\\"quote\\\".txt\"")
+        );
+    }
 
     let r = pres.request("GET", "/Dockerfile", &[]);
     assert_eq!(r.status, 200);
@@ -2867,8 +2890,11 @@ fn safety_redirects_streaming_and_intentional_fixes() {
     assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
     assert!(r.body.is_empty());
 
-    assert_plain_404(&srv.request("GET", "/rules", &[]), "safety/via-link");
-    assert_plain_404(&srv.request("GET", "/link.css", &[]), "safety/outside");
+    #[cfg(unix)]
+    {
+        assert_plain_404(&srv.request("GET", "/rules", &[]), "safety/via-link");
+        assert_plain_404(&srv.request("GET", "/link.css", &[]), "safety/outside");
+    }
     assert_plain_404_nosniff(
         &srv.request("GET", "/%2E%2E/safe-other/theme.css", &[]),
         "safety/parent",

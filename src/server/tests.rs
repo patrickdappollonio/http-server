@@ -58,6 +58,17 @@ impl TestResponse {
     }
 }
 
+fn loopback_connect_addr(addr: SocketAddr) -> SocketAddr {
+    if !addr.ip().is_unspecified() {
+        return addr;
+    }
+    if addr.is_ipv6() {
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], addr.port()))
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    }
+}
+
 struct TestServer {
     addr: SocketAddr,
     logger: Arc<RecordingLogger>,
@@ -101,11 +112,7 @@ impl TestServer {
         target: &str,
         headers: &[(&str, &[u8])],
     ) -> TestResponse {
-        let connect_addr = if self.addr.ip().is_ipv6() {
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.addr.port()))
-        } else {
-            SocketAddr::from(([127, 0, 0, 1], self.addr.port()))
-        };
+        let connect_addr = loopback_connect_addr(self.addr);
         let mut stream = TcpStream::connect(connect_addr)
             .await
             .expect("connect to loopback server");
@@ -1626,11 +1633,11 @@ async fn subdirectory_spaces_and_special_chars_no_double_encoding() {
 async fn force_download_sends_content_disposition_for_non_ascii_and_non_utf8_names() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("café.html"), "<p>cafe</p>").unwrap();
-    fs::write(dir.path().join("a\"b\\c.html"), "<p>escaped</p>").unwrap();
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
+        fs::write(dir.path().join("a\"b\\c.html"), "<p>escaped</p>").unwrap();
         fs::write(
             dir.path().join(OsStr::from_bytes(b"bad\xff.html")),
             "<p>raw</p>",
@@ -1650,15 +1657,15 @@ async fn force_download_sends_content_disposition_for_non_ascii_and_non_utf8_nam
         "non-ASCII UTF-8 filename must send Content-Disposition"
     );
 
-    let escaped = srv.get("/a%22b%5Cc.html").await;
-    assert_eq!(escaped.status, 200);
-    assert_eq!(
-        escaped.header("content-disposition"),
-        Some("attachment; filename=\"a\\\"b\\\\c.html\"")
-    );
-
     #[cfg(unix)]
     {
+        let escaped = srv.get("/a%22b%5Cc.html").await;
+        assert_eq!(escaped.status, 200);
+        assert_eq!(
+            escaped.header("content-disposition"),
+            Some("attachment; filename=\"a\\\"b\\\\c.html\"")
+        );
+
         let raw = srv.get("/bad%FF.html").await;
         assert_eq!(raw.status, 200);
         let cd = raw
@@ -2060,11 +2067,7 @@ fn startup_banner_cleans_dot_slash_redirections_path() {
 }
 
 async fn connect_small_window(addr: SocketAddr) -> TcpStream {
-    let connect_addr = if addr.ip().is_ipv6() {
-        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], addr.port()))
-    } else {
-        SocketAddr::from(([127, 0, 0, 1], addr.port()))
-    };
+    let connect_addr = loopback_connect_addr(addr);
     let domain = if connect_addr.is_ipv6() {
         Domain::IPV6
     } else {
@@ -2075,6 +2078,26 @@ async fn connect_small_window(addr: SocketAddr) -> TcpStream {
     sock.connect(&connect_addr.into()).unwrap();
     sock.set_nonblocking(true).unwrap();
     TcpStream::from_std(std::net::TcpStream::from(sock)).unwrap()
+}
+
+#[test]
+fn loopback_connect_addr_maps_unspecified_and_preserves_specific() {
+    assert_eq!(
+        loopback_connect_addr("0.0.0.0:8080".parse().unwrap()),
+        "127.0.0.1:8080".parse().unwrap()
+    );
+    assert_eq!(
+        loopback_connect_addr("[::]:8080".parse().unwrap()),
+        "[::1]:8080".parse().unwrap()
+    );
+    assert_eq!(
+        loopback_connect_addr("192.0.2.1:9000".parse().unwrap()),
+        "192.0.2.1:9000".parse().unwrap()
+    );
+    assert_eq!(
+        loopback_connect_addr("[2001:db8::1]:9000".parse().unwrap()),
+        "[2001:db8::1]:9000".parse().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -3264,7 +3287,9 @@ async fn h2c_prior_knowledge_serves_files_and_headers() {
     fs::write(dir.path().join("hello.txt"), "hello h2c").unwrap();
     let mut srv = TestServer::start(base_config(&dir), None).await;
 
-    let mut stream = TcpStream::connect(srv.addr).await.unwrap();
+    let mut stream = TcpStream::connect(loopback_connect_addr(srv.addr))
+        .await
+        .unwrap();
     stream.set_nodelay(true).unwrap();
 
     // HTTP/2 connection preface + empty client SETTINGS frame.
@@ -3437,7 +3462,9 @@ async fn configure_accepted_stream_enables_tcp_nodelay() {
     fs::write(dir.path().join("chunk.bin"), &payload).unwrap();
     let srv = TestServer::start(base_config(&dir), None).await;
 
-    let mut conn = TcpStream::connect(srv.addr).await.unwrap();
+    let mut conn = TcpStream::connect(loopback_connect_addr(srv.addr))
+        .await
+        .unwrap();
     conn.set_nodelay(true).unwrap();
     let start = Instant::now();
     for round in 0..5 {
@@ -3964,7 +3991,9 @@ async fn header_read_timeout_idle_timeout_keep_alive_and_connection_error_loggin
             .await
     });
 
-    let mut ka = TcpStream::connect(addr).await.unwrap();
+    let mut ka = TcpStream::connect(loopback_connect_addr(addr))
+        .await
+        .unwrap();
     ka.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
@@ -3984,7 +4013,9 @@ async fn header_read_timeout_idle_timeout_keep_alive_and_connection_error_loggin
         "second keep-alive body mismatch"
     );
 
-    let mut slowloris = TcpStream::connect(addr).await.unwrap();
+    let mut slowloris = TcpStream::connect(loopback_connect_addr(addr))
+        .await
+        .unwrap();
     slowloris
         .write_all(b"GET /hello.txt HTTP/1.1\r\n")
         .await
@@ -4027,7 +4058,9 @@ async fn header_read_timeout_idle_timeout_keep_alive_and_connection_error_loggin
             .await
     });
 
-    let mut idle = TcpStream::connect(addr2).await.unwrap();
+    let mut idle = TcpStream::connect(loopback_connect_addr(addr2))
+        .await
+        .unwrap();
     let mut idle_buf = [0_u8; 16];
     let idle_n = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut idle_buf))
         .await

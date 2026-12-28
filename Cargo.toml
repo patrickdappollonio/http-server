@@ -24,7 +24,6 @@ http-body-util = "0.1"
 httpdate = "1.0"
 hyper = { version = "1.10", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
-libc = "0.2"
 percent-encoding = "2.3"
 pulldown-cmark = "0.12"
 regex = "1.12"
@@ -44,8 +43,11 @@ url = "2.5"
 filetime = "0.2"
 tempfile = "3.27"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
-opt-level = "z"   # Optimize for size.
+opt-level = 3     # Optimize for speed.
 lto = true        # Enable link time optimization.
 codegen-units = 1 # Reduce parallel code generation units.
 debug = 0         # No debug information

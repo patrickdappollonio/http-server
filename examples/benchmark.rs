@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -439,7 +439,7 @@ fn send_sigterm(child: &mut Child) -> Result<(), String> {
     if rc != 0 {
         return Err(format!(
             "cannot send SIGTERM to server: {}",
-            io::Error::last_os_error()
+            std::io::Error::last_os_error()
         ));
     }
     Ok(())
@@ -459,7 +459,10 @@ fn client_cpu_time() -> Result<Option<Duration>, String> {
     // `RUSAGE_SELF` queries resource usage for the calling process.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
     if rc != 0 {
-        return Err(format!("getrusage failed: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "getrusage failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: `getrusage` returned 0, so `usage` is fully initialized.
     let usage = unsafe { usage.assume_init() };
@@ -504,10 +507,12 @@ fn read_proc_peak_rss_kib(_pid: u32) -> Option<u64> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_peak_rss_kib(status: &str) -> Option<u64> {
     parse_proc_status_kib(status, "VmHWM").or_else(|| parse_proc_status_kib(status, "VmRSS"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_status_kib(status: &str, field: &str) -> Option<u64> {
     for line in status.lines() {
         let Some(rest) = line.strip_prefix(field).and_then(|s| s.strip_prefix(':')) else {

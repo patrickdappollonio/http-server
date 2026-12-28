@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -745,6 +744,7 @@ fn build_root_prefixes(root: &Path, root_meta: &fs::Metadata) -> (PathBuf, Vec<P
 
 #[cfg(unix)]
 fn strip_matching_root_prefix(target_bytes: &[u8], prefixes: &[PathBuf]) -> Option<Vec<Vec<u8>>> {
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let target_path = Path::new(OsStr::from_bytes(target_bytes));
     for prefix in prefixes {
@@ -1250,7 +1250,7 @@ fn open_contained_inner(
                 rel_parts.push(name.into_owned());
             }
         }
-        let file = fs::File::open(&canon_target).map_err(map_io_err)?;
+        let file = open_contained_entry_non_unix(&canon_target).map_err(map_io_err)?;
         let meta = file.metadata().map_err(map_io_err)?;
         if !meta.is_file() && !meta.is_dir() {
             return Err(PathResolveError::Io(io::Error::new(
@@ -1260,6 +1260,20 @@ fn open_contained_inner(
         }
         Ok((file, meta, canon_target, rel_parts))
     }
+}
+
+#[cfg(not(unix))]
+fn open_contained_entry_non_unix(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS is required by CreateFileW to open directory handles.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    opts.open(path)
 }
 
 fn open_custom_not_found_inner(
