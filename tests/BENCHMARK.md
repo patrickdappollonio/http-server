@@ -56,6 +56,22 @@ the same client build because client overhead affects the results. Use the relea
 self-comparison and sample ranges to gauge run-to-run spread when interpreting
 differences between runs.
 
+## Directory listings only
+
+Use `--listings-only` to skip static file setup and downloads. This runs
+`directory-json` unchanged and adds `directory-512`, a JSON listing of 512
+files with distinct modification times and names that include spaces and
+Unicode. The default timed counts are 600 and 100 respectively. Both servers
+must match the expected JSON byte for byte, including entry order and timestamps.
+
+For a sustained run of 2,000 requests per listing per sample, run this from
+`tests/benchmark` after the setup above.
+
+```sh
+blood run --release -- /path/to/candidate /path/to/release/http-server \
+  --listings-only --requests 2000
+```
+
 ## Concurrent clients and Linux server metrics
 
 To compare eight persistent clients on Linux, run this from `tests/benchmark`
