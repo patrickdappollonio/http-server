@@ -686,6 +686,21 @@ func TestReloadSaysHowManyRedirectionsAreInUse(t *testing.T) {
 	reload(none)
 }
 
+func TestReloadDoesNotAnnounceGzipAgain(t *testing.T) {
+	const line = "Gzip enabled for all requests\n"
+
+	s := reloadStart(t, loggingBuild(t), map[string]string{".http-server.yaml": "gzip: true\n"}, nil)
+	settingsExpectContains(t, s.log.String(), line)
+
+	settingsExpectAbsent(t, s.reload(t, reloadApplied), line)
+
+	s.write(t, ".http-server.yaml", "gzip: true\ntitel: Second title\n")
+	settingsExpectAbsent(t, s.reload(t, reloadRejected), line)
+
+	s.write(t, ".http-server.yaml", "gzip: false\n")
+	settingsExpectAbsent(t, s.reload(t, reloadApplied), line)
+}
+
 func TestReloadDoesNotApplyAChangedPort(t *testing.T) {
 	first, second := loggingFreePort(t), loggingFreePort(t)
 	s := reloadStart(t, loggingBuild(t), map[string]string{
