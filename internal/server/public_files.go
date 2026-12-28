@@ -273,7 +273,7 @@ func (s *Server) openPublic(name string) (*os.File, error) {
 // openFileIn opens the file called base in folder, unless it is a link.
 func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
 	return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
-		return folder.OpenFile(name, openWithoutWaiting, 0)
+		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	}, base)
 }
 
@@ -286,6 +286,28 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 // openWithoutWaiting opens a file for reading, and a named pipe without waiting
 // for a writer.
 const openWithoutWaiting = os.O_RDONLY | syscall.O_NONBLOCK
+
+// openUnleased calls open with openWithoutWaiting. If another program holds a
+// lease on the file, it waits until that program gives the lease up, which
+// Linux makes it do within the time set for the system.
+func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
+	f, busy := open(openWithoutWaiting)
+	if runtime.GOOS != "linux" || !errors.Is(busy, syscall.EAGAIN) {
+		return f, busy //nolint:wrapcheck // the error already names the path
+	}
+
+	// Opened only to refer to it, a named pipe waits for nobody either.
+	held, err := open(oPath)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	defer held.Close()
+
+	if info, err := held.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, busy //nolint:wrapcheck // the error already names the path
+	}
+	return os.OpenFile("/proc/self/fd/"+strconv.FormatUint(uint64(held.Fd()), 10), os.O_RDONLY, 0) //nolint:wrapcheck // the error already names the path
+}
 
 // openChecked opens the file that stat and open find at location, if
 // checkPublicFile allows it.
@@ -544,7 +566,7 @@ func (s *Server) openNotFoundPage() (*os.File, error) {
 			return useInside(served, location, s.openFileIn)
 		}
 		return s.openChecked(os.Lstat, func(name string) (*os.File, error) {
-			return os.OpenFile(name, openWithoutWaiting, 0)
+			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
 		}, location)
 	})
 }
@@ -730,7 +752,7 @@ func mountOf(location string) (string, string, error) {
 	}
 	defer f.Close()
 
-	descriptor := strconv.Itoa(int(f.Fd()))
+	descriptor := strconv.FormatUint(uint64(f.Fd()), 10)
 	opened, err := os.Readlink("/proc/self/fd/" + descriptor)
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
