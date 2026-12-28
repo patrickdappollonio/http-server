@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -145,6 +146,74 @@ func TestExchangingAFolderForALinkServesNothingHidden(t *testing.T) {
 					t.Errorf("GET %s = %d %q, want %q or an error", tt.target, status, body, tt.want)
 				}
 			})
+		})
+	}
+}
+
+// openPipes returns the named pipes below folder that this process has open.
+func openPipes(t *testing.T, folder string) []string {
+	t.Helper()
+
+	const descriptors = "/proc/self/fd"
+	entries, err := os.ReadDir(descriptors)
+	if err != nil {
+		t.Skipf("the open files of a process can't be listed: %v", err)
+	}
+
+	var pipes []string
+	for _, entry := range entries {
+		location := filepath.Join(descriptors, entry.Name())
+		info, err := os.Stat(location)
+		if err != nil || info.Mode().Type() != os.ModeNamedPipe {
+			continue
+		}
+		if name, err := os.Readlink(location); err == nil && strings.HasPrefix(name, folder) {
+			pipes = append(pipes, name)
+		}
+	}
+	return pipes
+}
+
+func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    string
+		exchanged string
+	}{
+		{name: "a file", target: "/d/page.txt", exchanged: "site/d/page.txt"},
+		{name: "the folder of a file", target: "/d/page.txt", exchanged: "site/d"},
+		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "site/d"},
+		{name: "the served folder", target: "/d/page.txt", exchanged: "site"},
+		{name: "the custom 404 page", target: "/missing", exchanged: "404.html"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			writeFiles(t, parent, map[string]string{"site/d/page.txt": "public", "404.html": "custom page"})
+			addr := startSite(t, &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "404.html")})
+
+			pipe(t, parent, "pipe")
+			names := []string{filepath.Join(parent, tt.exchanged), filepath.Join(parent, "pipe")}
+			stop := keepExchanging(t, names[0], names[1])
+
+			// The site can't stop while a request waits for a writer.
+			t.Cleanup(func() {
+				stop()
+				for _, name := range names {
+					if info, err := os.Lstat(name); err != nil || info.Mode().Type() != os.ModeNamedPipe {
+						continue
+					}
+					if w, err := os.OpenFile(name, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+						w.Close()
+					}
+				}
+			})
+
+			visitFor(t, 2*time.Second, addr, tt.target, func(int, string) {})
+			if pipes := openPipes(t, parent); len(pipes) > 0 {
+				t.Errorf("GET %s left the pipes %q open", tt.target, pipes)
+			}
 		})
 	}
 }
