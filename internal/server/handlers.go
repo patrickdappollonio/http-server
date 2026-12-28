@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
@@ -410,11 +412,34 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		contentType = local
 	}
 
-	var data [512]byte
-	n, err := f.Read(data[:])
-	if err != nil && !errors.Is(err, io.EOF) {
+	tagged := s.hasETag(statusCode, fi.Size())
+	data := make([]byte, sniffSize)
+
+	// Several ranges are read by a goroutine that can outlive this call, so
+	// those never come from a shared buffer.
+	inMemory := tagged && fi.Size() <= smallFile && !strings.Contains(r.Header.Get("Range"), ",")
+	if inMemory {
+		buf := fileBuffers.Get().(*[smallFile]byte)
+		defer fileBuffers.Put(buf)
+		data = buf[:fi.Size()]
+	}
+
+	n, err := io.ReadFull(f, data)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		s.serveReadError(err, location, w, r)
 		return
+	}
+
+	var (
+		content io.ReadSeeker = f
+		etag    string
+	)
+	if inMemory {
+		content = bytes.NewReader(data[:n])
+		etag = middlewares.EtagOf(data[:n])
+		n = min(n, sniffSize)
+	} else if tagged {
+		content, etag = fingerprint(f, fi)
 	}
 
 	// Only detect content type if we have content to examine
@@ -453,21 +478,21 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	}
 
 	// Reset file position to beginning after reading first bytes for content detection
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	if _, err := content.Seek(0, io.SeekStart); err != nil {
 		s.serveReadError(err, location, w, r)
 		return
+	}
+
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 
 	// Check if the caller changed the status code, if not, simply call
 	// the appropriate handler/
 	if statusCode == 0 {
-		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), f)
+		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), content)
 		return
 	}
-
-	// The ETag middleware reads this header after the file is sent, and answers
-	// a match with an empty 304 if the status code is in the 200 range.
-	r.Header.Del("If-None-Match")
 
 	w.Header().Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
@@ -475,8 +500,48 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 	w.WriteHeader(statusCode)
 
 	if r.Method != http.MethodHead {
-		io.CopyN(w, f, fi.Size())
+		io.CopyN(w, content, fi.Size())
 	}
+}
+
+const (
+	// sniffSize is how much of a file its type is told from.
+	sniffSize = 512
+
+	// smallFile is the size up to which a file with an ETag is read once, and
+	// sent from memory.
+	smallFile = 128 << 10
+)
+
+// fileBuffers is the memory that every request shares to calculate ETags.
+var fileBuffers = sync.Pool{New: func() any { return new([smallFile]byte) }}
+
+// hasETag reports whether a file of that size, sent with that status code or
+// as an ordinary answer if it is 0, gets an ETag.
+func (s *Server) hasETag(statusCode int, size int64) bool {
+	successful := statusCode == 0 || statusCode >= 200 && statusCode < 300
+	return !s.ETagDisabled && successful && size > 0 && size <= s.etagMaxSizeBytes
+}
+
+// fingerprint returns the ETag of f and the content it stands for, which leaves
+// out anything added to f since info. If f changed in the meantime, or can't be
+// read to its end, it returns f itself and no ETag.
+func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
+	buf := fileBuffers.Get().(*[smallFile]byte)
+	defer fileBuffers.Put(buf)
+
+	content := io.NewSectionReader(f, 0, info.Size())
+	hasher := sha1.New()
+	if n, err := io.CopyBuffer(hasher, content, buf[:]); err != nil || n != info.Size() {
+		return f, ""
+	}
+
+	now, err := f.Stat()
+	if err != nil || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+		return f, ""
+	}
+
+	return content, middlewares.FormatEtag(hasher.Sum(nil))
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK

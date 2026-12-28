@@ -4,16 +4,26 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"fmt"
-	"hash"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 )
 
-// Etag returns a middleware that generates an ETag for responses
-// with a body size less than or equal to maxBodySize. If 'enabled' is false,
-// it simply returns the next handler without wrapping it.
+// EtagOf returns the ETag of content.
+func EtagOf(content []byte) string {
+	sum := sha1.Sum(content)
+	return FormatEtag(sum[:])
+}
+
+// FormatEtag returns the ETag of the content whose SHA-1 hash is sum.
+func FormatEtag(sum []byte) string {
+	return fmt.Sprintf(`"%x"`, sum)
+}
+
+// Etag returns a middleware that holds generated pages of up to maxBodySize in
+// memory to give them an ETag. Answers that come with an ETag or a length pass
+// straight through, and so does everything if enabled is false.
 func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 	if !enabled {
 		// Middleware is disabled; return the next handler as-is.
@@ -23,70 +33,58 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 	}
 
 	bufferPool := sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return new(bytes.Buffer)
-		},
-	}
-
-	hashPool := sync.Pool{
-		New: func() interface{} {
-			return sha1.New()
 		},
 	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Get a buffer and hasher from the pools.
-			buf := bufferPool.Get().(*bytes.Buffer)
-			buf.Reset()
-			defer bufferPool.Put(buf)
-
-			hasher := hashPool.Get().(hash.Hash)
-			hasher.Reset()
-			defer hashPool.Put(hasher)
-
 			// Wrap the ResponseWriter.
 			rw := &etagResponseWriter{
 				ResponseWriter: w,
-				buf:            buf,
-				hasher:         hasher,
+				buffers:        &bufferPool,
 				maxSize:        maxBodySize,
-				headers:        w.Header(),
-				statusCode:     0, // Indicates no status code has been set yet
 			}
+			defer rw.release()
 
 			next.ServeHTTP(rw, r)
 
-			// If headers have not been written yet, proceed
-			if !rw.headerWritten {
-				// Ensure the status code is set
-				if rw.statusCode == 0 {
-					rw.statusCode = http.StatusOK
-				}
-
-				// Only proceed if the response was fully buffered and status code is in the 200 range.
-				if rw.size > 0 && rw.size <= rw.maxSize && rw.err == nil && rw.statusCode >= 200 && rw.statusCode < 300 {
-					// Compute the ETag.
-					etag := fmt.Sprintf("\"%x\"", hasher.Sum(nil))
-					// Set the ETag header.
-					rw.headers.Set("ETag", etag)
-
-					// Check If-None-Match header.
-					if matchesEtag(r.Header.Get("If-None-Match"), etag) {
-						// Return 304 Not Modified.
-						rw.statusCode = http.StatusNotModified
-						rw.headers.Del("Content-Type")
-						rw.headers.Del("Content-Length")
-						rw.writeHeader()
-						return
-					}
-				}
-
-				// Write headers and buffered response.
-				rw.writeHeader()
-				_, _ = io.Copy(w, buf)
-			}
 			// For responses where headers have already been written, we do not alter the response.
+			if rw.headerWritten {
+				return
+			}
+
+			// Ensure the status code is set
+			if rw.statusCode == 0 {
+				rw.statusCode = http.StatusOK
+			}
+
+			// Without a buffer, the answer has no body
+			if rw.buf == nil {
+				rw.writeHeader()
+				return
+			}
+
+			// Only proceed if the status code is in the 200 range.
+			if rw.isSuccessful() && rw.buf.Len() > 0 {
+				// Set the ETag header.
+				etag := EtagOf(rw.buf.Bytes())
+				rw.Header().Set("ETag", etag)
+
+				// Check If-None-Match header.
+				if matchesEtag(r.Header.Get("If-None-Match"), etag) {
+					// Return 304 Not Modified.
+					rw.statusCode = http.StatusNotModified
+					rw.Header().Del("Content-Type")
+					rw.writeHeader()
+					return
+				}
+			}
+
+			// Write headers and buffered response.
+			rw.writeHeader()
+			_, _ = io.Copy(w, rw.buf)
 		})
 	}
 }
@@ -103,81 +101,78 @@ func matchesEtag(known, etag string) bool {
 	return false
 }
 
-// etagResponseWriter wraps http.ResponseWriter to compute the SHA1 hash
-// of the response body up to a maximum size.
+// etagResponseWriter wraps http.ResponseWriter to keep the body of a generated
+// page up to a maximum size.
 type etagResponseWriter struct {
 	http.ResponseWriter
-	buf           *bytes.Buffer
-	hasher        hash.Hash
-	size          int64
+	buffers       *sync.Pool
+	buf           *bytes.Buffer // nil until there is something to keep
 	maxSize       int64
-	statusCode    int
-	headers       http.Header
+	statusCode    int // 0 until a status code has been set
 	headerWritten bool
-	err           error
+}
+
+func (w *etagResponseWriter) isSuccessful() bool {
+	return w.statusCode >= 200 && w.statusCode < 300
+}
+
+// release gives the buffer back to the other requests.
+func (w *etagResponseWriter) release() {
+	if w.buf != nil {
+		w.buffers.Put(w.buf)
+		w.buf = nil
+	}
 }
 
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *etagResponseWriter) WriteHeader(statusCode int) {
-	if !w.headerWritten {
-		w.statusCode = statusCode
+	if w.headerWritten {
+		return
+	}
+	w.statusCode = statusCode
+
+	// Answers that are not kept go out as they come
+	h := w.Header()
+	if w.buf == nil && (!w.isSuccessful() || h.Get("ETag") != "" || h.Get("Content-Length") != "") {
+		w.writeHeader()
 	}
 }
 
 // writeHeader writes the headers to the underlying ResponseWriter.
 func (w *etagResponseWriter) writeHeader() {
-	if !w.headerWritten {
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		w.headerWritten = true
-	}
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	w.headerWritten = true
 }
 
 // Write implements the http.ResponseWriter interface.
 func (w *etagResponseWriter) Write(p []byte) (int, error) {
-	if w.err != nil {
-		return 0, w.err
+	if w.statusCode == 0 {
+		w.WriteHeader(http.StatusOK)
 	}
 
-	n := len(p)
-	w.size += int64(n)
-
-	if w.size <= w.maxSize && !w.headerWritten {
-		// Buffer the data.
-		_, err := w.buf.Write(p)
-		if err != nil {
-			w.err = err
-			return 0, fmt.Errorf("failed to buffer response: %w", err)
-		}
-		// Update the hash.
-		_, err = w.hasher.Write(p)
-		if err != nil {
-			w.err = err
-			return 0, fmt.Errorf("failed to hash response: %w", err)
-		}
-		return n, nil
-	}
-
-	// If headers have not been written yet, write them now.
 	if !w.headerWritten {
-		if w.statusCode == 0 {
-			w.statusCode = http.StatusOK
-		}
-		w.writeHeader()
-		// Write any buffered data.
-		if w.buf.Len() > 0 {
-			_, err := w.ResponseWriter.Write(w.buf.Bytes())
-			if err != nil {
-				w.err = err
-				return 0, fmt.Errorf("failed to write buffered response: %w", err)
-			}
+		if w.buf == nil {
+			w.buf = w.buffers.Get().(*bytes.Buffer)
 			w.buf.Reset()
 		}
+
+		if int64(w.buf.Len()+len(p)) <= w.maxSize {
+			return w.buf.Write(p)
+		}
+
+		// The page is too large to keep: send what there is of it
+		w.writeHeader()
+		_, err := w.ResponseWriter.Write(w.buf.Bytes())
+		w.release()
+		if err != nil {
+			return 0, fmt.Errorf("failed to write buffered response: %w", err)
+		}
 	}
+
 	// Write the current data directly.
 	n, err := w.ResponseWriter.Write(p)
 	if err != nil {
-		w.err = err
-		return 0, fmt.Errorf("failed to write response: %w", err)
+		return n, fmt.Errorf("failed to write response: %w", err)
 	}
 
 	return n, nil
