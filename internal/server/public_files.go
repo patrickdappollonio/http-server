@@ -77,7 +77,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", err
 	}
 
-	location, err := evalLinks(filepath.Join(root, name))
+	location, err := evalLinksFrom(root, name)
 	if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
@@ -471,13 +471,38 @@ func isLink(info os.FileInfo) bool {
 	return info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0
 }
 
+// readsAsElsewhere returns true if link, in folder, leads to something else
+// than its text does. Links of /proc into another container do: their text is a
+// path there. They have no size, unlike most links.
+func readsAsElsewhere(folder, link string, info os.FileInfo, text string) bool {
+	if runtime.GOOS != "linux" || info.Size() == int64(len(text)) {
+		return false
+	}
+
+	if !filepath.IsAbs(text) {
+		text = folder + string(filepath.Separator) + text
+	}
+	linked, err := os.Stat(link)
+	if err != nil {
+		return false
+	}
+	read, err := os.Stat(text)
+	return err != nil || !os.SameFile(linked, read)
+}
+
 // evalLinks resolves every link in an absolute path. Unlike
 // filepath.EvalSymlinks, it also follows Windows directory junctions.
 func evalLinks(location string) (string, error) {
-	separator := string(filepath.Separator)
 	volume := filepath.VolumeName(location)
-	resolved := volume + separator
-	pending := strings.Split(location[len(volume):], separator)
+	return evalLinksFrom(volume+string(filepath.Separator), location[len(volume):])
+}
+
+// evalLinksFrom is evalLinks for name inside folder, a path free of links.
+func evalLinksFrom(folder, name string) (string, error) {
+	separator := string(filepath.Separator)
+	location := filepath.Join(folder, name)
+	resolved := folder
+	pending := strings.Split(name, separator)
 
 	for links, segments := 0, 0; len(pending) > 0; {
 		segment := pending[0]
@@ -522,6 +547,11 @@ func evalLinks(location string) (string, error) {
 		links++
 		if links > maxLinks {
 			return "", fmt.Errorf("unable to resolve %q: %w", location, errLoop)
+		}
+
+		if readsAsElsewhere(resolved, next, info, target) {
+			resolved = next
+			continue
 		}
 
 		target = filepath.FromSlash(target)
