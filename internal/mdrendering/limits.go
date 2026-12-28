@@ -31,6 +31,10 @@ const (
 	// The parser sorts the footnotes that have a reference, with no way to stop
 	// it, and the time that takes grows with the square of their number.
 	maxFootnoteReferences = 10_000
+
+	// The parser compares every escaped pipe in the code of a table with all
+	// the others, with no way to stop it.
+	maxEscapedPipes = 2_000
 )
 
 // ErrOverLimit is returned for Markdown that takes too much to turn into a page.
@@ -103,6 +107,7 @@ type meter struct {
 	line     int         // the last one counted
 	limits   Limits
 	left     Limits
+	escapes  int // escaped pipes in all tables
 	deadline time.Time
 }
 
@@ -141,8 +146,8 @@ func (m *meter) OpenedBlocks() []parser.Block {
 	if len(blocks) > 0 {
 		// A table is a paragraph until its last line
 		last, ok := blocks[len(blocks)-1].Node.(*ast.Paragraph)
-		if ok && last.Lines().Len() > maxParagraphLines {
-			panic(overLimit(fmt.Sprintf("it has a paragraph or table of more than %d lines", maxParagraphLines)))
+		if ok && last.Lines().Len() == maxParagraphLines+1 && !m.startsTable(last.Lines()) {
+			panic(overLimit(fmt.Sprintf("it has a paragraph of more than %d lines", maxParagraphLines)))
 		}
 	}
 
@@ -212,30 +217,52 @@ func (m *meter) SetOpenedBlocks(blocks []parser.Block) {
 // beforeTables is a priority ahead of the one that turns paragraphs into tables.
 const beforeTables = 199
 
+// tableAt returns the table that begins with line i, its line of dashes, and
+// the line of names before it. It returns nil if they begin none.
+func tableAt(lines *text.Segments, i int, reader text.Reader) *extensionast.Table {
+	start := ast.NewParagraph()
+	start.Lines().Append(lines.At(i - 1))
+	start.Lines().Append(lines.At(i))
+
+	parent := ast.NewDocument()
+	parent.AppendChild(parent, start)
+	extension.NewTableParagraphTransformer().Transform(start, reader, parser.NewContext())
+
+	table, _ := parent.FirstChild().(*extensionast.Table)
+	return table
+}
+
+// startsTable returns true if the first of lines becomes the title of a table.
+// The parser first takes link definitions out, which begin with a bracket.
+func (m *meter) startsTable(lines *text.Segments) bool {
+	first := lines.At(0)
+	title := bytes.TrimLeft(first.Value(m.reader.Source()), " \t")
+	return !bytes.HasPrefix(title, []byte("[")) && tableAt(lines, 1, m.reader) != nil
+}
+
 // Transform implements parser.ParagraphTransformer. It counts the cells that
 // paragraph would have as a table: a short line makes a whole row of them.
 func (m *meter) Transform(paragraph *ast.Paragraph, reader text.Reader, _ parser.Context) {
 	lines := paragraph.Lines()
 
 	for i := 1; i < lines.Len(); i++ {
-		// A table begins with a line of names and one of dashes
-		start := ast.NewParagraph()
-		start.Lines().Append(lines.At(i - 1))
-		start.Lines().Append(lines.At(i))
-
-		parent := ast.NewDocument()
-		parent.AppendChild(parent, start)
-		extension.NewTableParagraphTransformer().Transform(start, reader, parser.NewContext())
-
-		table, ok := parent.FirstChild().(*extensionast.Table)
-		if !ok {
+		table := tableAt(lines, i, reader)
+		if table == nil {
 			continue
 		}
 
-		rows := lines.Len() - i
-		m.left.cells -= int64(len(table.Alignments)) * int64(rows)
+		rows := lines.Sliced(i-1, lines.Len())
+
+		m.left.cells -= int64(len(table.Alignments)) * int64(len(rows)-1)
 		if m.left.cells < 0 {
 			panic(overLimit(fmt.Sprintf("it has more than %d table cells", m.limits.cells)))
+		}
+
+		for _, row := range rows {
+			m.escapes += bytes.Count(row.Value(reader.Source()), []byte(`\|`))
+		}
+		if m.escapes > maxEscapedPipes {
+			panic(overLimit(fmt.Sprintf("it has more than %d escaped pipes in tables", maxEscapedPipes)))
 		}
 
 		return
