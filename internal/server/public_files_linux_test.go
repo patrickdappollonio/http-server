@@ -1928,11 +1928,12 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 	openDir := openGone(func(name string) error { return os.Mkdir(name, 0o755) })
 
 	tests := []struct {
-		name     string
-		path     string
-		replaced string
-		open     func() (*os.File, error)
-		target   string
+		name         string
+		path         string
+		repointLater bool
+		replaced     string
+		open         func() (*os.File, error)
+		target       string
 	}{
 		{name: "the custom 404 page, as a link to a pipe", replaced: "errors/404.html", open: openPipe, target: "/missing"},
 		{name: "the custom 404 page, as a link to a file", replaced: "errors/404.html", open: openFile, target: "/missing"},
@@ -1940,13 +1941,23 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 		{name: "a file, as a link to a file", replaced: "page.txt", open: openFile, target: "/page.txt"},
 		{name: "a folder, as a link to a folder", replaced: "docs", open: openDir, target: "/docs/page.txt"},
 		{name: "a link in the served folder that --path names, as a link to a folder", path: "html", replaced: "html", open: openDir, target: "/page.txt"},
+		{name: "a link that --path names, re-pointed after startup to a link in the served folder", repointLater: true, replaced: "html", open: openDir, target: "/page.txt"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			served := newSite(t, map[string]string{"errors/404.html": "custom page", "page.txt": "page", "docs/page.txt": "page"})
 			link(t, ".", served, "html")
-			addr := startSite(t, &Server{Path: filepath.Join(served, tt.path), CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
+			servedPath := filepath.Join(served, tt.path)
+			if tt.repointLater {
+				parent := filepath.Dir(served)
+				link(t, served, parent, "current")
+				servedPath = filepath.Join(parent, "current")
+			}
+			addr := startSite(t, &Server{Path: servedPath, CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
+			if tt.repointLater {
+				relink(t, filepath.Join(served, "html"), filepath.Dir(served), "current")
+			}
 
 			other := exec.CommandContext(t.Context(), "sleep", "60")
 			for range links {
@@ -1984,6 +1995,137 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 				t.Errorf("GET %s with %d links, one after the other, left the server with %d open files after %d before, want no file per link", tt.target, links, after, before)
 			}
 		})
+	}
+
+	t.Run("a link that --path names, re-pointed across separate processes", func(t *testing.T) {
+		const procs = 20
+		served := newSite(t, map[string]string{"page.txt": "page"})
+		parent := filepath.Dir(served)
+		link(t, served, parent, "current")
+		addr := startSite(t, &Server{Path: filepath.Join(parent, "current")})
+
+		var pids []int
+		for range procs {
+			dir := t.TempDir()
+			writeFiles(t, dir, map[string]string{"page.txt": "other"})
+			pid, _ := waiting(t, dir)
+			pids = append(pids, pid)
+		}
+
+		before := openFiles(t)
+		for _, pid := range pids {
+			relink(t, fmt.Sprintf("/proc/%d/cwd", pid), parent, "current")
+			wantBody(t, addr, "/page.txt", "other")
+		}
+
+		after := openFiles(t)
+		for waited := time.Now(); after > before+procs/4 && time.Since(waited) < 2*time.Second; after = openFiles(t) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if after > before+procs/4 {
+			t.Errorf("GET /page.txt across %d processes left the server with %d open files after %d before, want no file per process", procs, after, before)
+		}
+	})
+
+	t.Run("reloads with the custom 404 page re-pointed each time", func(t *testing.T) {
+		served := newSite(t, map[string]string{"page.txt": "page"})
+		parent := filepath.Dir(served)
+		writeFiles(t, parent, map[string]string{"fallback.html": "custom page"})
+		page := filepath.Join(parent, "404.html")
+		link(t, "fallback.html", parent, "404.html")
+
+		other := exec.CommandContext(t.Context(), "sleep", "60")
+		for range links {
+			opened, err := openFile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+			other.ExtraFiles = append(other.ExtraFiles, opened)
+		}
+		if err := other.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			other.Process.Kill()
+			other.Wait()
+		})
+
+		s := &Server{Path: served, CustomNotFoundPage: page, Port: 5000, ETagMaxSize: "5M", LogOutput: io.Discard}
+		before := openFiles(t)
+		for number := range links {
+			relink(t, fmt.Sprintf("/proc/%d/fd/%d", other.Process.Pid, 3+number), parent, "404.html")
+			_ = s.Validate()
+		}
+
+		after := openFiles(t)
+		if after > before+links/4 {
+			t.Errorf("Validate() with %d re-pointed custom 404 links left the server with %d open files after %d before, want no file per reload", links, after, before)
+		}
+	})
+}
+
+// When the served folder has a second path by a bind mount and --path goes
+// through a link there, re-pointing that link must not grow the server's open files.
+func TestLinksInAMountedServedFolderLeaveNothingOpen(t *testing.T) {
+	if !inOwnMounts(t) {
+		return
+	}
+
+	const links = 40
+	openFiles := func(t *testing.T) int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Skipf("the open files of a process can't be listed: %v", err)
+		}
+		return len(entries)
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	other := filepath.Join(parent, "mounted")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mountAt(t, other, "--bind", served)
+	link(t, served, served, "html")
+	addr := startSite(t, &Server{Path: filepath.Join(other, "html")})
+
+	proc := exec.CommandContext(t.Context(), "sleep", "60")
+	for range links {
+		gone := filepath.Join(t.TempDir(), "gone")
+		if err := os.Mkdir(gone, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := os.Open(gone)
+		os.Remove(gone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		proc.ExtraFiles = append(proc.ExtraFiles, opened)
+	}
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		proc.Process.Kill()
+		proc.Wait()
+	})
+
+	before := openFiles(t)
+	for number := range links {
+		relink(t, fmt.Sprintf("/proc/%d/fd/%d", proc.Process.Pid, 3+number), served, "html")
+		wantNotFound(t, addr, "/page.txt")
+	}
+
+	after := openFiles(t)
+	for waited := time.Now(); after > before+links/4 && time.Since(waited) < 2*time.Second; after = openFiles(t) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after > before+links/4 {
+		t.Errorf("GET /page.txt with %d links through a mount left the server with %d open files after %d before, want no file per link", links, after, before)
 	}
 }
 
