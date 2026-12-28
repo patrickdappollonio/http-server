@@ -510,6 +510,7 @@ func settingsWordJourneys(t *testing.T, bin string) {
 		{"the help flag", []string{"--help"}, []string{
 			"Usage:", "--path",
 			`require JWT tokens to carry the claims "exp" and "iat", and check them and "nbf", if present, against the current time`,
+			`maximum size of a markdown file to render, where bigger size = more memory and processor usage: larger or too complex files are served as plain text (default "128K")`,
 		}},
 		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
 		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
@@ -1069,6 +1070,7 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"gzip", "true key hunter2-fake", "GZIP", "true or false"},
 		{"custom-404-code", "404 key hunter2-fake", "CUSTOM_404_CODE", "whole number"},
 		{"etag-max-size", "5M key hunter2-fake", "ETAG_MAX_SIZE", "B, K, M or G"},
+		{"markdown-max-size", "128K key hunter2-fake", "MARKDOWN_MAX_SIZE", "B, K, M or G"},
 		{"force-download-extensions", "jpg\" key hunter2-fake", "FORCE_DOWNLOAD_EXTENSIONS", "commas"},
 		{"path", "site key hunter2-fake", "FILE_SERVER_PATH", "not a directory"},
 		{"pathprefix", "/site/ key hunter2-fake", "PATHPREFIX", "forward slash"},

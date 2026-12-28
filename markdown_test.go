@@ -58,6 +58,85 @@ func TestMarkdownHTMLNeedsItsSetting(t *testing.T) {
 	}
 }
 
+func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
+	bin := settingsBuild(t)
+
+	sized := func(size int) string { return "*a*" + strings.Repeat("\n", size-3) }
+	cells := func(count int) string { return "a|b\n-|-\n" + strings.Repeat("|\n", count/2-1) }
+	drawn := func(megabytes int) string {
+		// Each link is drawn as a little over 5,000 bytes
+		return "[a]: " + strings.Repeat("&", 1000) + "\n\n" + strings.Repeat("[a]", megabytes*200)
+	}
+
+	oneK := map[string]bool{sized(1024): true, sized(1025): false}
+
+	tests := []struct {
+		name  string
+		file  string
+		env   []string
+		args  []string
+		pages map[string]bool // whether each content is rendered
+	}{
+		{name: "nothing set", pages: map[string]bool{sized(1025): true, sized(128 << 10): true, sized(128<<10 + 1): false}},
+		{name: "the flag", args: []string{"--markdown-max-size", "1K"}, pages: oneK},
+		{name: "the environment", env: []string{"MARKDOWN_MAX_SIZE=1K"}, pages: oneK},
+		{name: "the prefixed environment", env: []string{"FILE_SERVER_MARKDOWN_MAX_SIZE=1024B"}, pages: oneK},
+		{name: "the settings file", file: "markdown-max-size: 1K\n", pages: oneK},
+		{name: "a number in the settings file", file: "markdown-max-size: 1024\n", pages: oneK},
+		{
+			name: "twice the default", args: []string{"--markdown-max-size", "256K"},
+			pages: map[string]bool{
+				sized(256 << 10): true, sized(256<<10 + 1): false,
+				cells(200_000): true, cells(200_002): false,
+				drawn(14): true, drawn(18): false,
+				strings.Repeat("> ", 40) + "a": true, strings.Repeat("> ", 41) + "a": false,
+			},
+		},
+		{
+			name: "half the default", args: []string{"--markdown-max-size", "64K"},
+			pages: map[string]bool{
+				cells(50_000): true, cells(50_002): false,
+				drawn(3): true, drawn(5): false,
+				strings.Repeat("> ", 40) + "a": true, strings.Repeat("> ", 41) + "a": false,
+			},
+		},
+		{
+			name: "the largest size", args: []string{"--markdown-max-size", "9223372036854775807"},
+			pages: map[string]bool{sized(1 << 20): true, cells(300_000): true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := settingsRun{
+				Files: map[string]string{".http-server.yaml": "render-all-markdown: true\n" + tt.file},
+				Env:   tt.env,
+				Args:  tt.args,
+			}
+			targets := map[string]string{}
+			for content := range tt.pages {
+				name := fmt.Sprintf("%d.md", len(targets))
+				run.Files[name] = content
+				targets["/"+name] = content
+			}
+
+			s := run.start(t, bin)
+			s.serving(t)
+
+			for target, content := range targets {
+				got := s.get(t, target, "", "", "")
+				rendered := strings.Contains(got.Body, `class="markdown-body"`)
+				if want := tt.pages[content]; got.Status != http.StatusOK || rendered != want {
+					t.Errorf("GET a file of %d bytes that starts with %.20q = %d, rendered %v, want 200, rendered %v", len(content), content, got.Status, rendered, want)
+				}
+				if !rendered && got.Body != content {
+					t.Errorf("GET a file of %d bytes that starts with %.20q = %d other bytes, want its text", len(content), content, len(got.Body))
+				}
+			}
+		})
+	}
+}
+
 func TestStartupSaysWhenMarkdownRenders(t *testing.T) {
 	bin := settingsBuild(t)
 
