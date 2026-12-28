@@ -38,11 +38,13 @@ type Server struct {
 	ETagDisabled        bool   `flagName:"disable-etag" sensitive:"true"`
 	ETagMaxSize         string `flagName:"etag-max-size" sensitive:"true"`
 	etagMaxSizeBytes    int64
-	GzipEnabled         bool `flagName:"gzip" sensitive:"true"`
-	DisableCacheBuster  bool `flagName:"disable-cache-buster" sensitive:"true"`
-	DisableMarkdown     bool `flagName:"disable-markdown" sensitive:"true"`
-	MarkdownBeforeDir   bool `flagName:"markdown-before-dir" sensitive:"true"`
-	MarkdownAllowHTML   bool `flagName:"markdown-allow-html" sensitive:"true"`
+	GzipEnabled         bool   `flagName:"gzip" sensitive:"true"`
+	DisableCacheBuster  bool   `flagName:"disable-cache-buster" sensitive:"true"`
+	DisableMarkdown     bool   `flagName:"disable-markdown" sensitive:"true"`
+	MarkdownBeforeDir   bool   `flagName:"markdown-before-dir" sensitive:"true"`
+	MarkdownAllowHTML   bool   `flagName:"markdown-allow-html" sensitive:"true"`
+	MarkdownMaxSize     string `flagName:"markdown-max-size" sensitive:"true"`
+	markdownMaxBytes    int64
 	HideFilesInMarkdown bool `flagName:"hide-files-in-markdown" sensitive:"true"`
 	FullMarkdownRender  bool `flagName:"render-all-markdown" sensitive:"true"`
 

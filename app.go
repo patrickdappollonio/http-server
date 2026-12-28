@@ -141,6 +141,7 @@ func run() error {
 	flags.BoolVar(&srv.DisableMarkdown, "disable-markdown", false, "disable the markdown rendering feature")
 	flags.BoolVar(&srv.MarkdownBeforeDir, "markdown-before-dir", false, "render markdown content before the directory listing")
 	flags.BoolVar(&srv.MarkdownAllowHTML, "markdown-allow-html", false, "keep raw HTML and script links in rendered markdown: use only if everyone who can write markdown files there is trusted")
+	flags.StringVar(&srv.MarkdownMaxSize, "markdown-max-size", server.DefaultMarkdownMaxSize, "maximum size of a markdown file to render, where bigger size = more memory and processor usage: larger or too complex files are served as plain text")
 	flags.StringVar(&srv.JWTSigningKey, "jwt-key", "", "signing key for JWT authentication")
 	flags.BoolVar(&srv.ValidateTimedJWT, "ensure-unexpired-jwt", false, "require JWT tokens to carry the claims \"exp\" and \"iat\", and check them and \"nbf\", if present, against the current time")
 	flags.StringVar(&srv.BannerMarkdown, "banner", "", "markdown text to be rendered at the top of the directory listing page")
@@ -430,7 +431,12 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
-	if size := flags.Lookup(etagSizeSetting); size != nil {
+	for _, name := range []string{etagSizeSetting, markdownSizeSetting} {
+		size := flags.Lookup(name)
+		if size == nil {
+			continue
+		}
+
 		if _, err := common.ParseSize(size.Value.String()); err != nil {
 			problems = append(problems, unusableValue(size, size.Value.String(), err.Error()))
 		}
@@ -799,12 +805,13 @@ func settingEnvNames(f *pflag.Flag) []string {
 }
 
 const (
-	pathSetting       = "path"
-	usernameSetting   = "username"
-	passwordSetting   = "password"
-	jwtKeySetting     = "jwt-key"
-	tokenDatesSetting = "ensure-unexpired-jwt"
-	etagSizeSetting   = "etag-max-size"
+	pathSetting         = "path"
+	usernameSetting     = "username"
+	passwordSetting     = "password"
+	jwtKeySetting       = "jwt-key"
+	tokenDatesSetting   = "ensure-unexpired-jwt"
+	etagSizeSetting     = "etag-max-size"
+	markdownSizeSetting = "markdown-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment

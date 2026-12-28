@@ -23,13 +23,14 @@ import (
 // in the directory listing page.
 var allowedIndexFiles = []string{"README.md", "README.markdown", "readme.md", "readme.markdown", "index.md", "index.markdown"}
 
-// markdownMaxBytes is the size of the largest markdown file that is rendered.
-const markdownMaxBytes = 128 << 10
+// DefaultMarkdownMaxSize is the size of the largest markdown file that is
+// rendered when the server is not given one.
+const DefaultMarkdownMaxSize = "128K"
 
 // renderMarkdownFile renders an open markdown file. It fails with
 // mdrendering.ErrOverLimit for one that takes too much to render.
 func (s *Server) renderMarkdownFile(f *os.File, v *bytes.Buffer) error {
-	limits := mdrendering.LimitsFor(markdownMaxBytes)
+	limits := mdrendering.LimitsFor(s.markdownMaxBytes)
 
 	source, err := io.ReadAll(io.LimitReader(f, limits.Size+1))
 	if err != nil {
