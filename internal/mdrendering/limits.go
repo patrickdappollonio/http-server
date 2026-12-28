@@ -68,7 +68,8 @@ func Convert(source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.
 		return fmt.Errorf("%w: it is larger than %s", ErrOverLimit, common.Humansize(limits.Size))
 	}
 
-	m := &meter{Context: parser.NewContext(), limits: limits, left: limits, deadline: time.Now().Add(maxTime)}
+	reader := text.NewReader(source)
+	m := &meter{Context: parser.NewContext(), reader: reader, limits: limits, left: limits, deadline: time.Now().Add(maxTime)}
 
 	// goldmark can't be told to stop, and goes on after a write fails
 	defer func() {
@@ -86,7 +87,7 @@ func Convert(source []byte, w *bytes.Buffer, limits Limits, options ...goldmark.
 	md := goldmark.New(append(options, goldmark.WithParserOptions(
 		parser.WithParagraphTransformers(util.Prioritized(m, beforeTables)),
 	))...)
-	document := md.Parser().Parse(text.NewReader(source), parser.WithContext(m))
+	document := md.Parser().Parse(reader, parser.WithContext(m))
 
 	return md.Renderer().Render(&meteredWriter{Writer: bufio.NewWriter(w), meter: m}, source, document) //nolint:wrapcheck // callers name the file
 }
@@ -98,6 +99,8 @@ type overLimit string
 // context, so it sees every block that opens and every line.
 type meter struct {
 	parser.Context
+	reader   text.Reader // of the blocks
+	line     int         // the last one counted
 	limits   Limits
 	left     Limits
 	deadline time.Time
@@ -142,6 +145,13 @@ func (m *meter) OpenedBlocks() []parser.Block {
 			panic(overLimit(fmt.Sprintf("it has a paragraph or table of more than %d lines", maxParagraphLines)))
 		}
 	}
+
+	// The parser asks again on a line where a block opens or closes
+	line, _ := m.reader.Position()
+	if line == m.line {
+		return blocks
+	}
+	m.line = line
 
 	m.left.nestedLines -= int64(len(blocks))
 	if m.left.nestedLines < 0 {
