@@ -787,11 +787,12 @@ func settingEnvNames(f *pflag.Flag) []string {
 }
 
 const (
-	pathSetting     = "path"
-	usernameSetting = "username"
-	passwordSetting = "password"
-	jwtKeySetting   = "jwt-key"
-	etagSizeSetting = "etag-max-size"
+	pathSetting       = "path"
+	usernameSetting   = "username"
+	passwordSetting   = "password"
+	jwtKeySetting     = "jwt-key"
+	tokenDatesSetting = "ensure-unexpired-jwt"
+	etagSizeSetting   = "etag-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -816,9 +817,9 @@ func usernameOnlyFromSystem(v *viper.Viper, flags *pflag.FlagSet) bool {
 		os.Getenv(ambientUsernameVar) != "" && v.GetString(usernameSetting) == ""
 }
 
-// loginProblems reports a username that comes only from USERNAME and has no
-// password, and each part of a login given without a value. They are not a
-// mistake next to another complete login, and such a USERNAME is then dropped.
+// loginProblems reports a username that comes only from USERNAME and has no password,
+// with the JWT key that checking the dates of tokens lacks, and each part of a login given
+// without a value. Next to a complete login none is a mistake, and such a USERNAME is dropped.
 func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	username, _ := flags.GetString(usernameSetting)
 	password, _ := flags.GetString(passwordSetting)
@@ -835,6 +836,10 @@ func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	var problems []error
 
 	if onlyFromSystem {
+		if dates, _ := flags.GetBool(tokenDatesSetting); dates {
+			problems = append(problems, server.ErrTokenDatesWithoutLogin)
+		}
+
 		problems = append(problems, fmt.Errorf(
 			"the environment variable %[1]s sets a username without a password: give a password, or clear %[1]s: remove the variable, as an empty one also stops the server (Windows and some desktops set it to the name of the logged in user)",
 			ambientUsernameVar,

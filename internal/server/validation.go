@@ -37,6 +37,10 @@ func getValidator() *validator.Validate {
 	return _valid
 }
 
+// ErrTokenDatesWithoutLogin is the startup error for a server told to check the
+// dates of tokens that has no JWT key and no other login.
+var ErrTokenDatesWithoutLogin = errors.New("the \"ensure-unexpired-jwt\" setting is on but the JWT key is missing, so the site would be open to everyone: set the \"jwt-key\" setting, or turn off \"ensure-unexpired-jwt\"")
+
 // Validate checks the configuration using struct tags and validate
 // if the fields are valid per those rules
 func (s *Server) Validate() error {
@@ -58,7 +62,7 @@ func (s *Server) Validate() error {
 
 	// Checking the dates of tokens turns no login on
 	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
-		return errors.New("the \"ensure-unexpired-jwt\" setting is on but the JWT key is missing, so the site would be open to everyone: set the \"jwt-key\" setting, or turn off \"ensure-unexpired-jwt\"")
+		return ErrTokenDatesWithoutLogin
 	}
 
 	// Remember the settings file in use before anything re-points its path
