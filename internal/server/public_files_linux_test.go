@@ -775,9 +775,13 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 
 		page    bool
 		visited bool
+
+		// The path given is a link, pointed at the process after startup.
+		later bool
 	}{
 		"a container with the custom 404 page, visited before it ended": {container: true, page: true, visited: true},
 		"a container that nobody visited before it ended":               {container: true},
+		"a container of a later version, visited before it ended":       {container: true, visited: true, later: true},
 		"a process outside containers, visited before it ended":         {visited: true},
 		"a process outside containers that nobody visited":              {},
 	} {
@@ -793,11 +797,19 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 				pid, stop = waiting(t, "/")
 			}
 
-			s := &Server{Path: fmt.Sprintf("/proc/%d/root%s", pid, served)}
+			theirs := fmt.Sprintf("/proc/%d/root%s", pid, served)
+			s := &Server{Path: theirs}
 			if tt.page {
 				s.CustomNotFoundPage = filepath.Join(s.Path, "404.html")
 			}
+			if tt.later {
+				link(t, "served", filepath.Dir(served), "current")
+				s.Path = filepath.Join(filepath.Dir(served), "current")
+			}
 			addr := startSite(t, s)
+			if tt.later {
+				relink(t, theirs, filepath.Dir(served), "current")
+			}
 
 			if tt.visited {
 				wantBody(t, addr, "/page.txt", content)
