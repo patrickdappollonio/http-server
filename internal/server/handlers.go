@@ -183,7 +183,10 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
 	err := s.renderMarkdownFile(r.Context(), f, &markdownContent)
-	if errors.Is(err, mdrendering.ErrOverLimit) {
+	if errors.Is(err, errServerBusy) {
+		w.Header().Set("Cache-Control", "no-store") // the next visit can get the page
+	}
+	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
 		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)
 		s.serveMarkdownText(f, requestedPath, w, r)
 		return
@@ -382,7 +385,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Find if among the files there's a markdown readme
 	var markdownContent bytes.Buffer
 	err = s.findAndGenerateMarkdown(r.Context(), name, files, &markdownContent)
-	if errors.Is(err, mdrendering.ErrOverLimit) {
+	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
 		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
 		err = nil
 	}
