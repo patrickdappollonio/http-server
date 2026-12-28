@@ -744,7 +744,9 @@ func TestReloadDoesNotAnnounceGzipAgain(t *testing.T) {
 	const line = "Gzip enabled for all requests\n"
 
 	s := reloadStart(t, loggingBuild(t), map[string]string{".http-server.yaml": "gzip: true\n"}, nil)
-	settingsExpectContains(t, s.log.String(), line)
+	if logged := s.log.String(); strings.Count(logged, line) != 1 {
+		t.Errorf("the program logged %q when it started, want %q in it once", logged, line)
+	}
 
 	settingsExpectAbsent(t, s.reload(t, reloadApplied), line)
 
