@@ -246,8 +246,8 @@ var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 // reYAMLRepeated finds the line of a name the parser met for the second time.
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
-// readSettingsFile loads the settings file of the working directory into v and its identity
-// into srv, and returns its absolute path, contents and text, or an empty path without one.
+// readSettingsFile loads the settings file of the working directory into v and its path and
+// identity into srv, and returns that path, contents and text, or an empty path without one.
 // The error for a file that exists but cannot be used never quotes its contents.
 func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
@@ -274,17 +274,20 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 
 	info, err := statSettingsFile(name)
+
+	// Without an extension, it can be a folder that has nothing to do with the settings
+	if err == nil && name == configFilePrefix && info.IsDir() {
+		return "", nil, nil, nil
+	}
+
+	srv.SettingsFile = path
+
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 	}
 
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
-	}
-
-	// Without an extension, it can be a folder that has nothing to do with the settings
-	if name == configFilePrefix && info.IsDir() {
-		return "", nil, nil, nil
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
@@ -408,8 +411,6 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	if settingsFile == "" && srv.SettingsFile != "" {
 		return fmt.Errorf("settings file %q is gone: put it back, or restart the server to run without it", srv.SettingsFile)
 	}
-
-	srv.SettingsFile = settingsFile
 
 	flags := rootCommand.Flags()
 
