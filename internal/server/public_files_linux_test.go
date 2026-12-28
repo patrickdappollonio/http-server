@@ -573,7 +573,8 @@ func mountAt(t *testing.T, point string, args ...string) {
 
 // A folder of the served folder is mounted outside it too, as Kubernetes does
 // with a part of a volume, and the page is given by that path: no link and no
-// folder on the way to it shows that visitors' files hold the page.
+// folder on the way to it shows that visitors' files hold the page. Linux
+// lists the space in the name of the folder in another form.
 func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t *testing.T) {
 	if !inOwnMounts(t) {
 		return
@@ -582,40 +583,40 @@ func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t 
 	const private = "private content"
 	newFiles := func(t *testing.T, volume bool) (string, *Server) {
 		parent := t.TempDir()
-		for _, folder := range []string{"site/errors", "errors"} {
+		for _, folder := range []string{"site/error pages", "error pages"} {
 			if err := os.MkdirAll(filepath.Join(parent, filepath.FromSlash(folder)), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if volume {
-			mountAt(t, filepath.Join(parent, "site", "errors"), "-t", "tmpfs", "none")
+			mountAt(t, filepath.Join(parent, "site", "error pages"), "-t", "tmpfs", "none")
 		}
 		writeFiles(t, parent, map[string]string{
-			"site/page.txt":             "page",
-			"site/errors/404.html":      "custom page",
-			"site/errors/deep/404.html": "custom page",
-			"vault/404.html":            private,
-			"private.html":              private,
+			"site/page.txt":                  "page",
+			"site/error pages/404.html":      "custom page",
+			"site/error pages/deep/404.html": "custom page",
+			"vault/404.html":                 private,
+			"private.html":                   private,
 		})
-		mountAt(t, filepath.Join(parent, "errors"), "--bind", filepath.Join(parent, "site", "errors"))
+		mountAt(t, filepath.Join(parent, "error pages"), "--bind", filepath.Join(parent, "site", "error pages"))
 		return parent, &Server{Path: filepath.Join(parent, "site")}
 	}
 
 	for name, volume := range map[string]bool{"a folder": false, "a volume mounted in the served folder": true} {
 		t.Run(name+", with the page replaced by a link", func(t *testing.T) {
 			parent, s := newFiles(t, volume)
-			s.CustomNotFoundPage = filepath.Join(parent, "errors", "404.html")
+			s.CustomNotFoundPage = filepath.Join(parent, "error pages", "404.html")
 			addr := startSite(t, s)
 			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
 				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
 			}
 
-			if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
+			if err := os.Remove(filepath.Join(parent, "site", "error pages", "404.html")); err != nil {
 				t.Fatal(err)
 			}
-			link(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
+			link(t, filepath.Join(parent, "private.html"), parent, "site/error pages/404.html")
 
-			for _, target := range []string{"/missing", "/errors/404.html"} {
+			for _, target := range []string{"/missing", "/error%20pages/404.html"} {
 				if got := get(t, addr, target); got.status != http.StatusNotFound || got.body != "404 not found" {
 					t.Errorf("GET %s = %d %q, want the plain 404", target, got.status, got.body)
 				}
@@ -627,10 +628,10 @@ func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t 
 
 		t.Run(name+", with a folder on the way exchanged for a link", func(t *testing.T) {
 			parent, s := newFiles(t, volume)
-			s.CustomNotFoundPage = filepath.Join(parent, "errors", "deep", "404.html")
+			s.CustomNotFoundPage = filepath.Join(parent, "error pages", "deep", "404.html")
 			addr := startSite(t, s)
-			link(t, filepath.Join(parent, "vault"), parent, "site/errors/link")
-			keepExchanging(t, filepath.Join(parent, "site", "errors", "deep"), filepath.Join(parent, "site", "errors", "link"))
+			link(t, filepath.Join(parent, "vault"), parent, "site/error pages/link")
+			keepExchanging(t, filepath.Join(parent, "site", "error pages", "deep"), filepath.Join(parent, "site", "error pages", "link"))
 
 			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
 				if body != "custom page" && body != "404 not found" {
