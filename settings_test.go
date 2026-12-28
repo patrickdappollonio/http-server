@@ -1434,12 +1434,18 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
 
 	incomplete := []struct {
-		name string
-		run  settingsRun
+		name       string
+		run        settingsRun
+		missingKey bool // whether tokens are to be checked, which takes a JWT key
 	}{
-		{"alone", settingsRun{}},
-		{"next to an empty password flag", settingsRun{Env: []string{"HTTP_PASS=fakepass"}, Args: []string{"--password", ""}}},
-		{"next to an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}},
+		{"alone", settingsRun{}, false},
+		{"next to an empty password flag", settingsRun{Env: []string{"HTTP_PASS=fakepass"}, Args: []string{"--password", ""}}, false},
+		{"next to an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}, false},
+		{"next to checking the dates of tokens turned off", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=false"}}, false},
+		{"next to checking the dates of tokens in the command line", settingsRun{Args: []string{"--ensure-unexpired-jwt"}}, true},
+		{"next to checking the dates of tokens in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=true"}}, true},
+		{"next to checking the dates of tokens in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}, true},
+		{"next to checking the dates of tokens and an empty JWT key", settingsRun{Args: []string{"--ensure-unexpired-jwt", "--jwt-key="}}, true},
 	}
 
 	for _, tt := range incomplete {
@@ -1451,6 +1457,14 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, "variable USERNAME", "give a password", "clear USERNAME")
 			settingsExpectAbsent(t, out, "ambientfake", "fakepass")
+
+			// The operator asked for tokens, so the key is what they forgot
+			const missingKey = "JWT key is missing"
+			if tt.missingKey {
+				settingsExpectContains(t, out, "\"ensure-unexpired-jwt\"", missingKey, "\"jwt-key\"")
+			} else {
+				settingsExpectAbsent(t, out, missingKey)
+			}
 		})
 	}
 
