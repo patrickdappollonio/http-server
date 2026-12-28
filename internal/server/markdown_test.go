@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -551,6 +553,37 @@ func TestMarkdownPageIsNeverOutOfDate(t *testing.T) {
 			wantBody(t, smaller, "/README.md", word+" *day* <b>x</b>\n")
 		}
 	}
+}
+
+// The clock of this test jumps ahead when it sleeps.
+func TestMarkdownPageLeavesTheMemoryAMinuteAfterItsVisit(t *testing.T) {
+	s := &Server{Path: newSite(t, map[string]string{"README.md": strings.Repeat("#\n", 60_000)})} // 7 MB
+	startSite(t, s)
+	site := s.router()
+
+	memory := func() uint64 {
+		// Pools let go of what they hold the second time
+		runtime.GC()
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		answer := httptest.NewRecorder()
+		site.ServeHTTP(answer, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+		if answer.Code != http.StatusOK || !strings.Contains(answer.Body.String(), `id="heading-59999"`) {
+			t.Fatalf("GET / = %d with %d bytes, want 200 with the page", answer.Code, answer.Body.Len())
+		}
+		answer = nil
+
+		kept := memory()
+		time.Sleep(time.Minute + time.Second)
+		if left := memory(); left+5<<20 > kept {
+			t.Errorf("the memory in use went from %d to %d kB a minute after the visit, want 7 MB less", kept>>10, left>>10)
+		}
+	})
 }
 
 func TestLargeMarkdownPagesHaveAnETagUpToItsLimit(t *testing.T) {

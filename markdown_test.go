@@ -147,7 +147,6 @@ func TestMarkdownMaxSizeSetsTheLimits(t *testing.T) {
 
 const (
 	drawnPage    = `class="markdown-body"`
-	ordinaryPage = "Welcome *visitor*.\n"
 	manyVisitors = 100
 	busyWarning  = "the server is busy"
 
@@ -183,19 +182,28 @@ func wantPeakMemory(t *testing.T, s *settingsServer, kilobytes int) {
 	}
 }
 
-// wantOrdinaryPageSoon fails if a visitor to a folder with a small README has
-// to wait for it, or gets the folder without it.
+// wantOrdinaryPageSoon fails if a visitor to a new folder with a small README
+// has to wait for it, or gets the folder without it.
 func wantOrdinaryPageSoon(t *testing.T, s *settingsServer) {
 	t.Helper()
 
-	start := time.Now()
-	got := s.get(t, "/plain/", "", "", "")
-	// Visitors who wait in line for a page get none after 5 seconds
-	if took := time.Since(start); took > 4*time.Second {
-		t.Errorf("GET /plain/ took %s, want little more than usual", took)
+	// The server keeps the pages it has drawn, so each one is asked for once
+	text := fmt.Sprintf("visitor-%d", time.Now().UnixNano())
+	if err := os.Mkdir(filepath.Join(s.cmd.Dir, text), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(got.Body, "Welcome <em>visitor</em>.") {
-		t.Errorf("GET /plain/ = %d without its README, want the page of a visitor with an ordinary file", got.Status)
+	if err := os.WriteFile(filepath.Join(s.cmd.Dir, text, "README.md"), []byte("Welcome *"+text+"*.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	got := s.get(t, "/"+text+"/", "", "", "")
+	// A page that waits for a heavy file takes the 3 seconds that file can
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("GET a folder with an ordinary README took %s, want little more than usual", took)
+	}
+	if !strings.Contains(got.Body, "Welcome <em>"+text+"</em>.") {
+		t.Errorf("GET a folder with an ordinary README = %d without it, want its page", got.Status)
 	}
 }
 
@@ -246,7 +254,6 @@ func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := settingsRun{Files: map[string]string{
 				"heavy/README.md": tt.content,
-				"plain/README.md": ordinaryPage,
 			}}.start(t, bin)
 			s.serving(t)
 
@@ -295,12 +302,12 @@ func TestHeavyMarkdownForManyVisitorsAtOnce(t *testing.T) {
 func TestSteadyVisitorsToAHeavyFileLeaveRoomForOthers(t *testing.T) {
 	s := settingsRun{Files: map[string]string{
 		"heavy/README.md": slowMarkdown(0),
-		"plain/README.md": ordinaryPage,
 	}}.start(t, settingsBuild(t))
 	s.serving(t)
 
 	const each = time.Second / 120
-	stop := time.Now().Add(5 * time.Second)
+	// Long enough for the server to try the file again after it ran out of time
+	stop := time.Now().Add(17 * time.Second)
 	failures := make(chan error, 1)
 	var visitors sync.WaitGroup
 	visitors.Go(func() {
@@ -319,8 +326,8 @@ func TestSteadyVisitorsToAHeavyFileLeaveRoomForOthers(t *testing.T) {
 		}
 	})
 
-	time.Sleep(2 * time.Second)
-	for range 4 {
+	for time.Now().Before(stop) {
+		time.Sleep(500 * time.Millisecond)
 		wantOrdinaryPageSoon(t, s)
 	}
 	visitors.Wait()
@@ -336,7 +343,7 @@ func TestSteadyVisitorsToAHeavyFileLeaveRoomForOthers(t *testing.T) {
 }
 
 func TestManyHeavyMarkdownFilesAtOnce(t *testing.T) {
-	files := map[string]string{"plain/README.md": ordinaryPage}
+	files := map[string]string{}
 	const heavyFiles = 8
 	for i := range heavyFiles {
 		files[fmt.Sprintf("heavy-%d/README.md", i)] = slowMarkdown(i)
@@ -394,7 +401,6 @@ func TestLargeMarkdownPagesNobodyReads(t *testing.T) {
 		"larger/README.md":  drawsLargePage(64 << 10),
 		"smaller/README.md": drawsLargePage(40 << 10), // under the 5 MB that get an ETag
 		"other/README.md":   drawsLargePage(64<<10 - 1),
-		"plain/README.md":   ordinaryPage,
 	}}.start(t, settingsBuild(t))
 	s.serving(t)
 
@@ -431,7 +437,7 @@ func TestLargeMarkdownPagesNobodyReads(t *testing.T) {
 
 func TestManyLargeMarkdownPagesTakeLittleMemory(t *testing.T) {
 	const pages = 14
-	files := map[string]string{"plain/README.md": ordinaryPage}
+	files := map[string]string{}
 	for i := range pages {
 		files[fmt.Sprintf("large-%d/README.md", i)] = drawsLargePage(64<<10 - i)
 	}
