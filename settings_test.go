@@ -2,17 +2,23 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/patrickdappollonio/http-server/internal/server"
@@ -501,7 +507,10 @@ func settingsWordJourneys(t *testing.T, bin string) {
 		args []string
 		want []string
 	}{
-		{"the help flag", []string{"--help"}, []string{"Usage:", "--path"}},
+		{"the help flag", []string{"--help"}, []string{
+			"Usage:", "--path",
+			`require JWT tokens to carry the claims "exp" and "iat", and check them and "nbf", if present, against the current time`,
+		}},
 		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
 		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
 		{"the version flag", []string{"--version"}, nil},
@@ -687,41 +696,47 @@ func settingsFlagJourneys(t *testing.T, bin string) {
 
 	// Every path in the command line is checked, also one that a later path replaces
 	folders := []struct {
-		name   string
-		args   []string
-		want   []string
-		absent string
+		name string
+		args []string
+		want []string
 	}{
 		{
 			"the name of a setting after the short path flag, before a folder",
 			[]string{"-d", "disable-directory-listing", "--path", "./site-fake"},
-			[]string{"\"-d\"", "\"--disable-directory-listing\""}, "path \"",
-		},
-		{
-			"a setting and its value after the path flag, before a folder",
-			[]string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
-			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "listing: true",
+			[]string{"\"-d\"", "\"disable-directory-listing\"", "\"--disable-directory-listing\""},
 		},
 		{
 			"a flag joined to the path flag, before a folder",
 			[]string{"--path=--disable-directory-listing", "--path", "./site-fake"},
-			[]string{"\"--path\"", "\"--disable-directory-listing\""}, "path \"",
+			[]string{"\"--path\"", "\"--disable-directory-listing\""},
 		},
-		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\""}, "isable-listing"},
-		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\""}, "missing-fake"},
-		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\""}, "missing-fake"},
-		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\""}, "hello.txt"},
+		{"a shortened flag written with one dash, before a folder", []string{"-disable-listing", "--path", "./site-fake"}, []string{"\"-d\"", "\"isable-listing\""}},
+		{"a folder that does not exist", []string{"--path", "./missing-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, before a folder", []string{"--path", "./missing-fake", "--path", "./site-fake"}, []string{"\"--path\"", "\"./missing-fake\""}},
+		{"a folder that does not exist, after a folder", []string{"--path", "./site-fake", "-d", "./missing-fake"}, []string{"\"-d\"", "\"./missing-fake\""}},
+		{"a file, before a folder", []string{"--path", "./hello.txt", "--path", "./site-fake"}, []string{"\"--path\"", "\"./hello.txt\""}},
 	}
+
+	site := map[string]string{"site-fake/inside.txt": "inside the fake site"}
 
 	for _, tt := range folders {
-		t.Run(tt.name+" stops startup naming the flag and not the path", func(t *testing.T) {
-			out := settingsRun{Args: tt.args, Files: map[string]string{"site-fake/inside.txt": "inside the fake site"}}.start(t, bin).refused(t)
+		t.Run(tt.name+" stops startup naming the flag and the path", func(t *testing.T) {
+			out := settingsRun{Args: tt.args, Files: site}.start(t, bin).refused(t)
 
-			settingsExpectContains(t, out, "not a directory", "not shown")
-			settingsExpectContains(t, out, tt.want...)
-			settingsExpectAbsent(t, out, tt.absent)
+			settingsExpectContains(t, out, append([]string{"not a directory"}, tt.want...)...)
+			settingsExpectAbsent(t, out, "not shown")
 		})
 	}
+
+	t.Run("a setting and its value after the path flag, before a folder, stops startup naming the flag and not the path", func(t *testing.T) {
+		out := settingsRun{
+			Args:  []string{"--path", "disable-directory-listing: true", "-d", "./site-fake"},
+			Files: site,
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "not a directory", "not shown", "\"--path\"", "\"--disable-directory-listing\"")
+		settingsExpectAbsent(t, out, "listing: true")
+	})
 
 	// Command lines that look close to the mistakes above and are not one
 	starts := []struct {
@@ -912,8 +927,9 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		settingsExpectAbsent(t, out, secrets...)
 	})
 
-	// A setting typed where a path goes can bring its secret along. Such a value
-	// has an equals sign, or "pass" or "jwt" in any capitals, wherever it comes from.
+	// A setting typed where a path goes can bring its secret along, and a line of the
+	// settings file without its colon joins the line above. Such a value has a space,
+	// an equals sign, a colon, or "pass" or "jwt" in any capitals.
 	withheld := []struct {
 		name    string
 		run     settingsRun
@@ -932,6 +948,10 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 			Args:  []string{"--custom-404", "plain.txt/jwt-hunter2-fake"},
 			Files: map[string]string{"plain.txt": "fake text"},
 		}, "custom-404"},
+		{"a custom 404 page that is a link leading to itself", settingsRun{
+			Args:  []string{"--custom-404", "password=hunter2-fake.html"},
+			Setup: settingsLink("password=hunter2-fake.html", "password=hunter2-fake.html"),
+		}, "custom-404"},
 		{"a custom 404 page in the environment", settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}}, "custom-404"},
 		{"a custom 404 page in the settings file", settingsRun{Files: map[string]string{file: "custom-404: hunter2-fake=1\n"}}, "custom-404"},
 		{"a stylesheet that does not exist", settingsRun{Args: []string{"--custom-css-file", "password=hunter2-fake"}}, "custom-css-file"},
@@ -942,6 +962,21 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 		{"a served folder that leaves the stylesheet outside", settingsRun{
 			Args:  []string{"--path", "jwt=hunter2-fake", "--custom-css-file", "style.css"},
 			Files: map[string]string{"jwt=hunter2-fake/": "", "style.css": "body {}"},
+		}, "path"},
+		{"a path joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "path: ./site\n  jwt-key hunter2-fake\n"}}, "path"},
+		{"a true or false setting joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "gzip: true\n  jwt-key hunter2-fake\n"}}, "gzip"},
+		{"a custom 404 page joined to the next line of the settings file", settingsRun{Files: map[string]string{file: "custom-404: ./404.html\n  hunter2-fake\n"}}, "custom-404"},
+		{"a custom 404 page of several lines in the settings file", settingsRun{Files: map[string]string{file: "custom-404: |\n  404.html\n  hunter2-fake\n"}}, "custom-404"},
+		{"a custom 404 page with a colon", settingsRun{Args: []string{"--custom-404", "404.html:hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page on a Windows drive with another colon", settingsRun{Args: []string{"--custom-404", "C:\\404.html:hunter2-fake"}}, "custom-404"},
+		{"a custom 404 page with a colon after a word, which is no Windows drive", settingsRun{Args: []string{"--custom-404", "site:hunter2-fake"}}, "custom-404"},
+		{"a path with a colon after a word, which is no Windows drive", settingsRun{Args: []string{"--path", "site:hunter2-fake"}}, "path"},
+		{"a stylesheet outside the served folder joined to the next line of the settings file", settingsRun{
+			Files: map[string]string{file: "custom-css-file: ../theme.css\n  hunter2-fake\n"},
+		}, "custom-css-file"},
+		{"a served folder with a space that leaves the stylesheet outside", settingsRun{
+			Args:  []string{"--path", "site hunter2-fake", "--custom-css-file", "style.css"},
+			Files: map[string]string{"site hunter2-fake/": "", "style.css": "body {}"},
 		}, "path"},
 		{"a path prefix", settingsRun{Args: []string{"--pathprefix", "password=hunter2-fake"}}, "pathprefix"},
 		{"a path prefix in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH_PREFIX=/jwt=hunter2-fake/"}}, "pathprefix"},
@@ -954,6 +989,72 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, "\""+tt.setting+"\"", "not shown", "secret")
 			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
+	// A link with a harmless name can lead to a path that would not be shown as a value
+	const secretFolder = "password=hunter2-fake"
+
+	linked := []struct {
+		name   string
+		files  map[string]string
+		setup  func(t *testing.T, dir string)
+		reason string
+	}{
+		{"with a file in the way", map[string]string{secretFolder: "fake text"}, nil, "not a directory"},
+		{
+			"in a folder that can't be entered", map[string]string{secretFolder + "/x.html": "fake page"},
+			func(t *testing.T, dir string) {
+				location := filepath.Join(dir, secretFolder)
+				if err := os.Chmod(location, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(location, 0o755) })
+				if _, err := os.Stat(filepath.Join(location, "x.html")); err == nil {
+					t.Skip("this user can enter a folder whatever its mode")
+				}
+			},
+			"permission denied",
+		},
+	}
+
+	for _, tt := range linked {
+		t.Run("a custom 404 page that links to a path that may hold a secret, "+tt.name+", stops startup without printing that path", func(t *testing.T) {
+			out := settingsRun{
+				Files: tt.files,
+				Args:  []string{"--custom-404", "404-fake.html"},
+				Setup: func(t *testing.T, dir string) {
+					settingsLink(secretFolder+"/x.html", "404-fake.html")(t, dir)
+					if tt.setup != nil {
+						tt.setup(t, dir)
+					}
+				},
+			}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, "\"404-fake.html\"", tt.reason)
+			settingsExpectAbsent(t, out, "hunter")
+		})
+	}
+
+	visible := []struct {
+		name string
+		run  settingsRun
+		want []string
+	}{
+		{"path in the environment", settingsRun{Env: []string{"FILE_SERVER_PATH=./sties"}}, []string{"\"./sties\"", "variable FILE_SERVER_PATH", "not a directory"}},
+		{"path in the settings file", settingsRun{Files: map[string]string{file: "path: ./sties\n"}}, []string{"\"./sties\"", file, "not a directory"}},
+		{"path on a Windows drive", settingsRun{Args: []string{"--path", "C:\\sties"}}, []string{`"C:\\sties"`, "not a directory"}},
+		{"path on a Windows drive with plain slashes", settingsRun{Args: []string{"--path", "d:/sties"}}, []string{"\"d:/sties\"", "not a directory"}},
+		{"custom 404 page", settingsRun{Args: []string{"--custom-404", "./404-fake.html"}}, []string{"\"./404-fake.html\"", "does not exist"}},
+		{"stylesheet", settingsRun{Args: []string{"--custom-css-file", "./theme-fake.css"}}, []string{"\"./theme-fake.css\"", "the command line", "a file that exists"}},
+	}
+
+	for _, tt := range visible {
+		t.Run("a mistyped "+tt.name+" stops startup showing it", func(t *testing.T) {
+			out := tt.run.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, tt.want...)
+			settingsExpectAbsent(t, out, "not shown")
 		})
 	}
 
@@ -1018,11 +1119,17 @@ func settingsSecretJourneys(t *testing.T, bin string) {
 			Files: map[string]string{"jwt=hunter2-fake/": ""},
 			Setup: settingsLink("_redirections", "jwt=hunter2-fake/_redirections"),
 		}, "symbolic links"},
+		{"a mistake in the redirect rules next to a space", settingsRun{
+			Args:  []string{"--path", "site hunter2-fake"},
+			Files: map[string]string{"site hunter2-fake/_redirections": "/old\n"},
+		}, "line 1"},
 	}
 
 	for _, tt := range rules {
 		t.Run(tt.name+" in a folder that may hold a secret stops startup without printing the folder", func(t *testing.T) {
-			tt.run.Args = []string{"--path", "jwt=hunter2-fake"}
+			if tt.run.Args == nil {
+				tt.run.Args = []string{"--path", "jwt=hunter2-fake"}
+			}
 
 			out := tt.run.start(t, bin).refused(t)
 
@@ -1257,6 +1364,64 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Checking the dates of tokens turns no login on, so without one the site would be open
+	datesOnly := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"in the command line", settingsRun{Args: []string{"--ensure-unexpired-jwt"}}},
+		{"in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=true"}}},
+		{"in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}},
+		{"in the command line over false in the environment", settingsRun{
+			Args: []string{"--ensure-unexpired-jwt"},
+			Env:  []string{"ENSURE_UNEXPIRED_JWT=false"},
+		}},
+	}
+
+	for _, tt := range datesOnly {
+		t.Run("checking the dates of tokens "+tt.name+" without a login stops startup saying that the JWT key is missing", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"ensure-unexpired-jwt\"", "JWT key is missing", "\"jwt-key\"")
+		})
+	}
+
+	login := []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"}
+
+	datesStart := []struct {
+		name  string
+		run   settingsRun
+		login bool
+	}{
+		{"off in the command line over true in the environment", settingsRun{
+			Args: []string{"--ensure-unexpired-jwt=false"},
+			Env:  []string{"ENSURE_UNEXPIRED_JWT=true"},
+		}, false},
+		{"off in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=false"}}, false},
+		{"off in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: false\n"}}, false},
+		{"on in the command line next to a username and password", settingsRun{Args: []string{"--ensure-unexpired-jwt"}, Env: login}, true},
+		{"on in the environment next to a username and password", settingsRun{Env: append(login[:2:2], "ENSURE_UNEXPIRED_JWT=true")}, true},
+		{"on in the settings file next to a username and password", settingsRun{Env: login, Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}, true},
+	}
+
+	for _, tt := range datesStart {
+		t.Run("checking the dates of tokens "+tt.name+" starts the server", func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			open := http.StatusOK
+			if tt.login {
+				open = http.StatusUnauthorized
+			}
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != open {
+				t.Errorf("GET /hello.txt without a login = %d, want %d", got.Status, open)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("GET /hello.txt with the login = %d, want 200", got.Status)
+			}
+		})
+	}
+
 	// Another complete login takes the place of a blank one
 	complete := []struct {
 		name string
@@ -1321,12 +1486,18 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
 
 	incomplete := []struct {
-		name string
-		run  settingsRun
+		name       string
+		run        settingsRun
+		missingKey bool // whether tokens are to be checked, which takes a JWT key
 	}{
-		{"alone", settingsRun{}},
-		{"next to an empty password flag", settingsRun{Env: []string{"HTTP_PASS=fakepass"}, Args: []string{"--password", ""}}},
-		{"next to an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}},
+		{"alone", settingsRun{}, false},
+		{"next to an empty password flag", settingsRun{Env: []string{"HTTP_PASS=fakepass"}, Args: []string{"--password", ""}}, false},
+		{"next to an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}, false},
+		{"next to checking the dates of tokens turned off", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=false"}}, false},
+		{"next to checking the dates of tokens in the command line", settingsRun{Args: []string{"--ensure-unexpired-jwt"}}, true},
+		{"next to checking the dates of tokens in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=true"}}, true},
+		{"next to checking the dates of tokens in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}, true},
+		{"next to checking the dates of tokens and an empty JWT key", settingsRun{Args: []string{"--ensure-unexpired-jwt", "--jwt-key="}}, true},
 	}
 
 	for _, tt := range incomplete {
@@ -1338,6 +1509,14 @@ func settingsAmbientJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, "variable USERNAME", "give a password", "clear USERNAME")
 			settingsExpectAbsent(t, out, "ambientfake", "fakepass")
+
+			// The operator asked for tokens, so the key is what they forgot
+			const missingKey = "JWT key is missing"
+			if tt.missingKey {
+				settingsExpectContains(t, out, "\"ensure-unexpired-jwt\"", missingKey, "\"jwt-key\"")
+			} else {
+				settingsExpectAbsent(t, out, missingKey)
+			}
 		})
 	}
 
@@ -1566,23 +1745,25 @@ func settingsListJourneys(t *testing.T, bin string) {
 	}
 
 	empties := []struct {
-		name string
-		run  settingsRun
+		name   string
+		run    settingsRun
+		source string
 	}{
-		{"a list in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [jpg, \"\"]\n"}}},
-		{"a list of one in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\"\"]\n"}}},
+		{"a list in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [jpg, \"\"]\n"}}, "the settings file"},
+		{"a list of one in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\"\"]\n"}}, "the settings file"},
 		{"a list with nothing after the dash in the settings file", settingsRun{Files: map[string]string{
 			file: "force-download-extensions:\n  - jpg\n  -\n",
-		}}},
-		{"a list with only a space in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\" \", jpg]\n"}}},
-		{"text in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: jpg,,pdf\n"}}},
-		{"the environment", settingsRun{Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,"}}},
-		{"the command line", settingsRun{Args: []string{"--force-download-extensions", ",jpg"}}},
+		}}, "the settings file"},
+		{"a list with only a space in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\" \", jpg]\n"}}, "the settings file"},
+		{"text in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: jpg,,pdf\n"}}, "the settings file"},
+		{"the environment", settingsRun{Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,"}}, "the environment variable FORCE_DOWNLOAD_EXTENSIONS"},
+		{"the environment under the longer name", settingsRun{Env: []string{"FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS=jpg, ,pdf"}}, "the environment variable FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS"},
+		{"the command line", settingsRun{Args: []string{"--force-download-extensions", ",jpg"}}, "the command line"},
 	}
 
 	for _, tt := range empties {
-		t.Run("an empty item in "+tt.name+" stops startup naming the setting", func(t *testing.T) {
-			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"force-download-extensions\"", "empty item")
+		t.Run("an empty item in "+tt.name+" stops startup naming the setting and where it was read from", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"force-download-extensions\"", "empty item", tt.source)
 		})
 	}
 
@@ -1925,9 +2106,10 @@ func settingsValueJourneys(t *testing.T, bin string) {
 	const file = ".http-server.yaml"
 
 	refusals := []struct {
-		name string
-		run  settingsRun
-		want []string
+		name   string
+		run    settingsRun
+		want   []string
+		absent []string
 	}{
 		{
 			name: "a port that is a service address in the environment",
@@ -1959,6 +2141,96 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			run:  settingsRun{Files: map[string]string{file: "port: 70000\n"}, NoPortFlag: true},
 			want: []string{file, "\"port\"", "at most 65535"},
 		},
+		{
+			name: "a status code that does not exist in the command line",
+			run:  settingsRun{Args: []string{"--custom-404", "hello.txt", "--custom-404-code", "40414041"}},
+			want: []string{"\"custom-404-code\"", "the command line", "HTTP status code"},
+		},
+		{
+			name: "a status code that does not exist in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=hello.txt", "CUSTOM_404_CODE=-40414041"}},
+			want: []string{"\"custom-404-code\"", "variable CUSTOM_404_CODE", "HTTP status code"},
+		},
+		{
+			name: "a status code that does not exist in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: hello.txt\ncustom-404-code: 40414041\n"}},
+			want: []string{file, "\"custom-404-code\"", "HTTP status code"},
+		},
+		{
+			name: "a custom 404 page that does not exist in the command line",
+			run:  settingsRun{Args: []string{"--custom-404", "nope-fake.html"}},
+			want: []string{"\"custom-404\"", "the command line", "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=nope-fake.html"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: nope-fake.html\n"}},
+			want: []string{"\"custom-404\"", file, "\"nope-fake.html\"", "does not exist"},
+		},
+		{
+			name: "a custom 404 page that does not exist and may hold a secret in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=key=hunter2-fake"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "not shown", "does not exist"},
+		},
+		{
+			name: "a custom 404 page with a hidden name in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: .http-server-404.html\n", ".http-server-404.html": "fake page"}},
+			want: []string{"\"custom-404\"", file, "hidden from visitors"},
+		},
+		{
+			name: "a custom 404 page inside a file in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=hello.txt/404-fake.html"}},
+			want: []string{"\"custom-404\"", "variable CUSTOM_404", "\"hello.txt/404-fake.html\"", "not a directory"},
+		},
+		{
+			name: "a status code without a custom 404 page in the command line",
+			run:  settingsRun{Args: []string{"--custom-404-code", "410"}},
+			want: []string{"\"custom-404-code\"", "the command line", "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a status code without a custom 404 page in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404_CODE=410"}},
+			want: []string{"\"custom-404-code\"", "variable CUSTOM_404_CODE", "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a status code without a custom 404 page in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404-code: 410\n"}},
+			want: []string{"\"custom-404-code\"", file, "not shown", "\"custom-404\""},
+		},
+		{
+			name: "a stylesheet outside the served folder, both in the environment",
+			run: settingsRun{
+				Files: map[string]string{"site-fake/": "", "theme-fake.css": "body {}"},
+				Env:   []string{"FILE_SERVER_PATH=site-fake", "CUSTOM_CSS_FILE=theme-fake.css"},
+			},
+			want: []string{"\"custom-css-file\"", "variable CUSTOM_CSS_FILE", "outside the server's path", "variable FILE_SERVER_PATH"},
+		},
+		{
+			name: "a stylesheet in the settings file outside a served folder that may hold a secret in the environment",
+			run: settingsRun{
+				Files: map[string]string{"jwt=hunter2-fake/": "", "theme-fake.css": "body {}", file: "custom-css-file: theme-fake.css\n"},
+				Env:   []string{"FILE_SERVER_PATH=jwt=hunter2-fake"},
+			},
+			want: []string{"\"custom-css-file\"", file, "outside the server's path", "\"path\"", "not shown", "variable FILE_SERVER_PATH"},
+		},
+		{
+			name: "a stylesheet that visitors can't get in the environment, in a served folder in the settings file",
+			run: settingsRun{
+				Files: map[string]string{"site-fake/.http-server.css": "body {}", file: "path: site-fake\n"},
+				Env:   []string{"CUSTOM_CSS_FILE=site-fake/.http-server.css"},
+			},
+			want: []string{"\"custom-css-file\"", "variable CUSTOM_CSS_FILE", "can't be served to visitors", "\"path\"", file},
+		},
+		{
+			name:   "a stylesheet in the command line outside the served folder that nothing sets",
+			run:    settingsRun{Args: []string{"--custom-css-file", "../theme-fake.css"}},
+			want:   []string{"\"custom-css-file\"", "the command line", "outside the server's path"},
+			absent: []string{"\"path\" setting was read from"},
+		},
 	}
 
 	for _, tt := range refusals {
@@ -1966,7 +2238,8 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			out := tt.run.start(t, bin).refused(t)
 
 			settingsExpectContains(t, out, tt.want...)
-			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000")
+			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000", "40414041", "hunter")
+			settingsExpectAbsent(t, out, tt.absent...)
 		})
 	}
 
@@ -2000,6 +2273,17 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			settingsExpectContains(t, out, "cannot be used", "hidden from visitors", "start with \".http-server\"", "\"_redirections\"", "\"_redirects\"")
 		})
 	}
+
+	t.Run("a custom 404 page that links to the settings file in use stops startup saying so", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{file: "title: fake\n"},
+			Args:  []string{"--custom-404", "404-fake.html"},
+			Setup: settingsLink(file, "404-fake.html"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, "\"404-fake.html\"", "it is the settings file")
+		settingsExpectAbsent(t, out, "another name")
+	})
 
 	// The time claims are only checked when the setting is on, and the
 	// token used here has none.
@@ -2071,6 +2355,17 @@ func settingsLink(target, name string) func(t *testing.T, dir string) {
 			t.Skipf("unable to create a link: %v", err)
 		}
 	}
+}
+
+// settingsUTF16 encodes text as UTF-16 in the given byte order, after the mark
+// that tells a reader which order it is.
+func settingsUTF16(order binary.AppendByteOrder, text string) string {
+	encoded := order.AppendUint16(nil, 0xFEFF)
+	for _, unit := range utf16.Encode([]rune(text)) {
+		encoded = order.AppendUint16(encoded, unit)
+	}
+
+	return string(encoded)
 }
 
 // settingsFileJourneys covers the settings file being found, read and parsed.
@@ -2217,6 +2512,149 @@ func settingsFileJourneys(t *testing.T, bin string) {
 
 			settingsExpectContains(t, out, file, tt.want)
 			settingsExpectAbsent(t, out, "more than one", "bobfake", "hunter2-fake", "stray-fake")
+		})
+	}
+
+	// A setting that lost its colon is not a setting: YAML reads its line as more text
+	// of the unquoted value above, and the secret on it would show wherever that value does
+	joined := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+	}{
+		{"a JWT key under a title", "title: My site\n  jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key with an equals sign", "title: My site\n  jwt-key=my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a tab", "title: My site\n  jwt-key\tmy-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key in capitals with an underscore", "title: My site\n  JWT_Key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a password alone on its line", "title: My site\n  password\n", "line 2", "password"},
+		{"a JWT key on the third line of a value", "title: My site\n  is here\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key after an empty line", "title: My site\n\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key under a value on a line of its own", "title:\n  My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key under a value with a tag", "title: !!str My site\n  jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key under a value that comes after a tag and a comment", "title: !!str\n  # a note\n  My site\n  jwt-key my-secret-fake\n", "line 4", "jwt-key"},
+		{"a JWT key under a value that comes after an anchor and a comment", "title: &name\n  # a note\n  My site\n  jwt-key my-secret-fake\n", "line 4", "jwt-key"},
+		{"a JWT key between two settings", "cors: true\ntitle: My site\n  jwt-key my-secret-fake\ngzip: true\n", "line 3", "jwt-key"},
+		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key my-secret-fake\n  - png\n", "line 3", "jwt-key"},
+		{"a JWT key inside a list in brackets", "force-download-extensions: [jpg\n  jwt-key my-secret-fake, png]\n", "line 2", "jwt-key"},
+		{"a JWT key under a nested value", "title:\n  name: My site\n    jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key before the mark that ends the document", "title: My site\n  jwt-key my-secret-fake\n...\n", "line 2", "jwt-key"},
+		{"a JWT key before the mark of an empty document", "title: My site\n  jwt-key my-secret-fake\n---\n", "line 2", "jwt-key"},
+		{"a JWT key in a file with Windows line ends", "title: My site\r\n  jwt-key my-secret-fake\r\ncors: true\r\n", "line 2", "jwt-key"},
+		{"a password alone on its line in a file with Windows line ends", "cors: true\r\ntitle: My site\r\n  password\r\n", "line 3", "password"},
+		{"a JWT key under lines that end in a carriage return", "cors: true\rtitle: My site\r  jwt-key my-secret-fake\r", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a next line character", "cors: true\u0085title: My site\u0085  jwt-key my-secret-fake\u0085", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a line separator", "cors: true\u2028title: My site\u2028  jwt-key my-secret-fake\u2028", "line 3", "jwt-key"},
+		{"a JWT key under lines that end in a paragraph separator", "cors: true\u2029title: My site\u2029  jwt-key my-secret-fake\u2029", "line 3", "jwt-key"},
+		{"a JWT key under UTF-8 text that begins with a byte order mark", "\ufeffcors: true\ntitle: My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, low byte first", settingsUTF16(binary.LittleEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, high byte first", settingsUTF16(binary.BigEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, low byte first, with Windows line ends", settingsUTF16(binary.LittleEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file, high byte first, with Windows line ends", settingsUTF16(binary.BigEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
+	}
+
+	for _, tt := range joined {
+		t.Run("a file with "+tt.name+" without its colon stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", "add the colon", "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "My site", "is here", "jpg", "JWT_Key")
+		})
+	}
+
+	// YAML only ends a name at a colon that has a space after it, so a line with the colon
+	// and no space is more text of the value above too
+	unspaced := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+	}{
+		{"a JWT key under a title", "title: My site\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key in capitals with an underscore", "title: My site\n  JWT_Key:my-secret-fake\n", "line 2", "jwt-key"},
+		{"a password on the third line of a value", "cors: true\ntitle: My site\n  is here\n  password:my-secret-fake\n", "line 4", "password"},
+		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key:my-secret-fake\n  - png\n", "line 3", "jwt-key"},
+		{"a JWT key in a UTF-16 file", settingsUTF16(binary.LittleEndian, "title: My site\r\n  jwt-key:my-secret-fake\r\n"), "line 2", "jwt-key"},
+	}
+
+	for _, tt := range unspaced {
+		t.Run("a file with "+tt.name+" with no space after its colon stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", "add the space", "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "My site", "is here", "jpg", "JWT_Key", "without a colon", "add the colon")
+		})
+	}
+
+	// Under a setting with nothing after its colon, such a line is where the value of that
+	// setting begins: there is no value above the line for it to join
+	alone := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+		advice  string
+	}{
+		{"a JWT key without its colon", "title:\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon", "title:\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a password alone on its line", "cors: true\ntitle:\n  password\n", "line 3", "password", "add the colon"},
+		{"a JWT key without its colon and more lines after it", "title:\n  jwt-key my-secret-fake\n  and more\ncors: true\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key without its colon after a tag", "title: !!str\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon after a tag", "title: !!str\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a JWT key without its colon after an anchor", "title: &name\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon after an anchor", "title: &name\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a JWT key without its colon after a tag and a comment", "title: !!str\n  # a note\n  jwt-key my-secret-fake\n", "line 3", "jwt-key", "add the colon"},
+		{"a JWT key without its colon in a UTF-16 file", settingsUTF16(binary.BigEndian, "title:\r\n  jwt-key my-secret-fake\r\n"), "line 2", "jwt-key", "add the colon"},
+	}
+
+	for _, tt := range alone {
+		t.Run("a file with "+tt.name+", under a setting with nothing after its colon, stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", tt.advice, "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "and more", "value above it")
+		})
+	}
+
+	// Text that is not an unquoted value joined to a setting stays what it was
+	wrapped := []struct {
+		name    string
+		content string
+		title   string
+	}{
+		{"a value in double quotes over two lines", "title: \"My site\n  password is not asked\"\n", "My site password is not asked"},
+		{"a value in single quotes over two lines", "title: 'My site\n  path of the fake'\n", "My site path of the fake"},
+		{"a value in a | block", "title: |-\n  My site\n  password is not asked\n", "My site\npassword is not asked"},
+		{"a value in a > block", "title: >-\n  My site\n  password is not asked\n", "My site password is not asked"},
+		{"an unquoted value whose next line begins with another word", "title: My site\n  has no password\n", "My site has no password"},
+		{"an unquoted value whose next line begins with a longer word", "title: My site\n  passwords are not asked\n", "My site passwords are not asked"},
+		{"an unquoted value over two lines with Windows line ends", "title: My site\r\n  has no password\r\ncors: true\r\n", "My site has no password"},
+		{"a comment that begins with the name of a setting", "title: My site\n# password is set elsewhere\ncors: true\n", "My site"},
+		{"a list in brackets with an item named like a setting on its own line", "title: My site\nforce-download-extensions: [jpg,\n  path]\n", "My site"},
+		{"a list with an item named like a setting", "title: My site\nforce-download-extensions:\n  - jpg\n  - path\n", "My site"},
+		{"a comment that begins with the name of a setting after the document", "title: My site\n...\n# password is set elsewhere\n", "My site"},
+		{"a setting with a space before its colon", "title: My site\npath : .\n", "My site"},
+		{"an unquoted value whose next lines are a web address and a Windows path", "title: My site\n  http://example.com/fake\n  C:\\site\\fake\n", "My site http://example.com/fake C:\\site\\fake"},
+		{"a web address on the line after its setting", "title:\n  http://example.com/fake\n", "http://example.com/fake"},
+		{"a value on the line after its setting", "title:\n  My site\ncors: true\n", "My site"},
+		{"a value in quotes on the line after its setting that begins with the name of a setting", "title:\n  \"password is not asked\"\n", "password is not asked"},
+		{"a value in double quotes whose next line has the name of a setting and a colon", "title: \"My site\n  password:none\"\n", "My site password:none"},
+		{"a value in a | block whose next line has the name of a setting and a colon", "title: |-\n  My site\n  password:none\n", "My site\npassword:none"},
+		{"a value with a tag that comes after a comment", "title: !!str\n  # a note\n  My site\n", "My site"},
+		{"a list with an item named like a setting on a line of its own", "title: My site\nforce-download-extensions:\n  -\n    path\n  - jpg\n", "My site"},
+		{"settings merged from a mapping written over several lines", "<<:\n  title: My site\n  cors: true\n", "My site"},
+		{"a UTF-16 file, low byte first, with a value over two lines", settingsUTF16(binary.LittleEndian, "title: My site\r\n  has no password\r\npath : .\r\n"), "My site has no password"},
+		{"a UTF-16 file, high byte first, with a value over two lines", settingsUTF16(binary.BigEndian, "title: My site\n  has no password\npath : .\n"), "My site has no password"},
+	}
+
+	for _, tt := range wrapped {
+		t.Run("a file with "+tt.name+" starts the server", func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>"+tt.title+"</title>") {
+				t.Errorf("expected the title %q in the page, got:\n%s", tt.title, got.Body)
+			}
 		})
 	}
 
@@ -2408,6 +2846,92 @@ func settingsFileJourneys(t *testing.T, bin string) {
 	})
 }
 
+func TestEverySettingIsMarkedSensitiveOrHarmless(t *testing.T) {
+	help := settingsRun{Args: []string{"--help"}, NoPortFlag: true}.start(t, settingsBuild(t)).finished(t)
+
+	marks := map[string]string{}
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[server.Server]()) {
+		marks[field.Tag.Get("flagName")] = field.Tag.Get("sensitive")
+	}
+
+	var harmless []string
+	for _, found := range regexp.MustCompile(`(?m)^ +(?:-\w, )?--([\w-]+)`).FindAllStringSubmatch(help, -1) {
+		switch name := found[1]; marks[name] {
+		case "true":
+		case "false":
+			harmless = append(harmless, name)
+		default:
+			if name != "help" && name != "version" {
+				t.Errorf("the setting %q is marked %q, want it marked sensitive (true) or harmless (false) on its Server field", name, marks[name])
+			}
+		}
+	}
+
+	// Startup errors show harmless values, so only files and folders are
+	if want := []string{"custom-404", "custom-css-file", "path"}; !slices.Equal(harmless, want) {
+		t.Errorf("the harmless settings are %q, want %q", harmless, want)
+	}
+}
+
+// fakeFileInfo describes a file of a kind that a test can't create.
+type fakeFileInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+}
+
+func (f fakeFileInfo) Mode() fs.FileMode { return f.mode }
+func (f fakeFileInfo) IsDir() bool       { return f.mode.IsDir() }
+
+// Go reports files that a cloud sync program manages on Windows as irregular.
+// Only the FileInfo of such a file can be made here, so each case is a real
+// settings file that the program is told is of that kind.
+func TestSettingsAreReadOnlyFromFilesWithContents(t *testing.T) {
+	tests := []struct {
+		name string
+		mode fs.FileMode
+		want bool
+	}{
+		{"a regular file", 0o644, true},
+		{"a cloud file on Windows", fs.ModeIrregular | 0o666, true},
+		{"a folder", fs.ModeDir | 0o755, false},
+		{"a cloud folder on Windows", fs.ModeDir | fs.ModeIrregular | 0o777, false},
+		{"a pipe", fs.ModeNamedPipe | 0o644, false},
+		{"a socket", fs.ModeSocket | 0o644, false},
+		{"a device", fs.ModeDevice | 0o644, false},
+		{"a terminal", fs.ModeDevice | fs.ModeCharDevice | 0o644, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, ".http-server.yaml"), []byte("title: fake title\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Chdir(dir)
+
+			stat := statSettingsFile
+			statSettingsFile = func(name string) (fs.FileInfo, error) {
+				info, err := stat(name)
+				return fakeFileInfo{FileInfo: info, mode: tt.mode}, err
+			}
+			t.Cleanup(func() { statSettingsFile = stat })
+
+			cmd := &cobra.Command{}
+			cmd.Flags().String("title", "", "")
+
+			var srv server.Server
+
+			err := bindCobraAndViper(cmd, &srv)
+			title, _ := cmd.Flags().GetString("title")
+
+			if got := err == nil && title == "fake title"; got != tt.want {
+				t.Errorf("bindCobraAndViper() with a settings file of mode %v: error = %v, title = %q, so settings read = %v, want %v", tt.mode, err, title, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestSettingsFileRecordedOnServer checks the absolute path of the loaded
 // settings file is recorded on the server, and left empty without one.
 func TestSettingsFileRecordedOnServer(t *testing.T) {
@@ -2490,7 +3014,25 @@ func TestServedFolderMustBeReadable(t *testing.T) {
 			Setup: lock("site"),
 		}.start(t, bin).refused(t)
 
-		settingsExpectContains(t, out, `"site"`, "permission denied")
+		settingsExpectContains(t, out, `"site"`, "the command line", "permission denied")
+	})
+
+	t.Run("the folder the server starts in, with no path set, is not said to be read from anywhere", func(t *testing.T) {
+		out := settingsRun{Setup: lock("")}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "permission denied")
+		settingsExpectAbsent(t, out, "read from")
+	})
+
+	t.Run("a folder from the environment whose name may hold a secret is not named, but the variable is", func(t *testing.T) {
+		out := settingsRun{
+			Files: map[string]string{"password=hunter2-fake/page.txt": "page"},
+			Env:   []string{"FILE_SERVER_PATH=./password=hunter2-fake"},
+			Setup: lock("password=hunter2-fake"),
+		}.start(t, bin).refused(t)
+
+		settingsExpectContains(t, out, `"path"`, "variable FILE_SERVER_PATH", "permission denied")
+		settingsExpectAbsent(t, out, "hunter2-fake")
 	})
 
 	t.Run("a folder whose name may hold a secret is not named", func(t *testing.T) {

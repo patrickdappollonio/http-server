@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-playground/validator/v10"
@@ -31,10 +32,15 @@ func getValidator() *validator.Validate {
 		_valid = validator.New()
 		// Add custom validation rules
 		_valid.RegisterValidation("ispathprefix", validateIsPathPrefix)
+		_valid.RegisterValidation("httpstatus", validateIsHTTPStatus)
 	}
 
 	return _valid
 }
+
+// ErrTokenDatesWithoutLogin is the startup error for a server told to check the
+// dates of tokens that has no JWT key and no other login.
+var ErrTokenDatesWithoutLogin = errors.New("the \"ensure-unexpired-jwt\" setting is on but the JWT key is missing, so the site would be open to everyone: set the \"jwt-key\" setting, or turn off \"ensure-unexpired-jwt\"")
 
 // Validate checks the configuration using struct tags and validate
 // if the fields are valid per those rules
@@ -55,6 +61,11 @@ func (s *Server) Validate() error {
 		return errors.New("a password was set without a username: set both the username and password settings, or neither")
 	}
 
+	// Checking the dates of tokens turns no login on
+	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
+		return ErrTokenDatesWithoutLogin
+	}
+
 	// Remember the settings file in use before anything re-points its path
 	if s.LoadedSettings == nil {
 		if info, err := os.Stat(s.SettingsFile); err == nil {
@@ -64,37 +75,18 @@ func (s *Server) Validate() error {
 
 	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
-		return errors.New("unable to set custom 404 status code if no custom page was set")
+		return &SettingError{
+			Setting: "custom-404-code",
+			Value:   strconv.Itoa(s.CustomNotFoundStatusCode),
+			Problem: "it needs a custom 404 page: set the \"custom-404\" setting too, or remove this one",
+		}
 	}
 
 	// Validate custom 404 page
 	if s.CustomNotFoundPage != "" {
 		if _, err := s.resolveNotFoundPage(); err != nil {
-			page := shown("custom-404", s.CustomNotFoundPage)
-
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("custom not found file %s does not exist", page)
-			}
-
-			if errors.Is(err, errNotPublic) {
-				return fmt.Errorf(
-					"custom not found file %s cannot be used: names that start with %q and the names %q and \"_redirects\" are hidden from visitors: use a regular file with another name, and not a link to a hidden file",
-					page, s.ConfigFilePrefix, redirectionsPath,
-				)
-			}
-
-			// The cause repeats the path
-			if MayHoldSecret(s.CustomNotFoundPage) {
-				return fmt.Errorf("unable to process custom 404 page at %s", page)
-			}
-
-			return fmt.Errorf("unable to process custom 404 page at %s: %w", page, err)
+			return &SettingError{Setting: "custom-404", Value: s.CustomNotFoundPage, Problem: s.notFoundPageProblem(err)}
 		}
-	}
-
-	// Validate custom not found status code if one was set
-	if str := http.StatusText(s.CustomNotFoundStatusCode); s.CustomNotFoundStatusCode != 0 && str == "" {
-		return fmt.Errorf("unsupported custom not found status code: %d", s.CustomNotFoundStatusCode)
 	}
 
 	// Validate max size for ETag
@@ -107,10 +99,12 @@ func (s *Server) Validate() error {
 	stylesheet, inPath := fileInPath(s.Path, s.CustomCSS)
 	if s.CustomCSS != "" {
 		if !inPath {
-			return fmt.Errorf(
-				"css file path %s is outside the server's path %s: it must be served from the server itself",
-				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
-			)
+			return &SettingError{
+				Setting: "custom-css-file",
+				Value:   s.CustomCSS,
+				Problem: fmt.Sprintf("it is outside the server's path %s: it must be served from the server itself", shown("path", s.Path)),
+				Other:   "path",
+			}
 		}
 	}
 
@@ -157,14 +151,59 @@ func (s *Server) Validate() error {
 		}
 
 		if hidden || err != nil {
-			return fmt.Errorf(
-				"css file %s can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
-				shown("custom-css-file", s.CustomCSS), shown("path", s.Path),
-			)
+			return &SettingError{
+				Setting: "custom-css-file",
+				Value:   s.CustomCSS,
+				Problem: fmt.Sprintf(
+					"it can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
+					shown("path", s.Path),
+				),
+				Other: "path",
+			}
 		}
 	}
 
 	return nil
+}
+
+// notFoundPageProblem says why the custom 404 page, which failed with err, can't
+// be used, and what to do when only its name is the problem.
+func (s *Server) notFoundPageProblem(err error) string {
+	if errors.Is(err, os.ErrNotExist) {
+		return "it does not exist"
+	}
+
+	if !errors.Is(err, errNotPublic) {
+		// The cause repeats the path
+		if MayHoldSecret(s.CustomNotFoundPage) {
+			return "the server can't access it"
+		}
+
+		// It can also name the file that a link leads to
+		if failed, ok := errors.AsType[*fs.PathError](err); ok && MayHoldSecret(failed.Path) {
+			err = failed.Err
+		}
+
+		return "the server can't access it: " + err.Error()
+	}
+
+	if errors.Is(err, errFolder) {
+		return "it is a folder"
+	}
+
+	if errors.Is(err, errIrregular) {
+		return "it is not a regular file"
+	}
+
+	// These files mostly have a hidden name too, but another name would not help
+	if info, err := os.Stat(s.CustomNotFoundPage); err == nil && isAnyOf(info, s.privateFiles()) {
+		return "it is the settings file or the redirections file of this server"
+	}
+
+	return fmt.Sprintf(
+		"its name, or the name of the file it links to, is hidden from visitors: use another name, one that doesn't start with %q and is not %q or \"_redirects\"",
+		s.ConfigFilePrefix, redirectionsPath,
+	)
 }
 
 // validateServedFolder checks that the server can read the served folder,
@@ -186,7 +225,7 @@ func (s *Server) validateServedFolder() error {
 		err = pathErr.Err
 	}
 
-	return fmt.Errorf("unable to read the served folder %s: %w", shown("path", s.Path), err)
+	return &SettingError{Setting: "path", Value: s.Path, Problem: "the server can't read the folder: " + err.Error()}
 }
 
 var reIsPathPrefix = regexp.MustCompile(`^/[\w\-\_]+(/[\w\-\_]+)*/$`)
@@ -200,6 +239,11 @@ func validateIsPathPrefix(field validator.FieldLevel) bool {
 	}
 
 	return reIsPathPrefix.MatchString(field.Field().String())
+}
+
+// validateIsHTTPStatus checks if the value is a known HTTP status code
+func validateIsHTTPStatus(field validator.FieldLevel) bool {
+	return http.StatusText(int(field.Field().Int())) != ""
 }
 
 // fileInPath returns the name of file inside basepath, or false if it isn't

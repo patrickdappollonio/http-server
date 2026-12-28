@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/common"
@@ -83,14 +85,14 @@ func run() error {
 
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
-				return fmt.Errorf("unable to validate configuration: %w", withoutValues(cmd.Flags(), err))
+				return fmt.Errorf("unable to validate configuration: %w", withSources(cmd.Flags(), err))
 			}
 
 			// Add custom CSS file to skip force download list if specified
 			if srv.CustomCSS != "" {
 				stylesheet, err := filepath.Abs(srv.CustomCSS)
 				if err != nil {
-					return fmt.Errorf("unable to find custom CSS file %q: %w", srv.CustomCSS, err)
+					return fmt.Errorf("unable to find custom CSS file: %w", err)
 				}
 				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, stylesheet)
 			}
@@ -140,7 +142,7 @@ func run() error {
 	flags.BoolVar(&srv.MarkdownBeforeDir, "markdown-before-dir", false, "render markdown content before the directory listing")
 	flags.BoolVar(&srv.MarkdownAllowHTML, "markdown-allow-html", false, "keep raw HTML and script links in rendered markdown: use only if everyone who can write markdown files there is trusted")
 	flags.StringVar(&srv.JWTSigningKey, "jwt-key", "", "signing key for JWT authentication")
-	flags.BoolVar(&srv.ValidateTimedJWT, "ensure-unexpired-jwt", false, "enable time validation for JWT claims \"exp\" and \"nbf\"")
+	flags.BoolVar(&srv.ValidateTimedJWT, "ensure-unexpired-jwt", false, "require JWT tokens to carry the claims \"exp\" and \"iat\", and check them and \"nbf\", if present, against the current time")
 	flags.StringVar(&srv.BannerMarkdown, "banner", "", "markdown text to be rendered at the top of the directory listing page")
 	flags.BoolVar(&srv.ETagDisabled, "disable-etag", false, "disable etag header generation")
 	flags.StringVar(&srv.ETagMaxSize, "etag-max-size", "5M", "maximum size for etag header generation, where bigger size = more memory usage")
@@ -224,11 +226,10 @@ var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 // reYAMLRepeated finds the line of a name the parser met for the second time.
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
-// readSettingsFile loads the settings file from the working directory
-// into v and its identity into srv, and returns its absolute path and its
-// contents, or an empty path if there is no settings file. A file that exists
-// but cannot be used is an error, which never quotes the file's contents.
-func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, error) {
+// readSettingsFile loads the settings file of the working directory into v and its identity
+// into srv, and returns its absolute path, contents and text, or an empty path without one.
+// The error for a file that exists but cannot be used never quotes its contents.
+func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
 	for _, ext := range viper.SupportedExts {
@@ -242,7 +243,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 		return !errors.Is(err, fs.ErrNotExist)
 	})
 	if found < 0 {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 
 	name := names[found]
@@ -252,28 +253,28 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 		path = name
 	}
 
-	info, err := os.Stat(name)
+	info, err := statSettingsFile(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
+		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 	}
 
 	if err != nil {
-		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 
 	// Without an extension, it can be a folder that has nothing to do with the settings
 	if name == configFilePrefix && info.IsDir() {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
-	if !info.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
+	if !hasContents(info) {
+		return "", nil, nil, fmt.Errorf("settings file %q is not a regular file", path)
 	}
 
 	data, loaded, err := server.ReadLoadedFile(path)
 	if err != nil {
-		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 	srv.LoadedSettings = loaded
 
@@ -288,7 +289,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 	// An empty file has no document to read
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, invalidYAML(path, &contents, err)
+		return "", nil, nil, invalidYAML(path, &contents, err)
 	}
 
 	// Only the first document is loaded, so settings in the rest would be ignored
@@ -297,17 +298,27 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 		err := documents.Decode(&next)
 		if errors.Is(err, io.EOF) {
-			return path, &contents, nil
+			return path, &contents, data, nil
 		}
 
 		if err != nil {
-			return "", nil, invalidYAML(path, &contents, err)
+			return "", nil, nil, invalidYAML(path, &contents, err)
 		}
 
 		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
-			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+			return "", nil, nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 	}
+}
+
+// statSettingsFile describes the settings file. A test replaces it to describe
+// kinds of file that only another system has.
+var statSettingsFile = os.Stat
+
+// hasContents reports whether info describes a file with stored contents, unlike
+// a folder, a pipe or a device. Go reports cloud files on Windows as irregular.
+func hasContents(info fs.FileInfo) bool {
+	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
 // invalidYAML describes a parse error of the settings file without quoting it.
@@ -368,7 +379,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	// Settings files are always parsed as YAML, whatever their extension
 	v.SetConfigType("yaml")
 
-	settingsFile, contents, err := readSettingsFile(v, srv)
+	settingsFile, contents, text, err := readSettingsFile(v, srv)
 	if err != nil {
 		return err
 	}
@@ -379,6 +390,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
+	problems = append(problems, joinedSettings(contents, text, known, settingsFile)...)
 
 	onlyFromSystem := usernameOnlyFromSystem(v, flags)
 
@@ -420,7 +432,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	if size := flags.Lookup(etagSizeSetting); size != nil {
 		if _, err := common.ParseSize(size.Value.String()); err != nil {
-			problems = append(problems, unusableValue(size, err.Error()))
+			problems = append(problems, unusableValue(size, size.Value.String(), err.Error()))
 		}
 	}
 
@@ -431,7 +443,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 
 		if slices.ContainsFunc(list.GetSlice(), func(item string) bool { return strings.TrimSpace(item) == "" }) {
-			problems = append(problems, fmt.Errorf("the %q setting has an empty item", f.Name))
+			problems = append(problems, fmt.Errorf("the %q setting in %s has an empty item", f.Name, settingSource(f)))
 		}
 	})
 
@@ -456,18 +468,28 @@ func settingSource(f *pflag.Flag) string {
 	return "the command line"
 }
 
-// unusableValue reports a setting whose value can't be used, by its name, where
-// it was read from and what it accepts.
-func unusableValue(f *pflag.Flag, accepted string) error {
-	return fmt.Errorf(
-		"the value of the %q setting, read from %s, cannot be used, and is not shown because it may hold a secret: %s",
-		f.Name, settingSource(f), accepted,
-	)
+// unusableValue reports a value that can't be used for a setting, with where it
+// was read from and what the setting accepts, and shows it only if it's harmless.
+func unusableValue(f *pflag.Flag, value, accepted string) error {
+	return &server.SettingError{Setting: f.Name, Value: value, Source: settingSource(f), Problem: accepted}
 }
 
-// withoutValues rewrites the problems that validating the server found in
-// single settings, whose messages include the value.
-func withoutValues(flags *pflag.FlagSet, err error) error {
+// withSources rewrites the problems that validating the server found in single
+// settings, to say where their values were read from.
+func withSources(flags *pflag.FlagSet, err error) error {
+	if invalid, ok := errors.AsType[*server.SettingError](err); ok {
+		// A default was not read from anywhere
+		if f := flags.Lookup(invalid.Setting); f != nil && f.Changed {
+			invalid.Source = settingSource(f)
+		}
+
+		if other := flags.Lookup(invalid.Other); other != nil && other.Changed {
+			invalid.OtherSource = settingSource(other)
+		}
+
+		return invalid
+	}
+
 	found, ok := errors.AsType[*server.MultiError](err)
 	if !ok {
 		return err
@@ -481,7 +503,7 @@ func withoutValues(flags *pflag.FlagSet, err error) error {
 
 		if f := flags.Lookup(invalid.Field); f != nil {
 			if accepted := acceptedValue(f, invalid); accepted != "" {
-				found.Errors[i] = unusableValue(f, accepted)
+				found.Errors[i] = unusableValue(f, f.Value.String(), accepted)
 			}
 		}
 	}
@@ -505,6 +527,8 @@ func acceptedValue(f *pflag.Flag, invalid *server.ValidationError) string {
 		return "must be at most " + invalid.Param
 	case "ispathprefix":
 		return "must start and end with a forward slash, with only letters, digits, dashes, underscores and single slashes in between"
+	case "httpstatus":
+		return "must be a known HTTP status code, such as 404"
 	case "file":
 		return "must be a file that exists"
 	}
@@ -661,8 +685,8 @@ func unknownFlagError(name string, known []string) error {
 	return errors.New(msg)
 }
 
-// secretSettings are the parts of a login, where a blank value is a mistake.
-var secretSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
+// loginSettings are the parts of a login, where a blank value is a mistake.
+var loginSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
 
 // reSettingName matches text that looks like the name of a setting.
 var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -686,10 +710,10 @@ func printableName(name string, known []string) bool {
 		return false
 	}
 
-	likelySecret := closestSetting(name, secretSettings) != ""
+	likelySecret := closestSetting(name, loginSettings) != ""
 	for i := range name {
 		start := name[:i]
-		guess := closestSetting(start, secretSettings)
+		guess := closestSetting(start, loginSettings)
 
 		if guess != "" && (!likelySecret || len(start) >= len(guess)) {
 			return false
@@ -713,17 +737,13 @@ func intendedSetting(text string, known []string) string {
 }
 
 // pathMistake describes a path given to a flag as written that is not a
-// directory, without the path, or returns nil.
+// directory, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	if f.Name != pathSetting || isDirectory(path) {
 		return nil
 	}
 
-	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
 	short := "-" + f.Shorthand
-	if guess := intendedSetting(f.Shorthand+path, known); guess != "" && written == short+path {
-		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", short, "--"+guess)
-	}
 
 	flag := "--" + f.Name
 	if !strings.HasPrefix(written, "--") {
@@ -731,6 +751,15 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	}
 
 	msg := fmt.Sprintf("the %q setting given to the %q flag is not a directory, and is not shown because it may hold a secret", f.Name, flag)
+	if quoted, ok := server.HarmlessValue(f.Name, path); ok {
+		msg = fmt.Sprintf("the path %s given to the %q flag is not a directory", quoted, flag)
+	}
+
+	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
+	if guess := intendedSetting(f.Shorthand+path, known); guess != "" && written == short+path {
+		return fmt.Errorf("%s; if you meant %q, write it with two dashes", msg, "--"+guess)
+	}
+
 	if guess := intendedSetting(path, known); guess != "" {
 		msg += fmt.Sprintf("; if you meant the %q setting, write it as a flag, as in %q", guess, "--"+guess)
 	}
@@ -770,11 +799,12 @@ func settingEnvNames(f *pflag.Flag) []string {
 }
 
 const (
-	pathSetting     = "path"
-	usernameSetting = "username"
-	passwordSetting = "password"
-	jwtKeySetting   = "jwt-key"
-	etagSizeSetting = "etag-max-size"
+	pathSetting       = "path"
+	usernameSetting   = "username"
+	passwordSetting   = "password"
+	jwtKeySetting     = "jwt-key"
+	tokenDatesSetting = "ensure-unexpired-jwt"
+	etagSizeSetting   = "etag-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -799,9 +829,9 @@ func usernameOnlyFromSystem(v *viper.Viper, flags *pflag.FlagSet) bool {
 		os.Getenv(ambientUsernameVar) != "" && v.GetString(usernameSetting) == ""
 }
 
-// loginProblems reports a username that comes only from USERNAME and has no
-// password, and each part of a login given without a value. They are not a
-// mistake next to another complete login, and such a USERNAME is then dropped.
+// loginProblems reports a username that comes only from USERNAME and has no password,
+// with the JWT key that checking the dates of tokens lacks, and each part of a login given
+// without a value. Next to a complete login none is a mistake, and such a USERNAME is dropped.
 func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	username, _ := flags.GetString(usernameSetting)
 	password, _ := flags.GetString(passwordSetting)
@@ -818,13 +848,17 @@ func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	var problems []error
 
 	if onlyFromSystem {
+		if dates, _ := flags.GetBool(tokenDatesSetting); dates {
+			problems = append(problems, server.ErrTokenDatesWithoutLogin)
+		}
+
 		problems = append(problems, fmt.Errorf(
 			"the environment variable %[1]s sets a username without a password: give a password, or clear %[1]s: remove the variable, as an empty one also stops the server (Windows and some desktops set it to the name of the logged in user)",
 			ambientUsernameVar,
 		))
 	}
 
-	for _, name := range secretSettings {
+	for _, name := range loginSettings {
 		if f := flags.Lookup(name); f != nil && f.Changed && f.Value.String() == "" {
 			problems = append(problems, fmt.Errorf(
 				"the %q setting read from %s is empty: give it a value or remove it (without a username, a password or a JWT key, the server starts without a login)",
@@ -895,6 +929,136 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 	}
 
 	return problems
+}
+
+// reLineEnd matches what the YAML parser counts as the end of a line.
+var reLineEnd = regexp.MustCompile(`\r\n|[\r\n\x{85}\x{2028}\x{2029}]`)
+
+// joinedSettings reports the lines that begin with the name of a setting and that YAML reads
+// as text of an unquoted value, as with a setting that lost its colon or the space after it.
+func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFile string) []error {
+	var problems []error
+
+	lines := reLineEnd.Split(asUTF8(text), -1)
+	nodes := writtenNodes(contents)
+
+	named := map[*yaml.Node]bool{}
+	for _, n := range nodes {
+		if n.Kind != yaml.MappingNode {
+			continue
+		}
+
+		for value := 1; value < len(n.Content); value += 2 {
+			named[n.Content[value]] = true
+		}
+	}
+
+	for i, n := range nodes {
+		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
+			continue
+		}
+
+		// An item of a list can be the name of a setting, so only the value of a name
+		// is checked from the line it begins on
+		first := n.Line + 1
+		if named[n] && startsLine(lines, n) {
+			first = n.Line
+		}
+
+		// An unquoted value can go on until the next thing written in the file
+		last := len(lines)
+		if i+1 < len(nodes) {
+			last = min(last, nodes[i+1].Line)
+			if startsLine(lines, nodes[i+1]) {
+				last--
+			}
+		}
+
+		for number := first; number <= last; number++ {
+			written := strings.TrimLeft(lines[number-1], " \t")
+
+			name, colon := settingAtStart(written, known)
+			if name == "" {
+				continue
+			}
+
+			mistake, advice := "without a colon after it", "add the colon"
+			if colon {
+				mistake, advice = "with no space after its colon", "add the space"
+			}
+
+			problems = append(problems, fmt.Errorf(
+				"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as text of the value of the setting above it: %s, or put that value in quotes if the line is part of its text",
+				number, settingsFile, name, mistake, advice,
+			))
+		}
+	}
+
+	return problems
+}
+
+// asUTF8 returns text converted from UTF-16 when it begins with the byte order mark
+// of either order, which is when the YAML parser reads it as such.
+func asUTF8(text []byte) string {
+	var order binary.ByteOrder
+
+	switch {
+	case bytes.HasPrefix(text, []byte{0xFF, 0xFE}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(text, []byte{0xFE, 0xFF}):
+		order = binary.BigEndian
+	default:
+		return string(text)
+	}
+
+	units := make([]uint16, 0, len(text)/2)
+	for i := 2; i+1 < len(text); i += 2 {
+		units = append(units, order.Uint16(text[i:]))
+	}
+
+	return string(utf16.Decode(units))
+}
+
+// writtenNodes lists n and everything inside it in the order the file has them.
+func writtenNodes(n *yaml.Node) []*yaml.Node {
+	if n == nil {
+		return nil
+	}
+
+	nodes := []*yaml.Node{n}
+	for _, child := range n.Content {
+		nodes = append(nodes, writtenNodes(child)...)
+	}
+
+	return nodes
+}
+
+// startsLine reports whether only indentation comes before n on its line.
+func startsLine(lines []string, n *yaml.Node) bool {
+	if n.Line < 1 || n.Line > len(lines) {
+		return false
+	}
+
+	line := lines[n.Line-1]
+
+	return len(line)-len(strings.TrimLeft(line, " \t")) == n.Column-1
+}
+
+// settingAtStart returns the known setting that text begins with, in any letter case and
+// with "_" for "-", when a space, a tab, "=", ":" or nothing follows it, and whether ":" does.
+func settingAtStart(text string, known []string) (string, bool) {
+	colon := false
+	if i := strings.IndexAny(text, " \t=:"); i >= 0 {
+		colon = text[i] == ':'
+		text = text[:i]
+	}
+
+	name := strings.ReplaceAll(strings.ToLower(text), "_", "-")
+	if slices.Contains(known, name) {
+		return name, colon
+	}
+
+	return "", false
 }
 
 // settingsEntry is a name in the settings file and what was written for it.
@@ -1007,7 +1171,7 @@ type settingValue struct {
 
 // lookupSetting finds the value of a flag not given in the command line: in the
 // environment first and the settings file after. A blank value counts as not set, but
-// for a secret setting when no variable has a value. Errors never include the value.
+// for the parts of a login when no variable has a value. Errors never include the value.
 func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	var blank settingValue
 
@@ -1019,7 +1183,7 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsF
 			return setting, nil
 		}
 
-		if present && !blank.found && slices.Contains(secretSettings, f.Name) {
+		if present && !blank.found && slices.Contains(loginSettings, f.Name) {
 			blank = setting
 		}
 	}
@@ -1042,7 +1206,7 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 			return strings.EqualFold(entry.key.Value, f.Name)
 		})
 
-		return settingValue{source: source, found: written && slices.Contains(secretSettings, f.Name)}, nil
+		return settingValue{source: source, found: written && slices.Contains(loginSettings, f.Name)}, nil
 	}
 
 	switch raw := v.Get(f.Name).(type) {
@@ -1081,18 +1245,18 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 
 	value := v.GetString(f.Name)
 
-	return settingValue{value, source, value != "" || slices.Contains(secretSettings, f.Name)}, nil
+	return settingValue{value, source, value != "" || slices.Contains(loginSettings, f.Name)}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
 // settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	if f.Name == pathSetting && !isDirectory(value) {
-		return unusableValue(f, "it is not a directory")
+		return unusableValue(f, value, "it is not a directory")
 	}
 
 	if err := flags.Set(f.Name, value); err != nil {
-		return unusableValue(f, acceptedType(f))
+		return unusableValue(f, value, acceptedType(f))
 	}
 
 	return nil
