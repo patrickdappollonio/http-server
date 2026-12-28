@@ -83,10 +83,7 @@ func (s *Server) Validate() error {
 			}
 
 			if errors.Is(err, errNotPublic) {
-				return fmt.Errorf(
-					"custom not found file %s cannot be used: names that start with %q and the names %q and \"_redirects\" are hidden from visitors: use a regular file with another name, and not a link to a hidden file",
-					page, s.ConfigFilePrefix, redirectionsPath,
-				)
+				return fmt.Errorf("custom not found file %s cannot be used: %s", page, s.notFoundPageProblem(err))
 			}
 
 			// The cause repeats the path
@@ -166,6 +163,28 @@ func (s *Server) Validate() error {
 	}
 
 	return nil
+}
+
+// notFoundPageProblem says why the custom 404 page, refused with err, can't be
+// shown to visitors, and what to do when only its name is the problem.
+func (s *Server) notFoundPageProblem(err error) string {
+	if errors.Is(err, errFolder) {
+		return "it is a folder"
+	}
+
+	if errors.Is(err, errIrregular) {
+		return "it is not a regular file"
+	}
+
+	// These files mostly have a hidden name too, but another name would not help
+	if info, err := os.Stat(s.CustomNotFoundPage); err == nil && isAnyOf(info, s.privateFiles()) {
+		return "it is the settings file or the redirections file of this server"
+	}
+
+	return fmt.Sprintf(
+		"its name, or the name of the file it links to, is hidden from visitors: use another name, one that doesn't start with %q and is not %q or \"_redirects\"",
+		s.ConfigFilePrefix, redirectionsPath,
+	)
 }
 
 // validateServedFolder checks that the server can read the served folder,
