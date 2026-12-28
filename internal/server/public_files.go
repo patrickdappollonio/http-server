@@ -492,13 +492,16 @@ func (f *shownFolders) pathOf(folder string) (string, bool, error) {
 	}
 
 	for above := folder; ; above = filepath.Dir(above) {
-		inside, ok, err := f.pathByMounts(above)
-		if err != nil || above == folder && ok {
-			return inside, ok, err
+		inside, top, err := f.pathByMounts(above)
+		if err != nil || above == folder && inside != "" {
+			return inside, err == nil, err
 		}
-		if ok {
+		if inside != "" {
 			return "", false, errUnsure
 		}
+
+		// Visitors who are shown a folder are shown all below it on its mount.
+		above = top
 		if above == filepath.Dir(above) {
 			return "", false, nil
 		}
@@ -530,7 +533,7 @@ func (f *shownFolders) readParts() error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errUnsure, err)
 	}
-	served, err := findOnDevice(mounts, f.root)
+	served, _, err := findOnDevice(mounts, f.root)
 	if err != nil {
 		return err
 	}
@@ -544,13 +547,14 @@ func (f *shownFolders) readParts() error {
 	return nil
 }
 
-// pathByMounts is pathOf for folder alone, whatever is above it, by the mount
-// it is on. It fails with errUnsure if another folder is at that path: a mount
-// covers it, or the system gives no paths on the device, as for NFS.
-func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
-	found, err := findOnDevice(f.mounts, folder)
+// pathByMounts returns the path inside the served folder of folder by the mount
+// it is on, or an empty one, and the top that findOnDevice returns. It fails with
+// errUnsure if another folder is at that path: a mount covers it, or the system
+// gives no paths on the device, as for NFS.
+func (f *shownFolders) pathByMounts(folder string) (string, string, error) {
+	found, top, err := findOnDevice(f.mounts, folder)
 	if err != nil {
-		return "", false, err
+		return "", "", err
 	}
 
 	for _, part := range f.parts {
@@ -560,11 +564,11 @@ func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
 		}
 		inside := filepath.Join(part.inside, below)
 		if isSameFile(folder, filepath.Join(f.root, inside)) {
-			return inside, true, nil
+			return inside, top, nil
 		}
 		err = errUnsure
 	}
-	return "", false, err
+	return "", top, err
 }
 
 // localPath returns the path that location has inside folder, "." for folder
@@ -585,6 +589,10 @@ type mounted struct {
 	point string
 }
 
+// unescapeMount restores a space in a path of a mount, and what else would end
+// it, which Linux writes as an octal code.
+var unescapeMount = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
 // readMounts returns the mounts of this process by their number.
 func readMounts() (map[string]mounted, error) {
 	text, err := os.ReadFile("/proc/self/mountinfo")
@@ -592,31 +600,35 @@ func readMounts() (map[string]mounted, error) {
 		return nil, err //nolint:wrapcheck // the error already names the path
 	}
 
-	// Linux writes a space in a path, and what else would end it, as an octal code.
-	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-
 	mounts := map[string]mounted{}
 	for line := range strings.Lines(string(text)) {
 		if fields := strings.Fields(line); len(fields) > 4 {
-			mounts[fields[0]] = mounted{onDevice{device: fields[2], folder: unescape.Replace(fields[3])}, unescape.Replace(fields[4])}
+			mounts[fields[0]] = mounted{onDevice{device: fields[2], folder: unescapeMount.Replace(fields[3])}, unescapeMount.Replace(fields[4])}
 		}
 	}
 	return mounts, nil
 }
 
-// findOnDevice looks up the folder at location. It fails with errUnsure for one
-// that no mount of this process has, as in the folders of another process.
-func findOnDevice(mounts map[string]mounted, location string) (onDevice, error) {
+// findOnDevice looks up the folder at location, and the top of those above it
+// that are on its mount. It fails with errUnsure for a folder that no mount of
+// this process has, as in the folders of another process.
+func findOnDevice(mounts map[string]mounted, location string) (onDevice, string, error) {
 	number, opened, err := mountOf(location)
 	if err != nil {
-		return onDevice{}, err
+		return onDevice{}, "", err
 	}
 	mount, known := mounts[number]
 	below, ok := localPath(mount.point, opened)
 	if !known || !ok {
-		return onDevice{}, errUnsure
+		return onDevice{}, "", errUnsure
 	}
-	return onDevice{device: mount.device, folder: filepath.Join(mount.folder, below)}, nil
+
+	// A link that came in between leads elsewhere than location goes.
+	top := location
+	if opened == location {
+		top = mount.point
+	}
+	return onDevice{device: mount.device, folder: filepath.Join(mount.folder, below)}, top, nil
 }
 
 // openNotFoundPage opens the custom 404 page. Any failure gets another look: a
