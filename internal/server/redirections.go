@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 
 	"github.com/patrickdappollonio/http-server/internal/redirects"
@@ -31,6 +32,31 @@ func (s *Server) shownRedirectionsFile() string {
 	return strconv.Quote(file)
 }
 
+// readRedirectionsFile reads the redirections file of the folder that visitors get,
+// which its path may no longer lead to. The LoadedFile is nil if there is no file.
+func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
+	served, err := filepath.Abs(s.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to find the working folder: %w", err)
+	}
+	root, err := evalSetting(nil, served, keepForFolder(served))
+	if err != nil {
+		return nil, nil, withPath(err, s.getPathToRedirectionsFile())
+	}
+
+	file := filepath.Join(root, redirectionsPath)
+	if info, err := os.Stat(file); err == nil && !isRegular(info) {
+		return nil, nil, errIrregular
+	}
+
+	b, loaded, err := ReadLoadedFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Having no rules is fine, unlike a folder that is gone by now.
+		_, err = os.Stat(root)
+	}
+	return b, loaded, withPath(err, s.getPathToRedirectionsFile())
+}
+
 // LoadRedirectionsIfEnabled loads the redirections file if redirections are enabled
 func (s *Server) LoadRedirectionsIfEnabled() error {
 	// If redirections are disabled, return immediately
@@ -39,23 +65,20 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 	}
 
 	// Load the redirections file
-	info, err := os.Stat(s.getPathToRedirectionsFile())
-	if err == nil && !isRegular(info) {
+	b, loaded, err := s.readRedirectionsFile()
+	if errors.Is(err, errIrregular) {
 		return fmt.Errorf("redirections file %s is not a regular file", s.shownRedirectionsFile())
 	}
-
-	b, loaded, err := ReadLoadedFile(s.getPathToRedirectionsFile())
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-
 		// The cause repeats the path
 		if pathErr, ok := errors.AsType[*fs.PathError](err); ok && MayHoldSecret(s.getPathToRedirectionsFile()) {
 			err = pathErr.Err
 		}
 
 		return fmt.Errorf("unable to read redirections file at %s: %w", s.shownRedirectionsFile(), err)
+	}
+	if loaded == nil {
+		return nil
 	}
 	s.loadedRules = loaded
 
