@@ -26,9 +26,9 @@ func (s *Server) ListenAndServe() error {
 }
 
 // ListenAndReload is ListenAndServe for settings that can change: at each of
-// reloads, the server that load returns takes over the requests that come from
-// then on. If load fails, everything stays as it is.
-func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func() (*Server, error)) error {
+// reloads, the server that load makes from the running one takes over the requests
+// that come from then on. If load fails, everything stays as it is.
+func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(running *Server) (*Server, error)) error {
 	site := &reloadable{}
 	if err := site.use(s); err != nil {
 		return err

@@ -41,8 +41,9 @@ func (a *reloadable) use(s *Server) error {
 
 // reload uses the server that load returns, and logs how that went. Nothing
 // changes if load fails, or once stopping is closed.
-func (a *reloadable) reload(load func() (*Server, error), stopping <-chan struct{}) {
-	logOutput := a.running.LogOutput
+func (a *reloadable) reload(load func(running *Server) (*Server, error), stopping <-chan struct{}) {
+	before := a.running
+	logOutput := before.LogOutput
 	fmt.Fprintln(logOutput, "Reload requested: reading the settings file and the redirection rules again")
 
 	select {
@@ -52,19 +53,40 @@ func (a *reloadable) reload(load func() (*Server, error), stopping <-chan struct
 	default:
 	}
 
-	next, err := load()
+	portChanged := false
+
+	next, err := load(before)
 	if err == nil {
+		portChanged = next.Port != before.Port
+		next.Port = before.Port
 		err = a.use(next)
 	}
 
 	if err != nil {
 		for line := range strings.Lines(err.Error()) {
-			a.running.printWarningf("%s", strings.TrimSuffix(line, "\n"))
+			before.printWarningf("%s", strings.TrimSuffix(line, "\n"))
 		}
 		fmt.Fprintln(logOutput, "Reload not applied: the server keeps running with the settings it had")
 		return
 	}
 
+	if portChanged {
+		next.printWarningf("The \"port\" setting changed, and that needs a restart: still listening on port %d", next.Port)
+	}
+	if before.hasLogin() && !next.hasLogin() {
+		next.printWarningf("The new settings have no login: everyone who can reach the server can see its files")
+	}
 	next.printWarnings()
 	fmt.Fprintln(logOutput, "Reload applied: new requests use the new settings")
+}
+
+// hasLogin returns true if visitors have to say who they are.
+func (s *Server) hasLogin() bool {
+	return s.IsBasicAuthEnabled() || s.JWTSigningKey != ""
+}
+
+// Successor returns a server that is ready to get the settings that replace the
+// ones of s. It has nothing of s but what is still needed after that.
+func (s *Server) Successor() *Server {
+	return &Server{SettingsFile: s.SettingsFile}
 }

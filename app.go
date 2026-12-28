@@ -60,16 +60,16 @@ func run() error {
 	srv.PrintStartup()
 
 	// Run the server
-	return srv.ListenAndReload(reloads, func() (*server.Server, error) {
-		next := &server.Server{}
+	return srv.ListenAndReload(reloads, func(running *server.Server) (*server.Server, error) {
+		next := running.Successor()
 		_, err := loadSettings(next, output)
 		return next, err
 	})
 }
 
-// loadSettings fills srv, which logs to output, with the settings of the command
-// line, the environment and the settings file, and with the redirection rules. It
-// returns false if the command line asks for something else than a server.
+// loadSettings fills srv, new or a successor, which logs to output, with the
+// settings of the command line, the environment and the settings file, and with the
+// redirection rules. It returns false if the command line asks for no server.
 func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 	serve := false
 
@@ -403,6 +403,11 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	settingsFile, contents, text, err := readSettingsFile(v, srv)
 	if err != nil {
 		return err
+	}
+
+	// Without the file, the settings it had would go back to their defaults
+	if settingsFile == "" && srv.SettingsFile != "" {
+		return fmt.Errorf("settings file %q is gone: put it back, or restart the server to run without it", srv.SettingsFile)
 	}
 
 	srv.SettingsFile = settingsFile
