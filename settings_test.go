@@ -501,7 +501,10 @@ func settingsWordJourneys(t *testing.T, bin string) {
 		args []string
 		want []string
 	}{
-		{"the help flag", []string{"--help"}, []string{"Usage:", "--path"}},
+		{"the help flag", []string{"--help"}, []string{
+			"Usage:", "--path",
+			`require JWT tokens to carry the claims "exp" and "iat", and check them and "nbf", if present, against the current time`,
+		}},
 		{"the short help flag", []string{"-h"}, []string{"Usage:", "--path"}},
 		{"the help flag next to a word", []string{"site-fake", "--help"}, []string{"Usage:", "--path"}},
 		{"the version flag", []string{"--version"}, nil},
