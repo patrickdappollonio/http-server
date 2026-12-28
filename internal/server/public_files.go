@@ -483,10 +483,9 @@ type shownPart struct {
 // folder is served.
 var shownBefore sync.Map
 
-// pathOf returns the path inside the served folder of folder, which is free of
-// links, if visitors are shown it. It fails with errUnsure if it can't tell, if
-// they were shown it before, or if they are shown a folder above it only: one of
-// them can change what is there.
+// pathOf returns the path inside the served folder of folder, a path free of
+// links, if visitors are shown it. It fails with errUnsure if it can't tell, or
+// if they were shown it before.
 func (f *shownFolders) pathOf(folder string) (string, bool, error) {
 	inside, start, err := f.find(folder)
 	if err != nil {
@@ -525,6 +524,7 @@ func (f *shownFolders) find(folder string) (string, string, error) {
 			return inside, top, err
 		}
 		if ok {
+			// Someone who can write there can change what is mounted at folder.
 			return "", "", errUnsure
 		}
 
@@ -578,8 +578,6 @@ func (f *shownFolders) readParts() error {
 
 // pathByMounts is find for folder alone, whatever is above it, by the mount it is
 // on. If visitors are not shown folder, it returns the top of that mount instead.
-// It fails with errUnsure if another folder is at the path inside: a mount covers
-// it, or the system gives no paths on the device, as for NFS.
 func (f *shownFolders) pathByMounts(folder string) (string, string, bool, error) {
 	found, top, err := findOnDevice(f.mounts, folder)
 	if err != nil {
@@ -593,6 +591,7 @@ func (f *shownFolders) pathByMounts(folder string) (string, string, bool, error)
 		}
 		inside := filepath.Join(part.inside, below)
 		if !isSameFile(folder, filepath.Join(f.root, inside)) {
+			// A mount covers it, or the system tells no paths on a device, as for NFS.
 			err = errUnsure
 			continue
 		}
