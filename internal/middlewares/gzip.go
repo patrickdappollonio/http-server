@@ -3,7 +3,9 @@ package middlewares
 import (
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/gzhttp"
 	"github.com/klauspost/compress/gzhttp/writer"
@@ -15,8 +17,16 @@ import (
 // Gzip is a middleware that compresses answers for the visitors who accept it.
 // The ETag of a compressed answer is the one next gives it with the name of the
 // compression at its end, such as "abc-gzip". Next only sees its own ETags.
+// An answer that ends before the Content-Length that next gave it breaks the
+// connection, as it does without compression.
 func Gzip(next http.Handler) http.Handler {
-	compressed := compress(next)
+	compressed := compress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := &lengthWriter{ResponseWriter: w}
+		next.ServeHTTP(answer, r)
+		if answer.missing > 0 {
+			cutOff(w)
+		}
+	}))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		known := r.Header.Get("If-None-Match")
@@ -118,6 +128,47 @@ func (w *headWriter) WriteHeader(statusCode int) {
 	if length := w.Header().Get("Content-Length"); length != "" && length != "0" {
 		w.ResponseWriter.Write([]byte{0})
 	}
+}
+
+// lengthWriter counts down what an answer still owes to its Content-Length.
+type lengthWriter struct {
+	http.ResponseWriter
+	missing     int64
+	wroteHeader bool
+}
+
+// WriteHeader implements the http.ResponseWriter interface.
+func (w *lengthWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
+			w.missing = length
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+// Write implements the http.ResponseWriter interface.
+func (w *lengthWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.missing -= int64(n)
+	return n, err
+}
+
+// cutOff makes the server close the connection of w in place of ending the
+// answer, without a line in the log of its own.
+func cutOff(w http.ResponseWriter) {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0)); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// Unwrap returns the http.ResponseWriter that the log counts the bytes of.
+func (lrw *logResponseWriter) Unwrap() http.ResponseWriter {
+	return lrw.rw
 }
 
 // notModifiedWriter names in a 304 answer the compressed copy that the visitor
