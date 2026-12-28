@@ -958,10 +958,6 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 
 		for number := n.Line + 1; number <= last; number++ {
 			written := strings.TrimLeft(lines[number-1], " \t")
-			if strings.HasPrefix(written, "#") {
-				break
-			}
-
 			if name := settingAtStart(written, known); name != "" {
 				problems = append(problems, fmt.Errorf(
 					"line %d of the settings file %q begins with the name of the %q setting, without a colon after it, so it is read as more text of the value above it: add the colon, or put that value in quotes if the line is part of its text",
