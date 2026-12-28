@@ -287,9 +287,8 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 // for a writer.
 const openWithoutWaiting = os.O_RDONLY | syscall.O_NONBLOCK
 
-// openUnleased calls open with openWithoutWaiting. If another program holds a
-// lease on the file, it waits until that program gives the lease up, which
-// Linux makes it do within the time set for the system.
+// openUnleased calls open with openWithoutWaiting, and waits out a lease that
+// another program holds on the file: Linux makes that program give it up.
 func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
 	f, busy := open(openWithoutWaiting)
 	if runtime.GOOS != "linux" || !errors.Is(busy, syscall.EAGAIN) {
@@ -406,7 +405,7 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 				return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
 			}
 		}
-		return "", location, nil
+		return "", location, nil //nolint:nilerr // a page that no link leads to needs no served folder
 	}
 
 	// The operator chose the page, but not where links in the served folder lead.
@@ -460,9 +459,8 @@ func pathInFolder(root string, info os.FileInfo, location string) (string, bool,
 	}
 }
 
-// pathByMounts is pathInFolder for a location that a mount of a folder below
-// root leads to: no folder above such a location is root. Only Linux tells. It
-// fails with errReplaced if a link took the place of a folder of location.
+// pathByMounts is pathInFolder for where a mount of a folder below root leads,
+// on Linux. It fails with errReplaced if a link replaced a folder of location.
 func pathByMounts(root, location string) (string, bool, error) {
 	if runtime.GOOS != "linux" {
 		return "", false, nil
@@ -470,7 +468,7 @@ func pathByMounts(root, location string) (string, bool, error) {
 
 	served, _, err := mountOf(root)
 	if err != nil {
-		return "", false, nil
+		return "", false, nil //nolint:nilerr // what can't be told from the mounts is left to the folders above location
 	}
 	parent := filepath.Dir(location)
 	reached, opened, err := mountOf(parent)
@@ -485,7 +483,7 @@ func pathByMounts(root, location string) (string, bool, error) {
 
 	mounts, err := readMounts()
 	if err != nil {
-		return "", false, nil
+		return "", false, nil //nolint:nilerr // what can't be told from the mounts is left to the folders above location
 	}
 	mount, known := mounts[reached]
 	if !known {
@@ -532,12 +530,12 @@ func readMounts() (map[string]mounted, error) {
 	}
 
 	// Linux writes a space in a path, and what else would end it, as an octal code.
-	path := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
 	mounts := map[string]mounted{}
 	for line := range strings.Lines(string(text)) {
 		if fields := strings.Fields(line); len(fields) > 4 {
-			mounts[fields[0]] = mounted{device: fields[2], folder: path.Replace(fields[3]), point: path.Replace(fields[4])}
+			mounts[fields[0]] = mounted{device: fields[2], folder: unescape.Replace(fields[3]), point: unescape.Replace(fields[4])}
 		}
 	}
 	return mounts, nil
@@ -709,9 +707,8 @@ func readLink(folder, location string) (string, error) {
 }
 
 // readsAsElsewhere returns true if link, in folder, leads to something else
-// than its text does. Links of /proc to the folders of a process in another
-// container, or with mounts of its own, do: their text is a path for that
-// process. Their size is not the length of their text, unlike that of most links.
+// than its text does, as the links of /proc to the folders of another process
+// can. The size of those is not the length of their text, unlike most links.
 func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool, error) {
 	if runtime.GOOS != "linux" || info.Size() == int64(len(text)) {
 		return false, nil
@@ -726,7 +723,7 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 	}
 	read, err := os.Stat(text)
 	if err != nil || !os.SameFile(linked, read) {
-		return true, nil
+		return true, nil //nolint:nilerr // a text that leads nowhere does not say where the link leads
 	}
 
 	// One folder holds other files for a process that has other mounts below it.
@@ -742,11 +739,10 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool,
 // package does not have it for every processor.
 const oPath = 0x200000
 
-// mountOf returns the number that Linux gives the mount that location is on,
-// and the path of what it opened there, which is another one behind a link. A
-// process with mounts of its own has other numbers for all of them.
+// mountOf returns the number of the mount that location is on, which differs
+// for a process with other mounts, and the path Linux has for what it opened.
 func mountOf(location string) (string, string, error) {
-	f, err := os.OpenFile(location, oPath, 0)
+	f, err := os.OpenFile(location, oPath, 0) //nolint:gosec // only refers to what is there; files are opened through os.Root
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
