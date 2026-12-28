@@ -758,6 +758,135 @@ func TestFolderOfAProcessWithItsOwnMountsIsTheOneServed(t *testing.T) {
 	wantNotFound(t, addr, "/own.txt")
 }
 
+// Inside another process's root, _redirections as a link with a full path or
+// with steps back (..) past that root must never read the server's own files or
+// log any line from them, and must stop startup or reject a reload.
+func TestRedirectionsLinkInsideAnotherProcessRootIsRefused(t *testing.T) {
+	const secretLine = "root:x:0:0:secretline"
+
+	climbToHost := func(abs string) string {
+		return strings.Repeat("../", 12) + strings.TrimPrefix(abs, "/")
+	}
+
+	hostDir := t.TempDir()
+	hostRules := filepath.Join(hostDir, "rules")
+	hostSecret := filepath.Join(hostDir, "secret")
+	writeFiles(t, hostDir, map[string]string{
+		"rules":  "/old /ours temporary\n",
+		"secret": secretLine + "\n",
+	})
+
+	t.Run("at startup", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			target string
+		}{
+			{name: "full-path link to valid server rules", target: hostRules},
+			{name: "full-path link to a server file with invalid syntax", target: hostSecret},
+			{name: "relative link stepping back past the container root", target: climbToHost(hostSecret)},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				container := t.TempDir()
+				writeFiles(t, filepath.Join(container, "site"), map[string]string{"page.txt": "page"})
+				link(t, tt.target, filepath.Join(container, "site"), "_redirections")
+				pid, _ := otherRoot(t, container)
+
+				s := &Server{Path: fmt.Sprintf("/proc/%d/root/site", pid), Port: 5000, ETagMaxSize: "5M", LogOutput: io.Discard}
+				if err := s.Validate(); err != nil {
+					t.Fatalf("Validate() returned unexpected error: %v", err)
+				}
+				err := s.LoadRedirectionsIfEnabled()
+				if err == nil {
+					t.Fatalf("LoadRedirectionsIfEnabled() = nil, want an error refusing the link")
+				}
+				if strings.Contains(err.Error(), secretLine) {
+					t.Errorf("LoadRedirectionsIfEnabled() error exposed %q: %v", secretLine, err)
+				}
+			})
+		}
+	})
+
+	t.Run("on reload", func(t *testing.T) {
+		container := t.TempDir()
+		siteDir := filepath.Join(container, "site")
+		writeFiles(t, siteDir, map[string]string{
+			"page.txt":      "page",
+			"_redirections": "/old /theirs temporary\n",
+			"rules.txt":     "/old /updated temporary\n",
+		})
+		pid, _ := otherRoot(t, container)
+		servedPath := fmt.Sprintf("/proc/%d/root/site", pid)
+
+		var logged serverLog
+		load := func(s *Server) error {
+			s.Path, s.Port, s.ETagMaxSize, s.LogOutput = servedPath, 5000, "5M", &logged
+			if err := s.Validate(); err != nil {
+				return err
+			}
+			return s.LoadRedirectionsIfEnabled()
+		}
+
+		first, site := &Server{}, &reloadable{}
+		if err := load(first); err != nil {
+			t.Fatal(err)
+		}
+		if err := site.use(first); err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(site)
+		t.Cleanup(ts.Close)
+		addr := ts.Listener.Addr().String()
+
+		if got := get(t, addr, "/old"); got.header.Get("Location") != "/theirs" {
+			t.Fatalf("GET /old after startup = %d to %q, want /theirs", got.status, got.header.Get("Location"))
+		}
+
+		rejected := []struct {
+			name   string
+			target string
+		}{
+			{name: "full-path link to valid server rules", target: hostRules},
+			{name: "full-path link to a server file with invalid syntax", target: hostSecret},
+			{name: "relative link stepping back past the container root", target: climbToHost(hostSecret)},
+		}
+
+		for _, tt := range rejected {
+			t.Run(tt.name, func(t *testing.T) {
+				relink(t, tt.target, siteDir, "_redirections")
+				earlier := len(logged.String())
+				site.reload(load, nil)
+				text := logged.String()[earlier:]
+
+				if !strings.Contains(text, "Reload not applied") {
+					t.Errorf("reload logged %q, want it to be rejected", text)
+				}
+				if strings.Contains(text, secretLine) {
+					t.Errorf("reload logged %q from the server's own file", secretLine)
+				}
+				if got := get(t, addr, "/old"); got.header.Get("Location") != "/theirs" {
+					t.Errorf("GET /old after rejected reload = %d to %q, want /theirs", got.status, got.header.Get("Location"))
+				}
+			})
+		}
+
+		t.Run("relative link inside the container root is applied", func(t *testing.T) {
+			relink(t, "rules.txt", siteDir, "_redirections")
+			earlier := len(logged.String())
+			site.reload(load, nil)
+			text := logged.String()[earlier:]
+
+			if !strings.Contains(text, "Reload applied") {
+				t.Errorf("reload logged %q, want Reload applied", text)
+			}
+			if got := get(t, addr, "/old"); got.header.Get("Location") != "/updated" {
+				t.Errorf("GET /old after reload = %d to %q, want /updated", got.status, got.header.Get("Location"))
+			}
+		})
+	})
+}
+
 // The link to the root of this process, or of another process with the same
 // files, reads "/" and leads nowhere else: links with full paths on the way to
 // the served folder and inside it are followed, and re-pointing a link in
