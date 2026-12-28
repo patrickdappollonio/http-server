@@ -478,39 +478,67 @@ type shownPart struct {
 	inside string
 }
 
+// shownBefore has the paths, on the way to a custom 404 page, of folders that
+// visitors were shown whole. Links there are visitors' files also once another
+// folder is served.
+var shownBefore sync.Map
+
 // pathOf returns the path inside the served folder of folder, which is free of
-// links, if visitors are shown it. It fails with errUnsure if it can't tell, or
-// if they are shown a folder above it only: one of them can change what is there.
+// links, if visitors are shown it. It fails with errUnsure if it can't tell, if
+// they were shown it before, or if they are shown a folder above it only: one of
+// them can change what is there.
 func (f *shownFolders) pathOf(folder string) (string, bool, error) {
-	if inside, ok := f.pathInRoot(folder); ok || runtime.GOOS != "linux" {
-		return inside, ok, nil
+	inside, start, err := f.find(folder)
+	if err != nil {
+		return "", false, err
 	}
-	if f.mounts == nil {
-		if err := f.readParts(); err != nil {
-			return "", false, err
-		}
+	if start != "" {
+		shownBefore.Store(start, nil)
+		return inside, true, nil
 	}
 
 	for above := folder; ; above = filepath.Dir(above) {
-		inside, top, err := f.pathByMounts(above)
-		if err != nil || above == folder && inside != "" {
-			return inside, err == nil, err
-		}
-		if inside != "" {
+		if _, ok := shownBefore.Load(above); ok {
 			return "", false, errUnsure
 		}
-
-		// Visitors who are shown a folder are shown all below it on its mount.
-		above = top
 		if above == filepath.Dir(above) {
 			return "", false, nil
 		}
 	}
 }
 
-// pathInRoot is pathOf by the folders above folder: one of them is root, maybe
-// by another path, as where letter case makes no difference.
-func (f *shownFolders) pathInRoot(folder string) (string, bool) {
+// find is pathOf for the folder served now. It also returns the first folder on
+// the way that visitors are shown, or an empty path if they are not shown folder.
+func (f *shownFolders) find(folder string) (string, string, error) {
+	if inside, start := f.pathInRoot(folder); start != "" || runtime.GOOS != "linux" {
+		return inside, start, nil
+	}
+	if f.mounts == nil {
+		if err := f.readParts(); err != nil {
+			return "", "", err
+		}
+	}
+
+	for above := folder; ; above = filepath.Dir(above) {
+		inside, top, ok, err := f.pathByMounts(above)
+		if err != nil || ok && above == folder {
+			return inside, top, err
+		}
+		if ok {
+			return "", "", errUnsure
+		}
+
+		// Visitors who are shown a folder are shown all below it on its mount.
+		above = top
+		if above == filepath.Dir(above) {
+			return "", "", nil
+		}
+	}
+}
+
+// pathInRoot is find by the folders above folder: one of them is root, maybe by
+// another path, as where letter case makes no difference.
+func (f *shownFolders) pathInRoot(folder string) (string, string) {
 	for above := folder; ; above = filepath.Dir(above) {
 		found := above == f.root
 		if !found {
@@ -518,11 +546,12 @@ func (f *shownFolders) pathInRoot(folder string) (string, bool) {
 			found = err == nil && os.SameFile(named, f.info)
 		}
 		if found {
-			inside, err := filepath.Rel(above, folder)
-			return inside, err == nil
+			if inside, err := filepath.Rel(above, folder); err == nil {
+				return inside, above
+			}
 		}
 		if above == filepath.Dir(above) {
-			return "", false
+			return "", ""
 		}
 	}
 }
@@ -547,14 +576,14 @@ func (f *shownFolders) readParts() error {
 	return nil
 }
 
-// pathByMounts returns the path inside the served folder of folder by the mount
-// it is on, or an empty one, and the top that findOnDevice returns. It fails with
-// errUnsure if another folder is at that path: a mount covers it, or the system
-// gives no paths on the device, as for NFS.
-func (f *shownFolders) pathByMounts(folder string) (string, string, error) {
+// pathByMounts is find for folder alone, whatever is above it, by the mount it is
+// on. If visitors are not shown folder, it returns the top of that mount instead.
+// It fails with errUnsure if another folder is at the path inside: a mount covers
+// it, or the system gives no paths on the device, as for NFS.
+func (f *shownFolders) pathByMounts(folder string) (string, string, bool, error) {
 	found, top, err := findOnDevice(f.mounts, folder)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
 	for _, part := range f.parts {
@@ -563,12 +592,18 @@ func (f *shownFolders) pathByMounts(folder string) (string, string, error) {
 			continue
 		}
 		inside := filepath.Join(part.inside, below)
-		if isSameFile(folder, filepath.Join(f.root, inside)) {
-			return inside, top, nil
+		if !isSameFile(folder, filepath.Join(f.root, inside)) {
+			err = errUnsure
+			continue
 		}
-		err = errUnsure
+
+		start := folder
+		for ; below != "." && start != top; below = filepath.Dir(below) {
+			start = filepath.Dir(start)
+		}
+		return inside, start, true, nil
 	}
-	return "", top, err
+	return "", top, false, err
 }
 
 // localPath returns the path that location has inside folder, "." for folder
