@@ -84,8 +84,13 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		return "", "", err
 	}
 
-	location, err := evalLinksFrom(nil, root, name, false)
-	if err != nil {
+	links := linkTargets{}
+	location, err := evalLinksFrom(links, root, name, false)
+	if errors.Is(err, fs.ErrPermission) && !links.followed() {
+		// A link that came after that look can lead to what the server can't read:
+		// name itself goes on, as every folder of it is opened without following one.
+		location = filepath.Join(root, name)
+	} else if err != nil {
 		if errors.Is(err, errLoop) {
 			return "", "", fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
@@ -95,7 +100,7 @@ func (s *Server) resolvePublic(name string) (string, string, error) {
 		if isImpossible(name, err) {
 			return "", "", fmt.Errorf("%w: %w", errImpossible, err)
 		}
-		if !hasLink(root, name) {
+		if !links.followed() {
 			return "", "", err
 		}
 
@@ -136,7 +141,13 @@ func usePublic[T any](s *Server, name string, fn func(folder *os.Root, base stri
 			var zero T
 			return zero, err
 		}
-		return useInside(served, inside, fn)
+
+		result, err := useInside(served, inside, fn)
+		if inside != name && errors.Is(err, fs.ErrPermission) {
+			// Behind a link, this is a refusal as in resolvePublic.
+			err = fmt.Errorf("%w: %w", errNotPublic, err)
+		}
+		return result, err
 	})
 }
 
@@ -218,6 +229,16 @@ func withPath(err error, location string) error {
 // openFolder opens the folder called name in parent, unless name is a link.
 func openFolder(parent *os.Root, name string) (*os.Root, error) {
 	folder, err := parent.OpenRoot(name + asFolder)
+	if runtime.GOOS == "linux" && errors.Is(err, fs.ErrPermission) {
+		// That can be about where a link led that is gone again. Opened only to
+		// refer to it, name needs no permission, and is not followed as a link.
+		held, heldErr := parent.OpenFile(name, oPath, 0)
+		if heldErr != nil {
+			return nil, heldErr //nolint:wrapcheck // the error already names the path
+		}
+		defer held.Close()
+		folder, err = os.OpenRoot(pathOf(held) + asFolder)
+	}
 	if metLink(parent, err) {
 		return nil, errReplaced
 	}
@@ -290,11 +311,12 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 const openWithoutWaiting = os.O_RDONLY | syscall.O_NONBLOCK
 
 // openUnleased calls open with openWithoutWaiting, and waits out a lease that
-// another program holds on the file: Linux makes that program give it up.
+// another program holds on the file: Linux makes that program give it up. A
+// missing permission gets a second look, as it can be about where a link led.
 func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
-	f, busy := open(openWithoutWaiting)
-	if runtime.GOOS != "linux" || !errors.Is(busy, syscall.EAGAIN) {
-		return f, busy //nolint:wrapcheck // the error already names the path
+	f, err := open(openWithoutWaiting)
+	if runtime.GOOS != "linux" || !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, fs.ErrPermission) {
+		return f, err //nolint:wrapcheck // the error already names the path
 	}
 
 	// Opened only to refer to it, a named pipe waits for nobody either.
@@ -311,7 +333,7 @@ func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errReplaced
 	}
-	return os.OpenFile("/proc/self/fd/"+strconv.FormatUint(uint64(held.Fd()), 10), os.O_RDONLY, 0) //nolint:wrapcheck // the error already names the path
+	return os.OpenFile(pathOf(held), os.O_RDONLY, 0) //nolint:wrapcheck // the error already names the path
 }
 
 // openChecked opens the file that stat and open find at location, if
@@ -623,9 +645,10 @@ func (s *Server) openNotFoundPage() (*os.File, error) {
 		if served != "" {
 			return useInside(served, location, s.openFileIn)
 		}
-		return s.openChecked(os.Lstat, func(name string) (*os.File, error) {
+		f, err := s.openChecked(os.Lstat, func(name string) (*os.File, error) {
 			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
 		}, location)
+		return f, withPath(err, location)
 	})
 }
 
@@ -693,24 +716,6 @@ func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 	return slices.ContainsFunc(files, func(file os.FileInfo) bool {
 		return os.SameFile(info, file)
 	})
-}
-
-// hasLink returns true if a segment of name, inside root, is a link that can
-// be reached.
-func hasLink(root, name string) bool {
-	location := root
-	for segment := range strings.SplitSeq(name, string(filepath.Separator)) {
-		location = filepath.Join(location, segment)
-
-		info, err := os.Lstat(location) //nolint:gosec // only looks for links; files are opened through os.Root
-		if err != nil {
-			return false
-		}
-		if isLink(info) {
-			return true
-		}
-	}
-	return false
 }
 
 // isImpossible returns true if err, the failure to look up name, means that no
@@ -794,7 +799,7 @@ func keepLink(folder, location string) (string, string, error) {
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
-	kept := keptLink{folder: held, through: "/proc/self/fd/" + strconv.FormatUint(uint64(held.Fd()), 10) + string(filepath.Separator) + filepath.Base(location)}
+	kept := keptLink{folder: held, through: filepath.Join(pathOf(held), filepath.Base(location))}
 
 	target, err := os.Readlink(kept.through)
 	if err != nil || !readsAsElsewhere(folder, kept.through, target) {
@@ -836,6 +841,12 @@ func readsAsElsewhere(folder, link, text string) bool {
 // package does not have it for every processor.
 const oPath = 0x200000
 
+// pathOf returns a path that leads to what f has open, on Linux, whatever its
+// own path leads to by now.
+func pathOf(f *os.File) string {
+	return "/proc/self/fd/" + strconv.FormatUint(uint64(f.Fd()), 10)
+}
+
 // mountOf returns the number of the mount that location is on, which differs
 // for a process with other mounts, and the path Linux has for what it opened.
 func mountOf(location string) (string, string, error) {
@@ -845,12 +856,11 @@ func mountOf(location string) (string, string, error) {
 	}
 	defer f.Close()
 
-	descriptor := strconv.FormatUint(uint64(f.Fd()), 10)
-	opened, err := os.Readlink("/proc/self/fd/" + descriptor)
+	opened, err := os.Readlink(pathOf(f))
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
-	about, err := os.ReadFile("/proc/self/fdinfo/" + descriptor) //nolint:gosec // descriptor is a number
+	about, err := os.ReadFile("/proc/self/fdinfo/" + filepath.Base(pathOf(f)))
 	if err != nil {
 		return "", "", err //nolint:wrapcheck // the error already names the path
 	}
@@ -866,6 +876,16 @@ func mountOf(location string) (string, string, error) {
 // not a link. Paths resolved with the same one agree on where a link leads, also
 // if it is re-pointed in between.
 type linkTargets map[string]string
+
+// followed returns true if a path resolved with l went through a link.
+func (l linkTargets) followed() bool {
+	for _, target := range l {
+		if target != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // evalLinks resolves every link in the absolute path that a setting names.
 // Unlike filepath.EvalSymlinks, it also follows Windows directory junctions. It
