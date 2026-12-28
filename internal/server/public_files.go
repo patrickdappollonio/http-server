@@ -46,6 +46,9 @@ var (
 // errServedFolder is returned for a served folder that can't be looked up.
 var errServedFolder = errors.New("unable to find the served folder")
 
+// errNoMounts is returned where the system tells nothing about mounts.
+var errNoMounts = errors.New("no information about mounts")
+
 // errImpossible is returned for paths that no file can have.
 var errImpossible = errors.New("no file can have this path")
 
@@ -396,6 +399,12 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 // folder and a path inside it, or no folder and the path of a file outside. It
 // fails with errNotPublic if the page can't be shown to visitors.
 func (s *Server) resolveNotFoundPage() (string, string, error) {
+	return s.findNotFoundPage(true)
+}
+
+// findNotFoundPage is resolveNotFoundPage. Without byMounts, it doesn't look at
+// the mounts for a page that no link leads to: startup did, for shownBefore.
+func (s *Server) findNotFoundPage(byMounts bool) (string, string, error) {
 	served, err := filepath.Abs(s.Path)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
@@ -431,7 +440,8 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 
 	// A page that visitors could ask for is opened the way their files are. Any
 	// other is the operator's choice, unless visitors' files hold a link on the way.
-	shown := shownFolders{root: root, info: folder}
+	linked := location != page
+	shown := shownFolders{root: root, info: folder, onlyPaths: !linked && !byMounts}
 	at, isInside, unsure := shown.pathOf(filepath.Dir(location))
 	inside := filepath.Join(at, filepath.Base(location))
 	if isInside && !s.hasFiltered(inside) {
@@ -451,7 +461,7 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 		}
 	}
 
-	if unsure != nil {
+	if linked && unsure != nil {
 		return "", "", unsure
 	}
 	if isInside {
@@ -466,6 +476,9 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 type shownFolders struct {
 	root string
 	info os.FileInfo
+
+	// Don't look at the mounts, or there is nothing to learn about them.
+	onlyPaths bool
 
 	// Read when a folder is not below root by its path.
 	mounts map[string]mounted
@@ -509,11 +522,16 @@ func (f *shownFolders) pathOf(folder string) (string, bool, error) {
 // find is pathOf for the folder served now. It also returns the first folder on
 // the way that visitors are shown, or an empty path if they are not shown folder.
 func (f *shownFolders) find(folder string) (string, string, error) {
-	if inside, start := f.pathInRoot(folder); start != "" || runtime.GOOS != "linux" {
+	if inside, start := f.pathInRoot(folder); start != "" || f.onlyPaths || runtime.GOOS != "linux" {
 		return inside, start, nil
 	}
 	if f.mounts == nil {
-		if err := f.readParts(); err != nil {
+		err := f.readParts()
+		if errors.Is(err, errNoMounts) {
+			f.onlyPaths = true
+			return "", "", nil
+		}
+		if err != nil {
 			return "", "", err
 		}
 	}
@@ -630,6 +648,9 @@ var unescapeMount = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n",
 // readMounts returns the mounts of this process by their number.
 func readMounts() (map[string]mounted, error) {
 	text, err := os.ReadFile("/proc/self/mountinfo")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errNoMounts
+	}
 	if err != nil {
 		return nil, err //nolint:wrapcheck // the error already names the path
 	}
@@ -670,7 +691,7 @@ func findOnDevice(mounts map[string]mounted, location string) (onDevice, string,
 func (s *Server) openNotFoundPage() (*os.File, error) {
 	always := func(error) bool { return true }
 	return lookAgain(always, func() (*os.File, error) {
-		served, location, err := s.resolveNotFoundPage()
+		served, location, err := s.findNotFoundPage(false)
 		if err != nil {
 			return nil, err
 		}
@@ -680,8 +701,21 @@ func (s *Server) openNotFoundPage() (*os.File, error) {
 		f, err := s.openChecked(os.Lstat, func(name string) (*os.File, error) {
 			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
 		}, location)
+		if page, _ := filepath.Abs(s.CustomNotFoundPage); err == nil && location == page && !isAt(f, location) {
+			f.Close()
+			return nil, errReplaced
+		}
 		return f, withPath(err, location)
 	})
+}
+
+// isAt returns false if the system has f by another path than location, a path
+// free of links: something on the way was a link when f was opened. Letter case
+// can differ, and a file that was replaced has a note after its path.
+func isAt(f *os.File, location string) bool {
+	const deleted = " (deleted)"
+	opened, err := os.Readlink(pathOf(f))
+	return err != nil || strings.EqualFold(strings.TrimSuffix(opened, deleted), strings.TrimSuffix(location, deleted))
 }
 
 // isRegular returns true for files with stored content, unlike pipes and
@@ -903,7 +937,7 @@ func mountOf(location string) (string, string, error) {
 			return strings.TrimSpace(number), opened, nil
 		}
 	}
-	return "", "", fmt.Errorf("unable to find the mount of %q", location)
+	return "", "", errNoMounts
 }
 
 // linkTargets has the text of links by their path, and an empty one for what is
