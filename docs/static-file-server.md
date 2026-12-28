@@ -8,9 +8,33 @@ The core nature of `http-server` is to be a static file server. You can serve an
 * **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
 * **Folders the server can't read.** The server opens the served folder and every folder below it on the way to a file, so it needs permission to read each of them, not only to enter them. A folder it can enter but not read (for example, one with mode `0711` owned by another user) and everything inside it answer with an error, and the log names the missing permission. If the served folder itself can't be read, the server stops at startup.
 
-The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't be the configuration or redirections file. It is always sent whole and with the status code set for it, also when a request asks for a part of it or only for a newer version.
+The page set with `--custom-404` can be outside the served folder, but it must be a regular file, and it can't have a name that is hidden from visitors: one that starts with `.http-server`, such as `.http-server-404.html`, or `_redirections` or `_redirects`. A link to such a file can't be used either. It is always sent whole and with the status code set for it, also when a request asks for a part of it or only for a newer version.
 
 The files served are type-hinted and their `Content-Type` header set through this method. File extensions count in any letter case, so `photo.JPG` is served like `photo.jpg`. Every answer carries the header `X-Content-Type-Options: nosniff`, so browsers use that type instead of guessing one: a script or stylesheet only loads in a page if its file has the usual extension. The server also supports `Accept-Ranges` header, meaning you can perform partial requests for bigger files and ensure it's possible to download them in chunks if needed.
+
+## Who can change the settings
+
+The configuration file (`.http-server.yaml`) is read only at startup, from the folder the server starts in. Whoever can write to that folder can place a configuration file there, and it takes effect at the next start. It can, for example, change which folder is served.
+
+If other people can write to the folder you serve, start the server from a folder they cannot write to, and give the served folder with `--path`:
+
+```bash
+cd /etc/http-server
+http-server --path /srv/files
+```
+
+The Docker image starts in the folder it serves, `/html`. Start it in `/` instead:
+
+```bash
+docker run -w / -v /srv/files:/html -p 5000:5000 ghcr.io/patrickdappollonio/docker-http-server:v2 --path /html
+```
+
+Your own configuration file then goes in the start folder. With Docker, add `-v /etc/http-server/settings.yaml:/.http-server.yaml:ro`.
+
+Two settings behave differently with this setup:
+
+* `--custom-404` needs the full path of the page, such as `/html/404.html`.
+* `--custom-css-file` also needs a full path, and the link to the stylesheet comes out wrong: with `/html/theme.css` the pages link to `/html/theme.css` instead of `/theme.css`, so the stylesheet does not load.
 
 ## Slow and idle connections
 

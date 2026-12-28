@@ -16,6 +16,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/patrickdappollonio/http-server/internal/common"
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -82,7 +83,7 @@ func run() error {
 
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
-				return fmt.Errorf("unable to validate configuration: %w", err)
+				return fmt.Errorf("unable to validate configuration: %w", withoutValues(cmd.Flags(), err))
 			}
 
 			// Add custom CSS file to skip force download list if specified
@@ -220,6 +221,9 @@ var bindingAliases = map[string][]string{
 // quotes the offending text after it, so only the first match is used.
 var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 
+// reYAMLRepeated finds the line of a name the parser met for the second time.
+var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
+
 // readSettingsFile loads the settings file from the working directory
 // into v and its identity into srv, and returns its absolute path and its
 // contents, or an empty path if there is no settings file. A file that exists
@@ -257,6 +261,11 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 
+	// Without an extension, it can be a folder that has nothing to do with the settings
+	if name == configFilePrefix && info.IsDir() {
+		return "", nil, nil
+	}
+
 	// Reading a pipe or a device would wait for data that may never come
 	if !info.Mode().IsRegular() {
 		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
@@ -268,7 +277,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 	}
 	srv.LoadedSettings = loaded
 
-	var contents, next yaml.Node
+	var contents yaml.Node
 
 	documents := yaml.NewDecoder(bytes.NewReader(data))
 
@@ -279,28 +288,66 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 	// An empty file has no document to read
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, invalidYAML(path, err)
+		return "", nil, invalidYAML(path, &contents, err)
 	}
 
-	// Only the first document is loaded, and the rest would be ignored
-	switch err := documents.Decode(&next); {
-	case err == nil:
-		return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
-	case !errors.Is(err, io.EOF):
-		return "", nil, invalidYAML(path, err)
-	}
+	// Only the first document is loaded, so settings in the rest would be ignored
+	for {
+		var next yaml.Node
 
-	return path, &contents, nil
+		err := documents.Decode(&next)
+		if errors.Is(err, io.EOF) {
+			return path, &contents, nil
+		}
+
+		if err != nil {
+			return "", nil, invalidYAML(path, &contents, err)
+		}
+
+		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
+			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+		}
+	}
 }
 
-// invalidYAML describes a parse error of the settings file by its line alone.
+// invalidYAML describes a parse error of the settings file without quoting it.
 // The YAML library can give a line far from the mistake, before or after it.
-func invalidYAML(path string, err error) error {
+func invalidYAML(path string, contents *yaml.Node, err error) error {
+	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
+		if line := repeatedSettingLine(contents); line != "" {
+			return fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %s: keep only one", path, line)
+		}
+
+		return fmt.Errorf("unable to parse settings file %q: a value repeats a name, again on line %s: a setting takes a single value or a list of them, not a mapping", path, m[1])
+	}
+
+	if strings.HasPrefix(err.Error(), "yaml: unknown anchor ") {
+		return fmt.Errorf("unable to parse settings file %q: it uses a YAML alias that is not defined: a value that starts with \"*\" needs quotes around it", path)
+	}
+
 	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
 		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %s, which may not be the line with the mistake", path, m[1])
 	}
 
 	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
+}
+
+// repeatedSettingLine returns the line where the settings file repeats the name of
+// a setting, or an empty string if only the values inside it repeat names.
+func repeatedSettingLine(contents *yaml.Node) string {
+	// Values that stay as nodes are not checked for repeated names
+	var settings map[string]yaml.Node
+
+	err := contents.Decode(&settings)
+	if err == nil {
+		return ""
+	}
+
+	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
+		return m[1]
+	}
+
+	return ""
 }
 
 // withoutPath drops the operation and path a file system error carries,
@@ -333,6 +380,8 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 
+	onlyFromSystem := usernameOnlyFromSystem(v, flags)
+
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound
 		if _, ok := ignoredFlags[f.Name]; ok {
@@ -346,17 +395,13 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 		if f.Name == usernameSetting && !usernameVariableSet(f) {
 			// The system can set USERNAME, so it doesn't make up for a mistake in the file
-			if _, err := fileSetting(v, f, settingsFile); err != nil {
+			if _, err := fileSetting(v, f, contents, settingsFile); err != nil {
 				problems = append(problems, err)
-				return
-			}
-
-			if ambientUsername(v, flags, settingsFile) {
 				return
 			}
 		}
 
-		setting, err := lookupSetting(v, f, settingsFile)
+		setting, err := lookupSetting(v, f, contents, settingsFile)
 		if err != nil {
 			problems = append(problems, err)
 			return
@@ -366,10 +411,18 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 			return
 		}
 
+		_ = flags.SetAnnotation(f.Name, sourceAnnotation, []string{setting.source}) // only fails for a flag that doesn't exist
+
 		if err := applySetting(flags, f, setting.value); err != nil {
-			problems = append(problems, fmt.Errorf("invalid value %q for the %q setting, read from %s: %w", setting.value, f.Name, setting.source, err))
+			problems = append(problems, err)
 		}
 	})
+
+	if size := flags.Lookup(etagSizeSetting); size != nil {
+		if _, err := common.ParseSize(size.Value.String()); err != nil {
+			problems = append(problems, unusableValue(size, err.Error()))
+		}
+	}
 
 	flags.VisitAll(func(f *pflag.Flag) {
 		list, ok := f.Value.(pflag.SliceValue)
@@ -382,7 +435,81 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
+	// A login that could not be read would also look incomplete
+	if len(problems) == 0 {
+		problems = loginProblems(flags, onlyFromSystem)
+	}
+
 	return errors.Join(problems...)
+}
+
+// sourceAnnotation marks a flag with where its value was read from.
+const sourceAnnotation = "http-server-source"
+
+// settingSource returns where the value given for a setting was read from, for
+// error messages.
+func settingSource(f *pflag.Flag) string {
+	if source := f.Annotations[sourceAnnotation]; len(source) > 0 {
+		return source[0]
+	}
+
+	return "the command line"
+}
+
+// unusableValue reports a setting whose value can't be used, by its name, where
+// it was read from and what it accepts.
+func unusableValue(f *pflag.Flag, accepted string) error {
+	return fmt.Errorf(
+		"the value of the %q setting, read from %s, cannot be used, and is not shown because it may hold a secret: %s",
+		f.Name, settingSource(f), accepted,
+	)
+}
+
+// withoutValues rewrites the problems that validating the server found in
+// single settings, whose messages include the value.
+func withoutValues(flags *pflag.FlagSet, err error) error {
+	found, ok := errors.AsType[*server.MultiError](err)
+	if !ok {
+		return err
+	}
+
+	for i, problem := range found.Errors {
+		invalid, ok := errors.AsType[*server.ValidationError](problem)
+		if !ok {
+			continue
+		}
+
+		if f := flags.Lookup(invalid.Field); f != nil {
+			if accepted := acceptedValue(f, invalid); accepted != "" {
+				found.Errors[i] = unusableValue(f, accepted)
+			}
+		}
+	}
+
+	return found
+}
+
+// acceptedValue describes what the setting that broke a validation rule
+// accepts, or returns an empty string for a conflict between settings.
+func acceptedValue(f *pflag.Flag, invalid *server.ValidationError) string {
+	switch invalid.Tag {
+	case "required":
+		return "must not be empty or zero"
+	case "min":
+		return "must be at least " + invalid.Param
+	case "max":
+		if f.Value.Type() == "string" {
+			return "must have at most " + invalid.Param + " characters"
+		}
+
+		return "must be at most " + invalid.Param
+	case "ispathprefix":
+		return "must start and end with a forward slash, with only letters, digits, dashes, underscores and single slashes in between"
+	case "file":
+		return "must be a file that exists"
+	}
+
+	return ""
 }
 
 // knownSettings returns the names of the flags that are settings.
@@ -401,12 +528,12 @@ func knownSettings(flags *pflag.FlagSet) []string {
 // and the long ones that text editors put in its place.
 const dashes = "-\u2013\u2014"
 
-// reDashItem matches a dash that starts a list item after a comma, a space
-// or a quote.
-var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]`)
+// reDashItem matches a dash after a comma, a space or a quote, with text right
+// after it as in a flag, and not with a space as in "Q1 - report.pdf".
+var reDashItem = regexp.MustCompile(`[,\s"'][` + dashes + `]+[^` + dashes + `\s,"]`)
 
-// valueMistakes reports each value in args that its flag accepts and that is
-// a mistake all the same, without the value when it may hold a secret.
+// valueMistakes reports, without the value, each value in args that its flag
+// accepts and that is a mistake all the same.
 func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	var problems []error
 
@@ -484,11 +611,8 @@ func flagError(known []string, err error) error {
 		f := invalid.GetFlag()
 		msg := fmt.Sprintf("invalid value for the %q flag", "--"+f.Name)
 
-		switch f.Value.Type() {
-		case "bool":
-			msg += ": must be true or false"
-		case "int":
-			msg += ": must be a whole number"
+		if accepted := acceptedType(f); accepted != "" {
+			msg += ": " + accepted
 		}
 
 		// With one dash, -password is the -p flag with the value "assword"
@@ -537,8 +661,8 @@ func unknownFlagError(name string, known []string) error {
 	return errors.New(msg)
 }
 
-// secretSettings are the settings whose value is never printed.
-var secretSettings = []string{usernameSetting, passwordSetting, "jwt-key"}
+// secretSettings are the parts of a login, where a blank value is a mistake.
+var secretSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
 
 // reSettingName matches text that looks like the name of a setting.
 var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -548,6 +672,11 @@ var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 // "passwordsecret".
 func printableName(name string, known []string) bool {
 	if !reSettingName.MatchString(name) {
+		return false
+	}
+
+	// "pass" and "jwt" are what people shorten the secret settings to
+	if len(name) > len("pass") && server.MayHoldSecret(name) && closestSetting(name, known) == "" {
 		return false
 	}
 
@@ -584,13 +713,9 @@ func intendedSetting(text string, known []string) string {
 }
 
 // pathMistake describes a path given to a flag as written that is not a
-// directory, leaving the path out when it may hold a secret, or returns nil.
+// directory, without the path, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
-	if f.Name != pathSetting {
-		return nil
-	}
-
-	if info, err := os.Stat(path); err == nil && info.IsDir() { //nolint:gosec // the path comes from whoever starts the server
+	if f.Name != pathSetting || isDirectory(path) {
 		return nil
 	}
 
@@ -600,21 +725,24 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", short, "--"+guess)
 	}
 
-	if !server.MayHoldSecret(path) {
-		flag := "--" + f.Name
-		if !strings.HasPrefix(written, "--") {
-			flag = short
-		}
-
-		return fmt.Errorf("the path %q given to the %q flag is not a directory", path, flag)
+	flag := "--" + f.Name
+	if !strings.HasPrefix(written, "--") {
+		flag = short
 	}
 
-	msg := fmt.Sprintf("the %q setting given in the command line is not a directory, and is not shown because it may hold a secret", f.Name)
+	msg := fmt.Sprintf("the %q setting given to the %q flag is not a directory, and is not shown because it may hold a secret", f.Name, flag)
 	if guess := intendedSetting(path, known); guess != "" {
 		msg += fmt.Sprintf("; if you meant the %q setting, write it as a flag, as in %q", guess, "--"+guess)
 	}
 
 	return errors.New(msg)
+}
+
+// isDirectory reports whether path leads to a directory.
+func isDirectory(path string) bool {
+	info, err := os.Stat(path) //nolint:gosec // the path comes from whoever starts the server
+
+	return err == nil && info.IsDir()
 }
 
 // settingEnvNames lists the environment variables a flag can be set from,
@@ -645,6 +773,8 @@ const (
 	pathSetting     = "path"
 	usernameSetting = "username"
 	passwordSetting = "password"
+	jwtKeySetting   = "jwt-key"
+	etagSizeSetting = "etag-max-size"
 
 	// ambientUsernameVar is set to the name of the logged in user by Windows
 	// and some Linux desktops, and also happens to be the environment
@@ -660,25 +790,50 @@ func usernameVariableSet(username *pflag.Flag) bool {
 	})
 }
 
-// ambientUsername reports whether USERNAME, which the system sets, is the only
-// username left besides the operator's variables, and no password goes with it.
-func ambientUsername(v *viper.Viper, flags *pflag.FlagSet, settingsFile string) bool {
-	if os.Getenv(ambientUsernameVar) == "" {
-		return false
+// usernameOnlyFromSystem reports whether USERNAME, which the system can set, is
+// the only place a username comes from.
+func usernameOnlyFromSystem(v *viper.Viper, flags *pflag.FlagSet) bool {
+	username := flags.Lookup(usernameSetting)
+
+	return username != nil && !username.Changed && !usernameVariableSet(username) &&
+		os.Getenv(ambientUsernameVar) != "" && v.GetString(usernameSetting) == ""
+}
+
+// loginProblems reports a username that comes only from USERNAME and has no
+// password, and each part of a login given without a value. They are not a
+// mistake next to another complete login, and such a USERNAME is then dropped.
+func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
+	username, _ := flags.GetString(usernameSetting)
+	password, _ := flags.GetString(passwordSetting)
+	key, _ := flags.GetString(jwtKeySetting)
+
+	if key != "" && password == "" && onlyFromSystem {
+		_ = flags.Set(usernameSetting, "") // a text flag takes any value
 	}
 
-	if v.GetString(usernameSetting) != "" {
-		return false
+	if key != "" || username != "" && password != "" {
+		return nil
 	}
 
-	password := flags.Lookup(passwordSetting)
-	if password.Changed {
-		return password.Value.String() == ""
+	var problems []error
+
+	if onlyFromSystem {
+		problems = append(problems, fmt.Errorf(
+			"the environment variable %[1]s sets a username without a password: give a password, or clear %[1]s: remove the variable, as an empty one also stops the server (Windows and some desktops set it to the name of the logged in user)",
+			ambientUsernameVar,
+		))
 	}
 
-	setting, _ := lookupSetting(v, password, settingsFile)
+	for _, name := range secretSettings {
+		if f := flags.Lookup(name); f != nil && f.Changed && f.Value.String() == "" {
+			problems = append(problems, fmt.Errorf(
+				"the %q setting read from %s is empty: give it a value or remove it (without a username, a password or a JWT key, the server starts without a login)",
+				name, settingSource(f),
+			))
+		}
+	}
 
-	return setting.value == ""
+	return problems
 }
 
 // unknownSettings reports the settings in the settings file that do not
@@ -850,27 +1005,45 @@ type settingValue struct {
 	found         bool
 }
 
-// lookupSetting finds the value of a flag that was not given in the command
-// line, from the environment first and the settings file after. Empty environment
-// variables count as not set, and errors never include the value: it can be secret.
-func lookupSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
+// lookupSetting finds the value of a flag not given in the command line: in the
+// environment first and the settings file after. A blank value counts as not set, but
+// for a secret setting when no variable has a value. Errors never include the value.
+func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
+	var blank settingValue
+
 	for _, name := range settingEnvNames(f) {
-		if value := os.Getenv(name); value != "" {
-			return settingValue{value, "the environment variable " + name, true}, nil
+		value, present := os.LookupEnv(name)
+		setting := settingValue{value, "the environment variable " + name, true}
+
+		if value != "" {
+			return setting, nil
+		}
+
+		if present && !blank.found && slices.Contains(secretSettings, f.Name) {
+			blank = setting
 		}
 	}
 
-	return fileSetting(v, f, settingsFile)
+	if blank.found {
+		return blank, nil
+	}
+
+	return fileSetting(v, f, contents, settingsFile)
 }
 
 // fileSetting finds the value of a flag in the settings file, and returns the
 // same as lookupSetting.
-func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingValue, error) {
-	if !v.IsSet(f.Name) {
-		return settingValue{}, nil
-	}
-
+func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	source := fmt.Sprintf("the settings file %q", settingsFile)
+
+	// viper says that a name without a value is not set
+	if !v.IsSet(f.Name) {
+		written := slices.ContainsFunc(topLevelEntries(contents), func(entry settingsEntry) bool {
+			return strings.EqualFold(entry.key.Value, f.Name)
+		})
+
+		return settingValue{source: source, found: written && slices.Contains(secretSettings, f.Name)}, nil
+	}
 
 	switch raw := v.Get(f.Name).(type) {
 	case []any:
@@ -906,37 +1079,36 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, settingsFile string) (settingVal
 		return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
 	}
 
-	return settingValue{v.GetString(f.Name), source, true}, nil
+	value := v.GetString(f.Name)
+
+	return settingValue{value, source, value != "" || slices.Contains(secretSettings, f.Name)}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
 // settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
-	switch f.Value.Type() {
-	case "bool":
-		// Accept the words that settings files and environments commonly
-		// use besides what strconv understands
-		switch strings.ToLower(value) {
-		case "yes", "on":
-			value = "true"
-		case "no", "off":
-			value = "false"
-		}
-
-		if err := flags.Set(f.Name, value); err != nil {
-			return errors.New("must be true or false (yes, no, on and off also work)")
-		}
-
-		return nil
-
-	case "int":
-		if err := flags.Set(f.Name, value); err != nil {
-			return errors.New("must be a whole number")
-		}
-
-		return nil
+	if f.Name == pathSetting && !isDirectory(value) {
+		return unusableValue(f, "it is not a directory")
 	}
 
-	//nolint:wrapcheck // the flag set already names the flag
-	return flags.Set(f.Name, value)
+	if err := flags.Set(f.Name, value); err != nil {
+		return unusableValue(f, acceptedType(f))
+	}
+
+	return nil
+}
+
+// acceptedType describes the values a flag can be set to, or returns an empty
+// string for text, which can be anything.
+func acceptedType(f *pflag.Flag) string {
+	switch f.Value.Type() {
+	case "bool":
+		return "must be true or false (1 and 0 also work)"
+	case "int":
+		return "must be a whole number"
+	case "stringSlice":
+		return "must be a list separated by commas, where an item with a quote or a comma is inside quotes"
+	}
+
+	return ""
 }
