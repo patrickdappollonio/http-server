@@ -1745,23 +1745,25 @@ func settingsListJourneys(t *testing.T, bin string) {
 	}
 
 	empties := []struct {
-		name string
-		run  settingsRun
+		name   string
+		run    settingsRun
+		source string
 	}{
-		{"a list in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [jpg, \"\"]\n"}}},
-		{"a list of one in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\"\"]\n"}}},
+		{"a list in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [jpg, \"\"]\n"}}, "the settings file"},
+		{"a list of one in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\"\"]\n"}}, "the settings file"},
 		{"a list with nothing after the dash in the settings file", settingsRun{Files: map[string]string{
 			file: "force-download-extensions:\n  - jpg\n  -\n",
-		}}},
-		{"a list with only a space in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\" \", jpg]\n"}}},
-		{"text in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: jpg,,pdf\n"}}},
-		{"the environment", settingsRun{Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,"}}},
-		{"the command line", settingsRun{Args: []string{"--force-download-extensions", ",jpg"}}},
+		}}, "the settings file"},
+		{"a list with only a space in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: [\" \", jpg]\n"}}, "the settings file"},
+		{"text in the settings file", settingsRun{Files: map[string]string{file: "force-download-extensions: jpg,,pdf\n"}}, "the settings file"},
+		{"the environment", settingsRun{Env: []string{"FORCE_DOWNLOAD_EXTENSIONS=jpg,"}}, "the environment variable FORCE_DOWNLOAD_EXTENSIONS"},
+		{"the environment under the longer name", settingsRun{Env: []string{"FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS=jpg, ,pdf"}}, "the environment variable FILE_SERVER_FORCE_DOWNLOAD_EXTENSIONS"},
+		{"the command line", settingsRun{Args: []string{"--force-download-extensions", ",jpg"}}, "the command line"},
 	}
 
 	for _, tt := range empties {
-		t.Run("an empty item in "+tt.name+" stops startup naming the setting", func(t *testing.T) {
-			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"force-download-extensions\"", "empty item")
+		t.Run("an empty item in "+tt.name+" stops startup naming the setting and where it was read from", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"force-download-extensions\"", "empty item", tt.source)
 		})
 	}
 
