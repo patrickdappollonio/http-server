@@ -2530,6 +2530,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key after an empty line", "title: My site\n\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
 		{"a JWT key under a value on a line of its own", "title:\n  My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
 		{"a JWT key under a value with a tag", "title: !!str My site\n  jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key under a value that comes after a tag and a comment", "title: !!str\n  # a note\n  My site\n  jwt-key my-secret-fake\n", "line 4", "jwt-key"},
+		{"a JWT key under a value that comes after an anchor and a comment", "title: &name\n  # a note\n  My site\n  jwt-key my-secret-fake\n", "line 4", "jwt-key"},
 		{"a JWT key between two settings", "cors: true\ntitle: My site\n  jwt-key my-secret-fake\ngzip: true\n", "line 3", "jwt-key"},
 		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key my-secret-fake\n  - png\n", "line 3", "jwt-key"},
 		{"a JWT key inside a list in brackets", "force-download-extensions: [jpg\n  jwt-key my-secret-fake, png]\n", "line 2", "jwt-key"},
