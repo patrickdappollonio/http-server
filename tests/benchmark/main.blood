@@ -153,8 +153,9 @@ priv fn read_clock(clock: i32) -> u64 needs { CpuClock } fails { Failure } {
     ts.sec.to_u64() * 1_000_000_000 + ts.nsec.to_u64()
 }
 
-priv fn receive(fd: std.os.Fd, mut poller: std.sys.Poller, mut buffer: std.bytes.Bytes, limit: u64)
+priv fn receive(group: ClientGroup, fd: std.os.Fd, mut poller: std.sys.Poller, mut buffer: std.bytes.Bytes, limit: u64)
     needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    group.check_active()?
     let events: Vec<std.sys.PollEvent> = []
     if std.sys.Poll.wait(mut poller, mut events, .Some(6_000_000_000))? == 0 {
         fail Failure { message: "response timed out" }
@@ -173,14 +174,15 @@ priv fn header(headers: str, name: str) -> Option<str> {
     if values.is_empty() { .None } else { .Some(std.text.join(values, ", ")) }
 }
 
-priv fn request(fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut rx: std.bytes.Bytes) -> f64
+priv fn request(group: ClientGroup, fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut rx: std.bytes.Bytes) -> f64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    group.check_active()?
     rx.clear()
     let start = std.sys.Clock.now()
     std.sys.Net.send(fd, "GET ${work.target} HTTP/1.1\r\nHost: fixture.test\r\nAccept-Encoding: identity\r\n\r\n")?
     while std.bytes.find(rx, 0, rx.len(), "\r\n\r\n") == rx.len() {
         if rx.len() >= http.MAX_REPLY_HEAD { fail Failure { message: "response headers too large" } }
-        receive(fd, mut poller, mut rx, 8192)?
+        receive(group, fd, mut poller, mut rx, 8192)?
     }
     let head = http.parse_reply_head(rx, false) ?? fail Failure { message: "invalid HTTP response" }
     if head.status != 200 { fail Failure { message: "expected HTTP 200, got HTTP ${head.status}" } }
@@ -194,7 +196,7 @@ priv fn request(fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut r
     if head.framing is .Sized(len) {
         let end = at + std.num.min(limit, len)
         if rx.len() > end { fail Failure { message: "extra data after response body" } }
-        while rx.len() < end { receive(fd, mut poller, mut rx, end - rx.len())? }
+        while rx.len() < end { receive(group, fd, mut poller, mut rx, end - rx.len())? }
     } else if head.framing is .Chunked {
         let decoder = http.ChunkedDecoder.new()
         let offset = at
@@ -205,7 +207,7 @@ priv fn request(fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut r
                 if offset != rx.len() { fail Failure { message: "extra data after chunked response" } }
                 break
             }
-            receive(fd, mut poller, mut rx, 65536)?
+            receive(group, fd, mut poller, mut rx, 65536)?
         }
     }
     let latency = (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
@@ -255,56 +257,86 @@ priv struct Timing {
     latency: Vec<f64>,
 }
 
-priv fn run_client(port: u16, work: Workload, opts: Options, clock: Option<i32>, gate: std.sync.Latch, done: std.sync.Latch, index: u64) -> Timing
+priv enum ClientError { Cause(str), Cancelled }
+
+priv struct ClientGroup {
+    gate: std.sync.Latch,
+    done: std.sync.Latch,
+    cancelled: Atomic<bool>,
+}
+
+priv fn ClientGroup.new(count: u64) -> ClientGroup {
+    ClientGroup {
+        gate: std.sync.Latch.new(count),
+        done: std.sync.Latch.new(count),
+        cancelled: Atomic.new<bool>(false),
+    }
+}
+
+priv fn ClientGroup.abort(group: ClientGroup, move message: str) -> ClientError {
+    if group.cancelled.swap(true, .Relaxed) { return .Cancelled }
+    group.gate.count_down_by(std.u64.MAX)
+    group.done.count_down_by(std.u64.MAX)
+    .Cause(message)
+}
+
+priv fn ClientGroup.check_active(group: ClientGroup) fails { Failure } {
+    if group.cancelled.load(.Relaxed) { fail Failure { message: "client cancelled" } }
+}
+
+priv fn run_client(port: u16, work: Workload, opts: Options, clock: Option<i32>, group: ClientGroup, index: u64) -> Timing
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure, std.sys.IoError } {
-    errdefer gate.count_down_by(opts.clients)
-    errdefer done.count_down_by(opts.clients)
+    group.check_active()?
     let fd = std.sys.Net.connect(.localhost(port), .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
     defer std.sys.Net.close_quiet(move fd)
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let rx = std.bytes.Bytes.with_capacity(work.body.len() + 8192)
-    for _ in 0..opts.warmup { let _ = request(fd, mut poller, work, mut rx)? }
+    for _ in 0..opts.warmup {
+        let _ = request(group, fd, mut poller, work, mut rx)?
+    }
     let n = request_count(work.requests, opts.clients, index)
     let latency: Vec<f64> = []
-    gate.count_down()
-    if !gate.wait_timeout(std.time.seconds(30)) { fail Failure { message: "client warmup timed out" } }
+    group.gate.count_down()
+    if !group.gate.wait_timeout(std.time.seconds(30)) { fail Failure { message: "client warmup timed out" } }
     let server_start = if clock is .Some(id) { read_clock(id)? } else { 0 }
     let cpu_start = cpu_time()?
     let start = std.sys.Clock.now()
-    for _ in 0..n { latency.push(request(fd, mut poller, work, mut rx)?) }
+    for _ in 0..n {
+        latency.push(request(group, fd, mut poller, work, mut rx)?)
+    }
     let end = std.sys.Clock.now()
     let cpu_end = cpu_time()?
     let server_end = if clock is .Some(id) { read_clock(id)? } else { 0 }
-    done.count_down()
-    done.wait()
+    group.done.count_down()
+    group.done.wait()
     Timing { start, end, cpu_start, cpu_end, server_start, server_end, latency: move latency }
 }
 
 priv fn measure(port: u16, work: Workload, opts: Options, clock: Option<i32>, mut results: Results)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
-    let gate = std.sync.Latch.new(opts.clients)
-    let done = std.sync.Latch.new(opts.clients)
+    let group = ClientGroup.new(opts.clients)
     let timings: Vec<Timing> = []
     if opts.clients == 1 {
-        timings.push(run_client(port, work, opts, clock, gate, done, 0)?)
+        timings.push(run_client(port, work, opts, clock, group, 0)?)
     } else {
         let error = ""
         scope {
-            let tasks = Vec.new_linear<std.tasks.Task<Timing, Failure>>()
+            let tasks = Vec.new_linear<std.tasks.Task<Timing, ClientError>>()
             for i in 0..opts.clients {
                 tasks.push_linear(fork {
-                    run_client(port, work, opts, clock, gate, done, i) catch {
-                        std.sys.IoError { kind, .. } => fail Failure { message: kind.message() },
-                        Failure { message } => fail Failure { message },
+                    run_client(port, work, opts, clock, group, i) catch {
+                        std.sys.IoError { kind, .. } => fail group.abort(kind.message()),
+                        Failure { message } => fail group.abort(message),
                     }
                 })
             }
             tasks.drain_with { move task =>
                 match task.join() {
                     .Ok(t) => timings.push(move t),
-                    .Err(e) => error = e.message.clone(),
+                    .Err(.Cause(message)) => error = message,
+                    .Err(.Cancelled) => (),
                 }
             }
         }
@@ -577,4 +609,19 @@ test "sample spans overlapping clients once and records every latency" {
     assert results.server_cpu == [2.0]
     sort(mut results.latency)
     assert results.latency == [0.1, 0.2, 0.3]
+}
+
+test "client failure releases waiters and cancels peers without replacing the cause" {
+    let group = ClientGroup.new(2)
+    assert group.abort("body mismatch") is .Cause(message) && message == "body mismatch"
+    assert group.gate.try_wait() && group.done.try_wait()
+    assert group.abort("connection closed") is .Cancelled
+    provide { std.sys.Host, CpuClock } {
+        let work = Workload { name: "test", target: "/", body: [], requests: 2 }
+        let _ = run_client(0, work, Options { clients: 2 }, .None, group, 1) catch {
+            std.sys.IoError { .. } => fail Failure { message: "cancelled client attempted to connect" },
+            Failure { message } => { assert message == "client cancelled"; return },
+        }
+        assert false
+    }
 }
