@@ -88,6 +88,9 @@ priv fn slow_clients(port: u16, body: [u8]) needs { std.sys.Net, Linux, std.os.L
     let data = std.bytes.Bytes.new()
     read_exact(fd, mut data, SIZE - PREFIX)?
     expect(std.bytes.eq(data, body[PREFIX..SIZE]), "download mismatch with paused clients")?
+    std.sys.Net.send(fd, LAST)?
+    let reply = receive(fd)?
+    expect(reply.status == 200 && std.bytes.eq(reply.body, SMALL), "request after download returned HTTP ${reply.status} with ${reply.body.len()} bytes")?
 }
 
 @derive(Copy, std.Show)
@@ -95,7 +98,7 @@ priv enum Transport { Framing, Burst, Logs, Pressure, Compression, Backoff }
 
 priv fn transport(binary: str, root: str, short: str)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
-    let body = Vec.filled<u8>(SIZE, 0)
+    let body = std.rand.stream_bytes(0, SIZE)
     std.sys.Fs.write("$root/site/large.bin", body)?
     if !short.is_empty() {
         std.sys.Stdio.eprintln("Checking transport deadlines")
