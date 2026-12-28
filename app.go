@@ -146,7 +146,7 @@ func run() error {
 	flags.BoolVar(&srv.ValidateTimedJWT, "ensure-unexpired-jwt", false, "require JWT tokens to carry the claims \"exp\" and \"iat\", and check them and \"nbf\", if present, against the current time")
 	flags.StringVar(&srv.BannerMarkdown, "banner", "", "markdown text to be rendered at the top of the directory listing page")
 	flags.BoolVar(&srv.ETagDisabled, "disable-etag", false, "disable etag header generation")
-	flags.StringVar(&srv.ETagMaxSize, "etag-max-size", "5M", "maximum size for etag header generation, where bigger size = more memory usage")
+	flags.StringVar(&srv.ETagMaxSize, "etag-max-size", "5M", "maximum size for etag header generation, where bigger size = more processor usage")
 	flags.BoolVar(&srv.GzipEnabled, "gzip", false, "enable gzip compression for supported content-types")
 	flags.BoolVar(&srv.DisableRedirects, "disable-redirects", false, "disable redirection file handling")
 	flags.BoolVar(&srv.DisableDirectoryList, "disable-directory-listing", false, "disable the directory listing feature and return 404s for directories without index")

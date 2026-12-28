@@ -59,7 +59,7 @@ func (s *Server) PrintStartup() {
 		fmt.Fprintln(s.LogOutput, startupPrefix, "JWT authentication enabled with given key")
 
 		if s.ValidateTimedJWT {
-			fmt.Fprintln(s.LogOutput, startupPrefix, "JWT claims \"exp\" and \"nbf\" will be validated")
+			fmt.Fprintln(s.LogOutput, startupPrefix, "JWT tokens must carry the claims \"exp\" and \"iat\", which are checked along with \"nbf\", if present")
 		}
 	}
 
