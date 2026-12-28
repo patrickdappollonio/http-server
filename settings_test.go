@@ -2584,6 +2584,36 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Under a setting with nothing after its colon, such a line is where the value of that
+	// setting begins: there is no value above the line for it to join
+	alone := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+		advice  string
+	}{
+		{"a JWT key without its colon", "title:\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon", "title:\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a password alone on its line", "cors: true\ntitle:\n  password\n", "line 3", "password", "add the colon"},
+		{"a JWT key without its colon and more lines after it", "title:\n  jwt-key my-secret-fake\n  and more\ncors: true\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key without its colon after a tag", "title: !!str\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon after a tag", "title: !!str\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a JWT key without its colon after an anchor", "title: &name\n  jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
+		{"a JWT key with no space after its colon after an anchor", "title: &name\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
+		{"a JWT key without its colon after a tag and a comment", "title: !!str\n  # a note\n  jwt-key my-secret-fake\n", "line 3", "jwt-key", "add the colon"},
+		{"a JWT key without its colon in a UTF-16 file", settingsUTF16(binary.BigEndian, "title:\r\n  jwt-key my-secret-fake\r\n"), "line 2", "jwt-key", "add the colon"},
+	}
+
+	for _, tt := range alone {
+		t.Run("a file with "+tt.name+", under a setting with nothing after its colon, stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", tt.advice, "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "and more", "value above it")
+		})
+	}
+
 	// Text that is not an unquoted value joined to a setting stays what it was
 	wrapped := []struct {
 		name    string
