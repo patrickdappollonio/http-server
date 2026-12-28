@@ -293,14 +293,15 @@ func TestExchangesOnTheWayToTheCustomNotFoundPageShowNothingPrivate(t *testing.T
 	}
 }
 
-// otherRoot starts a process that has root as its root folder, as a process in
-// a container does, and returns its number.
-func otherRoot(t *testing.T, root string) int {
+// unshared starts a shell with mounts of its own that runs script, which gets
+// folder as $1, and then waits. It returns the number of the process and a
+// function that stops it at once.
+func unshared(t *testing.T, script, folder string) (int, func()) {
 	t.Helper()
 
-	// The shell needs no program after its root folder changes: read is its own.
+	// The shell needs no program to wait: read is its own.
 	cmd := exec.CommandContext(t.Context(), "unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
-		`mount --bind "$1" "$1" && cd "$1" && mkdir -p old && pivot_root . old && echo ready && read -r wait`, "sh", root)
+		script+` && echo ready && read -r wait`, "sh", folder)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -312,19 +313,39 @@ func otherRoot(t *testing.T, root string) int {
 	var failure strings.Builder
 	cmd.Stderr = &failure
 	if err := cmd.Start(); err != nil {
-		t.Skipf("no process with another root folder can be started here: %v", err)
+		t.Skipf("no process with mounts of its own can be started here: %v", err)
 	}
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
+		cmd.Process.Kill()
 		stdin.Close()
 		cmd.Wait()
 	})
+	t.Cleanup(stop)
 
 	if line, _ := bufio.NewReader(stdout).ReadString('\n'); line != "ready\n" {
-		stdin.Close()
-		cmd.Wait()
-		t.Skipf("no process can get another root folder here: %s", failure.String())
+		stop()
+		t.Skipf("no process can change its mounts here: %s", failure.String())
 	}
-	return cmd.Process.Pid
+	return cmd.Process.Pid, stop
+}
+
+// otherRoot starts a process that has root as its root folder, as a process in
+// a container does. It returns the number of the process and a function that
+// stops it at once.
+func otherRoot(t *testing.T, root string) (int, func()) {
+	t.Helper()
+
+	return unshared(t, `mount --bind "$1" "$1" && cd "$1" && mkdir -p old && pivot_root . old`, root)
+}
+
+// otherMounts starts a process that has the root folder of this one, and an
+// empty folder of its own mounted over folder, where it writes page.txt. It
+// returns the number of the process.
+func otherMounts(t *testing.T, folder string) int {
+	t.Helper()
+
+	pid, _ := unshared(t, `mount -t tmpfs none "$1" && echo "that process" > "$1/page.txt"`, folder)
+	return pid
 }
 
 // Both roots have a folder with the same path, and the link to the root of the
@@ -338,7 +359,8 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 	link(t, "../page.txt", theirs, "sub/up.txt")
 	link(t, filepath.Join(served, "page.txt"), theirs, "absolute.txt")
 
-	root := fmt.Sprintf("/proc/%d/root", otherRoot(t, container))
+	pid, _ := otherRoot(t, container)
+	root := fmt.Sprintf("/proc/%d/root", pid)
 	if text, err := os.Readlink(root); err != nil || text != "/" {
 		t.Skipf("%s reads %q, %v, want \"/\"", root, text, err)
 	}
@@ -366,6 +388,66 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 	})
 }
 
+// The link to the root of the other process reads "/" and leads to the root
+// folder of this one, where the other process has another folder mounted.
+func TestFolderOfAProcessWithItsOwnMountsIsTheOneServed(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "this process", "own.txt": "this process"})
+	addr := startSite(t, &Server{Path: fmt.Sprintf("/proc/%d/root%s", otherMounts(t, served), served)})
+
+	wantBody(t, addr, "/page.txt", "that process\n")
+	wantBody(t, addr, "/?output=plain-list", "page.txt\n")
+	wantNotFound(t, addr, "/own.txt")
+}
+
+// While the process of a container ends, the system still reads its link to
+// the root, as "/", for a moment in which it no longer follows it.
+func TestFolderOfAContainerThatEndsIsNotTakenFromThisOne(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "this container"})
+	container := t.TempDir()
+	writeFiles(t, filepath.Join(container, served), map[string]string{"page.txt": "that container"})
+
+	for round := 0; round < 60 && !t.Failed(); round++ {
+		pid, stop := otherRoot(t, container)
+		addr := startSite(t, &Server{Path: fmt.Sprintf("/proc/%d/root%s", pid, served)})
+
+		var theirs atomic.Int64
+		ended := make(chan struct{})
+		var visitors sync.WaitGroup
+		for range 16 {
+			visitors.Go(func() {
+				for {
+					got, err := send(addr, http.MethodGet, "/page.txt")
+					if err != nil {
+						t.Errorf("GET /page.txt in round %d got no answer: %v", round, err)
+						return
+					}
+					switch got.body {
+					case "this container":
+						t.Errorf("GET /page.txt in round %d = %d %q, want the file of that container, a 404 or an error", round, got.status, got.body)
+						return
+					case "that container":
+						theirs.Add(1)
+					}
+
+					select {
+					case <-ended:
+						return
+					default:
+					}
+				}
+			})
+		}
+
+		// The container ends while visitors get its file.
+		for theirs.Load() < 16 && !t.Failed() {
+			runtime.Gosched()
+		}
+		stop()
+		close(ended)
+		visitors.Wait()
+	}
+}
+
 // A mount or, where letter case makes no difference, another spelling gives the
 // served folder a second path without any link.
 func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.T) {
@@ -373,7 +455,8 @@ func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.
 	writeFiles(t, filepath.Dir(served), map[string]string{"private.html": outsideContent})
 
 	// otherRoot leaves this root folder at /old of the new one.
-	other := fmt.Sprintf("/proc/%d/root/old%s", otherRoot(t, t.TempDir()), served)
+	pid, _ := otherRoot(t, t.TempDir())
+	other := fmt.Sprintf("/proc/%d/root/old%s", pid, served)
 	if _, err := os.Stat(other); err != nil {
 		t.Skipf("the served folder has no second path here: %v", err)
 	}
