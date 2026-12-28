@@ -2,6 +2,13 @@ name: Testing push
 on:
   push:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
 jobs:
   test-app:
     name: Test Application
@@ -11,13 +18,39 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@v1
         with:
-          go-version-file: go.mod
-      - name: Run GolangCI-Lint
-        uses: golangci/golangci-lint-action@v9
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
         with:
-          version: latest
-      - name: Test application
-        run: go test -v ./...
+          shared-key: test-ubuntu
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+
+  test-windows:
+    name: Test Application (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.100.1"
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-windows
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Run tests
+        run: cargo test --locked

@@ -12,8 +12,9 @@ An example of what the directory listing page looks like is below:
 
 ### Alternative output formats
 
-By default, directory listings are rendered as HTML pages. However, you can request alternative formats using the `output` query parameter:
+By default, directory listings are rendered as HTML pages. You can request a specific format using the `output` query parameter:
 
+* `?output=html` - Returns the HTML directory listing page (default; case-insensitive)
 * `?output=json` - Returns a JSON representation of the directory contents
 * `?output=terminal` - Returns a terminal-friendly tabular representation of the directory contents
 * `?output=plain-list` - Returns a minimal list of filenames with directories having trailing slashes
@@ -23,7 +24,7 @@ For example, to get a JSON listing of a directory:
 GET /example/?output=json
 ```
 
-The JSON output includes the current path, parent path, and an array of files with their metadata:
+The JSON output includes the current path, parent path, and an array of files with RFC 3339 `mod_time` timestamps:
 ```json
 {
   "current_path": "/example/",
@@ -33,30 +34,32 @@ The JSON output includes the current path, parent path, and an array of files wi
       "name": "file.txt",
       "size": 1024,
       "is_directory": false,
-      "mod_time": "2023-04-15 10:30:45",
+      "mod_time": "2023-04-15T10:30:45Z",
       "path": "/example/file.txt"
     },
     {
       "name": "subfolder",
-      "size": 0,
+      "size": 4096,
       "is_directory": true,
-      "mod_time": "2023-04-15 09:20:30",
+      "mod_time": "2023-04-15T09:20:30Z",
       "path": "/example/subfolder/"
     }
   ]
 }
 ```
 
-The terminal output provides a formatted tabular listing suitable for terminal display:
+The terminal output provides a formatted tabular listing with RFC 3339 timestamps:
 ```
 Current directory: /example/
 Parent directory: /
 
 Type  Name       Size  Modified
 ----  ----       ----  --------
-FILE  file.txt   1024  2023-04-15 10:30:45
-DIR   subfolder  0     2023-04-15 09:20:30
+FILE  file.txt   1024  2023-04-15T10:30:45Z
+DIR   subfolder  4096  2023-04-15T09:20:30Z
 ```
+
+For directory entries, `size` is the filesystem's directory metadata size (for example, `4096` bytes on ext4), not `0` and not the sum of the directory's contents.
 
 The plain-list output provides a minimal list of files and directories, with directories being at the top and having a trailing slash:
 
@@ -71,7 +74,7 @@ If an unsupported format is specified, the server will return a 400 Bad Request 
 
 If you want to disable the directory listing feature, you can use the `--disable-directory-listing` option (or one of the available options via environment variables or configuration file). This will prevent the directory listing page from showing up, and instead, the user will see a `404 Not Found` error.
 
-Disabling directory listing also disables the [Markdown rendering feature](#markdown-support), as the Markdown rendering feature is only available when the directory listing feature is enabled.
+Disabling directory listing also disables directory-index README rendering on listing pages. Direct requests to `README.md`, `README.markdown`, `readme.md`, `readme.markdown`, `index.md`, and `index.markdown` still render as HTML unless `--disable-markdown` is set or the file is larger than 16 MiB. Other direct `.md` and `.markdown` requests render as HTML only when `--render-all-markdown` is enabled (and `--disable-markdown` is not set) and the file is 16 MiB or smaller.
 
 ### Title change
 
@@ -93,7 +96,7 @@ When file highlighting is in use, Markdown title anchors are not supported, and 
 
 ### Markdown support
 
-When working as a directory listing tool, if the directory contains a `README.md`, `readme.md` or `index.md` file (either with `.md` or `.markdown` extension), it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it will render _after_ the directory listing. To render it _before_ you can use `--markdown-before-dir`.
+When working as a directory listing tool, if the directory contains a `README.md`, `README.markdown`, `readme.md`, `readme.markdown`, `index.md`, or `index.markdown` file, it will be rendered as HTML and displayed on the directory listing page. You can choose to render the Markdown contents before or after the directory listing section: by default, it renders _after_ the directory listing. To render it _before_, use `--markdown-before-dir`.
 
 The goal of this feature is to quickly provide the option for site operators to provide instructions to end users in the form of a document. You can combine the markdown rendering feature with the file highlighting feature to direct the end user's attention to specific files too, for example.
 
@@ -107,15 +110,23 @@ When using markdown, consider:
   * Links to files within the directory being printed are also supported
   * Images loaded from the directory in use are supported, as well as 3rd party images
 * **Limitations**
-  * Raw HTML within markdown files is not supported, and it will be replaced with `<-- raw HTML omitted -->`
+  * Raw HTML and dangerous URL schemes (`javascript:`, `vbscript:`, `file:`, and `data:` except embedded `data:image/(png|gif|jpeg|webp);base64,...` images) are omitted by default, with raw HTML replaced by `<!-- raw HTML omitted -->`. See [Raw HTML](#raw-html) to allow raw HTML.
+  * Text inside a Mermaid diagram is not filtered by `http-server`. See [Mermaid diagrams](#mermaid-diagrams).
   * Code fences' syntax highlighting is not supported
   * Title anchors are not supported when file highlighting is in use, and viceversa
-  * Direct links straight to a Markdown file are not rendered as HTML. Markdown files are only rendered within the directory listing feature.
-  * Markdown files in directory listing mode won't be affected by the `--force-download-extensions` flag since they're rendered as HTML before the file serving logic is applied.
+  * Direct links to `README.md`, `README.markdown`, `readme.md`, `readme.markdown`, `index.md`, and `index.markdown` render as HTML unless `--disable-markdown` is set. Direct links to other `.md` and `.markdown` files are served as raw files by default; pass `--render-all-markdown` to render them as HTML (unless `--disable-markdown` is set).
+  * Markdown rendering has a 16 MiB size cap. Files larger than 16 MiB skip inline directory README rendering, and direct requests for them fall back to plain file serving (where `--force-download-extensions` applies).
+  * Markdown files that are rendered as HTML (directory-index READMEs, direct README/index Markdown files, and any `.md`/`.markdown` file when `--render-all-markdown` is enabled, up to 16 MiB) are not affected by `--force-download-extensions`, because they are rendered before the file serving logic runs.
+
+#### Raw HTML
+
+`--markdown-allow-html` (or `MARKDOWN_ALLOW_HTML=true`, or `markdown-allow-html: true` in the configuration file) keeps raw HTML and any link address in rendered Markdown files. Use it only when everyone who can write Markdown files in the served directory is trusted, because those files can then run scripts in visitors' browsers.
+
+This flag affects rendered Markdown only. Ordinary `.html` files and other files a browser renders as a page, such as `.svg`, are served as written and can still run scripts.
 
 #### Image alignment
 
-Since raw HTML is not supported, `http-server` supports Markdown image alignment. To use it, update the image URL in Markdown to end with one of the following:
+Because raw HTML is omitted by default, `http-server` supports Markdown image alignment. To use it, update the image URL in Markdown to end with one of the following:
 
 * `#align-left` to align the image to the left
 * `#align-right` to align the image to the right
@@ -125,7 +136,9 @@ If you don't specify an alignment, the image will be set to its own paragraph bl
 
 #### Mermaid diagrams
 
-`http-server` supports Mermaid diagrams. Create a code block with the `mermaid` language, and the diagram will be rendered as an SVG image. Rendering happens client-side, and the Mermaid library (found in [`internal/server/assets`](../internal/server/assets)) is loaded only if a Mermaid code block is found.
+`http-server` supports Mermaid diagrams. Create a code block with the `mermaid` language, and the diagram will be rendered as an SVG image. Rendering happens client-side, and the Mermaid library (found in [`assets`](../assets)) is loaded only if a Mermaid code block is found.
+
+`http-server` passes diagram text directly to Mermaid in the browser with Mermaid's default settings and does not filter HTML inside diagrams. The bundled release is Mermaid `11.17.2`, which includes fixes for the GitHub security advisories affecting earlier 11.x releases (including script execution from diagram text). Advisories found in Mermaid later apply until the bundled file is updated; `--disable-markdown` turns diagram rendering off.
 
 ### Markdown banner
 
