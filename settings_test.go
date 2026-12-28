@@ -2486,6 +2486,72 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// A setting that lost its colon is not a setting: YAML reads its line as more text
+	// of the unquoted value above, and the secret on it would show wherever that value does
+	joined := []struct {
+		name    string
+		content string
+		line    string
+		setting string
+	}{
+		{"a JWT key under a title", "title: My site\n  jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key with an equals sign", "title: My site\n  jwt-key=my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a tab", "title: My site\n  jwt-key\tmy-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key in capitals with an underscore", "title: My site\n  JWT_Key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a password alone on its line", "title: My site\n  password\n", "line 2", "password"},
+		{"a JWT key on the third line of a value", "title: My site\n  is here\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key after an empty line", "title: My site\n\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key under a value on a line of its own", "title:\n  My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key under a value with a tag", "title: !!str My site\n  jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key between two settings", "cors: true\ntitle: My site\n  jwt-key my-secret-fake\ngzip: true\n", "line 3", "jwt-key"},
+		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key my-secret-fake\n  - png\n", "line 3", "jwt-key"},
+		{"a JWT key inside a list in brackets", "force-download-extensions: [jpg\n  jwt-key my-secret-fake, png]\n", "line 2", "jwt-key"},
+		{"a JWT key under a nested value", "title:\n  name: My site\n    jwt-key my-secret-fake\n", "line 3", "jwt-key"},
+		{"a JWT key before the mark that ends the document", "title: My site\n  jwt-key my-secret-fake\n...\n", "line 2", "jwt-key"},
+		{"a JWT key before the mark of an empty document", "title: My site\n  jwt-key my-secret-fake\n---\n", "line 2", "jwt-key"},
+		{"a JWT key in a file with Windows line ends", "title: My site\r\n  jwt-key my-secret-fake\r\ncors: true\r\n", "line 2", "jwt-key"},
+		{"a password alone on its line in a file with Windows line ends", "cors: true\r\ntitle: My site\r\n  password\r\n", "line 3", "password"},
+	}
+
+	for _, tt := range joined {
+		t.Run("a file with "+tt.name+" without its colon stops startup naming the line and the setting", func(t *testing.T) {
+			out := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin).refused(t)
+
+			settingsExpectContains(t, out, file, tt.line, "\""+tt.setting+"\"", "add the colon", "in quotes")
+			settingsExpectAbsent(t, out, "my-secret-fake", "My site", "is here", "jpg", "JWT_Key")
+		})
+	}
+
+	// Text that is not an unquoted value joined to a setting stays what it was
+	wrapped := []struct {
+		name    string
+		content string
+		title   string
+	}{
+		{"a value in double quotes over two lines", "title: \"My site\n  password is not asked\"\n", "My site password is not asked"},
+		{"a value in single quotes over two lines", "title: 'My site\n  path of the fake'\n", "My site path of the fake"},
+		{"a value in a | block", "title: |-\n  My site\n  password is not asked\n", "My site\npassword is not asked"},
+		{"a value in a > block", "title: >-\n  My site\n  password is not asked\n", "My site password is not asked"},
+		{"an unquoted value whose next line begins with another word", "title: My site\n  has no password\n", "My site has no password"},
+		{"an unquoted value whose next line begins with a longer word", "title: My site\n  passwords are not asked\n", "My site passwords are not asked"},
+		{"an unquoted value over two lines with Windows line ends", "title: My site\r\n  has no password\r\ncors: true\r\n", "My site has no password"},
+		{"a comment that begins with the name of a setting", "title: My site\n# password is set elsewhere\ncors: true\n", "My site"},
+		{"a list in brackets with an item named like a setting on its own line", "title: My site\nforce-download-extensions: [jpg,\n  path]\n", "My site"},
+		{"a list with an item named like a setting", "title: My site\nforce-download-extensions:\n  - jpg\n  - path\n", "My site"},
+		{"a comment that begins with the name of a setting after the document", "title: My site\n...\n# password is set elsewhere\n", "My site"},
+	}
+
+	for _, tt := range wrapped {
+		t.Run("a file with "+tt.name+" starts the server", func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{file: tt.content}}.start(t, bin)
+			s.serving(t)
+
+			if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>"+tt.title+"</title>") {
+				t.Errorf("expected the title %q in the page, got:\n%s", tt.title, got.Body)
+			}
+		})
+	}
+
 	for _, name := range []string{
 		".http-server", ".http-server.yml", ".http-server.json", ".http-server.toml", ".http-server.ini",
 		".http-server.env", ".http-server.dotenv", ".http-server.hcl", ".http-server.tfvars",
