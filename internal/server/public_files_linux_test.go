@@ -726,6 +726,40 @@ func TestFolderOfAContainerThatEndsAsTheServerStartsIsNotTakenFromThisOne(t *tes
 	}
 }
 
+// waiting starts a process that works in folder and does nothing. It returns the
+// number of the process and a function that stops it at once.
+func waiting(t *testing.T, folder string) (int, func()) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "sleep", "60")
+	cmd.Dir = folder
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := sync.OnceFunc(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	t.Cleanup(stop)
+	return cmd.Process.Pid, stop
+}
+
+// waitingAs is waiting for a process that gets the number pid, which one that
+// ended had. It needs a process that numbers those it starts on its own.
+func waitingAs(t *testing.T, pid int, folder string) {
+	t.Helper()
+
+	for range 50 {
+		if err := os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0o644); err != nil {
+			t.Skipf("the number of the next process can't be chosen here: %v", err)
+		}
+		if got, _ := waiting(t, folder); got == pid {
+			return
+		}
+	}
+	t.Skipf("no new process got the number %d", pid)
+}
+
 // The system gives the number of a process that ended to a new one, here a
 // process that has the root folder of the server: the path of the served
 // folder and of the page then leads to the server's own folder of that name.
@@ -735,48 +769,86 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 		return
 	}
 
-	served := newSite(t, map[string]string{"page.txt": "this container", "404.html": "our page"})
-	container := t.TempDir()
-	writeFiles(t, filepath.Join(container, served), map[string]string{"page.txt": "that container", "404.html": "their page"})
-	pid, stop := otherRoot(t, container)
-	theirs := fmt.Sprintf("/proc/%d/root%s", pid, served)
-	addr := startSite(t, &Server{Path: theirs, CustomNotFoundPage: filepath.Join(theirs, "404.html")})
+	for name, tt := range map[string]struct {
+		// The process has a root folder of its own, not the one of the server.
+		container bool
 
-	wantBody(t, addr, "/page.txt", "that container")
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "their page" {
-		t.Fatalf("GET /missing = %d %q, want 404 with the page of that container", got.status, got.body)
-	}
+		page    bool
+		visited bool
+	}{
+		"a container with the custom 404 page, visited before it ended": {container: true, page: true, visited: true},
+		"a container that nobody visited before it ended":               {container: true},
+		"a process outside containers, visited before it ended":         {visited: true},
+		"a process outside containers that nobody visited":              {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"page.txt": "this container", "404.html": "our page"})
+			content, pid, stop := "this container", 0, func() {}
+			if tt.container {
+				content = "that container"
+				container := t.TempDir()
+				writeFiles(t, filepath.Join(container, served), map[string]string{"page.txt": content, "404.html": "their page"})
+				pid, stop = otherRoot(t, container)
+			} else {
+				pid, stop = waiting(t, "/")
+			}
 
-	wantGone := func(when string) {
-		t.Helper()
-		if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "this container") {
-			t.Errorf("GET /page.txt %s = %d %q, want a 404 or an error", when, got.status, got.body)
-		}
-		if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "page") {
-			t.Errorf("GET /missing %s = %d %q, want the plain 404 or an error", when, got.status, got.body)
-		}
-	}
-	stop()
-	wantGone("after that container ended")
+			s := &Server{Path: fmt.Sprintf("/proc/%d/root%s", pid, served)}
+			if tt.page {
+				s.CustomNotFoundPage = filepath.Join(s.Path, "404.html")
+			}
+			addr := startSite(t, s)
 
-	for range 50 {
-		if err := os.WriteFile("/proc/sys/kernel/ns_last_pid", []byte(strconv.Itoa(pid-1)), 0o644); err != nil {
-			t.Skipf("the number of the next process can't be chosen here: %v", err)
-		}
-		next := exec.CommandContext(t.Context(), "sleep", "60")
-		if err := next.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			next.Process.Kill()
-			next.Wait()
-		})
-		if next.Process.Pid == pid {
+			if tt.visited {
+				wantBody(t, addr, "/page.txt", content)
+			}
+			if tt.page {
+				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "their page" {
+					t.Fatalf("GET /missing = %d %q, want 404 with the page of that container", got.status, got.body)
+				}
+			}
+
+			wantGone := func(when string) {
+				t.Helper()
+				if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "container") {
+					t.Errorf("GET /page.txt %s = %d %q, want a 404 or an error", when, got.status, got.body)
+				}
+				if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "page") {
+					t.Errorf("GET /missing %s = %d %q, want the plain 404 or an error", when, got.status, got.body)
+				}
+			}
+			stop()
+			if tt.visited {
+				wantGone("after that process ended")
+			}
+			waitingAs(t, pid, "/")
 			wantGone("after another process got its number")
-			return
-		}
+		})
 	}
-	t.Skipf("no new process got the number %d", pid)
+}
+
+// The custom 404 page is given by the folder that a process works in, and the
+// process that gets its number works in another one.
+func TestCustomNotFoundPageOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
+	if !inOwnMounts(t, "--pid", "--fork", "--mount-proc") {
+		return
+	}
+
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"pages/404.html": "custom page", "private/404.html": "private content"})
+	pid, stop := waiting(t, filepath.Join(parent, "pages"))
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: fmt.Sprintf("/proc/%d/cwd/404.html", pid)})
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+
+	stop()
+	waitingAs(t, pid, filepath.Join(parent, "private"))
+
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+		t.Errorf("GET /missing after another process got the number = %d %q, want the plain 404", got.status, got.body)
+	}
 }
 
 // A mount or, where letter case makes no difference, another spelling gives the
