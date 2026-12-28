@@ -66,7 +66,7 @@ func takeTurn(ctx context.Context, turns chan struct{}, render func() error) err
 	case <-time.After(maxTurnWait):
 		return errServerBusy
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return context.Cause(ctx) //nolint:wrapcheck // the caller names the file
 	}
 	defer func() { <-turns }()
 
