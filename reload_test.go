@@ -1165,6 +1165,7 @@ func TestReloadLetsGoOfDeletedSettingsAndRules(t *testing.T) {
 	}
 	for i := range 40 {
 		s.write(t, ".http-server.yaml", fmt.Sprintf("titel: title %d\n", i))
+		s.write(t, "_redirections", fmt.Sprintf("/old /unread-%d temporary\n", i))
 		s.reload(t, reloadRejected)
 		s.write(t, ".http-server.yaml", fmt.Sprintf("title: title %d\n", i))
 		s.write(t, "_redirections", fmt.Sprintf("/old /to-%d\n", i))
