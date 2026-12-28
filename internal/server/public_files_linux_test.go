@@ -221,6 +221,56 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 	}
 }
 
+// Someone who can write to the served folder keeps exchanging a folder on the
+// way to the custom 404 page, or the link to the version in use changes all the
+// time while the page of one version is a link to a private file.
+func TestExchangesOnTheWayToTheCustomNotFoundPageShowNothingPrivate(t *testing.T) {
+	const private = "private content"
+
+	tests := []struct {
+		name      string
+		path      string
+		page      string
+		exchanged [2]string
+	}{
+		{name: "a folder of the served folder", path: "current", page: "current/errors/404.html", exchanged: [2]string{"v1/errors", "v1/private"}},
+		{name: "a folder of the served folder for a hidden one", path: "current", page: "current/errors/404.html", exchanged: [2]string{"v1/errors", "v1/hidden"}},
+		{name: "the version in use", path: "current", page: "current/404.html", exchanged: [2]string{"current", "next"}},
+		{name: "the version in use, further on than --path", path: "site", page: "current/404.html", exchanged: [2]string{"current", "next"}},
+		{name: "the version in use, further on than the page", path: "current", page: "pages/404.html", exchanged: [2]string{"current", "next"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.TempDir()
+			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
+			writeFiles(t, parent, map[string]string{
+				"v1/errors/404.html":         "custom page",
+				"v1/404.html":                "custom page",
+				"v1/.http-server.d/404.html": private,
+				"v2/page.txt":                "page",
+				"vault/404.html":             private,
+			})
+			link(t, "../vault", parent, "v1/private")
+			link(t, ".http-server.d", parent, "v1/hidden")
+			link(t, "../vault/404.html", parent, "v2/404.html")
+			link(t, "v1", parent, "current")
+			link(t, "v2", parent, "next")
+			link(t, "current", parent, "site")
+			link(t, "current", parent, "pages")
+
+			addr := startSite(t, &Server{Path: at(tt.path), CustomNotFoundPage: at(tt.page), ConfigFilePrefix: ".http-server"})
+			keepExchanging(t, at(tt.exchanged[0]), at(tt.exchanged[1]))
+
+			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) {
+				if body != "custom page" && body != "404 not found" {
+					t.Errorf("GET /missing = %d %q, want the custom page or the plain 404", status, body)
+				}
+			})
+		})
+	}
+}
+
 // otherRoot starts a process that has root as its root folder, as a process in
 // a container does, and returns its number.
 func otherRoot(t *testing.T, root string) int {
@@ -292,4 +342,34 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 			t.Errorf("GET /missing = %d %q, want 404 with the page of that container", got.status, got.body)
 		}
 	})
+}
+
+// A mount or, where letter case makes no difference, another spelling gives the
+// served folder a second path without any link.
+func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.T) {
+	served := newSite(t, map[string]string{"404.html": "custom page"})
+	writeFiles(t, filepath.Dir(served), map[string]string{"private.html": outsideContent})
+
+	// otherRoot leaves this root folder at /old of the new one.
+	other := fmt.Sprintf("/proc/%d/root/old%s", otherRoot(t, t.TempDir()), served)
+	if _, err := os.Stat(other); err != nil {
+		t.Skipf("the served folder has no second path here: %v", err)
+	}
+	s := &Server{Path: served, CustomNotFoundPage: filepath.Join(other, "404.html")}
+	addr := startSite(t, s)
+	if got := get(t, addr, "/missing"); got.body != "custom page" {
+		t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
+	}
+
+	if err := os.Remove(filepath.Join(served, "404.html")); err != nil {
+		t.Fatal(err)
+	}
+	link(t, "../private.html", served, "404.html")
+
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "outside the served folder") {
+		t.Errorf("Validate() = %v, want an error that a link leads outside the served folder", err)
+	}
 }
