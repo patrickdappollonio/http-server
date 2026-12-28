@@ -61,30 +61,49 @@ priv fn listing_offset(offset: i64, separator: str) -> str {
 
 priv fn push_json_path(mut out: std.bytes.Bytes, path: str) {
     if path.contains("\0") {
-        push_json_string(mut out, display_path(path))
+        push_json_text(mut out, display_path(path))
     } else {
-        push_json_string(mut out, path)
+        push_json_text(mut out, path)
     }
 }
 
-priv fn push_json_string(mut out: std.bytes.Bytes, value: str) {
-    if !value.contains("&") && !value.contains("<") && !value.contains(">") &&
-        !value.contains("\u{2028}") && !value.contains("\u{2029}") {
-        std.json.push_str(mut out, value)
-        return
+priv fn push_json_text(mut out: std.bytes.Bytes, value: str) {
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < ' ' || b == '"' || b == '\\' {
+            out.push_str_range(value, start, i - start)
+            std.json.push_escape_byte(mut out, b)
+        } else if b == '&' || b == '<' || b == '>' {
+            out.push_str_range(value, start, i - start)
+            out.push_str(if b == '&' { "\\u0026" } else if b == '<' { "\\u003c" } else { "\\u003e" })
+        } else if b == 0xe2 {
+            let ch = std.text.decode_char(value, i)
+            if ch.c != std.text.Char(0x2028) && ch.c != std.text.Char(0x2029) { continue }
+            out.push_str_range(value, start, i - start)
+            out.push_str(if ch.c == std.text.Char(0x2028) { "\\u2028" } else { "\\u2029" })
+            start = i + ch.len
+            continue
+        } else { continue }
+        start = i + 1
     }
-    out.push_str(std.json.encode(value)
-        .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029"))
+    out.push_str_range(value, start, value.len() - start)
 }
 
 priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: Option<time.TimeZone>) -> Page needs { std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(64 + files.len() * 128)
-    out.push_str("{\"current_path\":")
+    out.push_str("{\"current_path\":\"")
     push_json_path(mut out, url)
-    out.push_str(",\"parent_path\":")
+    out.push_str("\",\"parent_path\":\"")
     push_json_path(mut out, parent)
-    out.push_str(",\"files\":[")
+    out.push_str("\",\"files\":[")
+    let directory = std.path.normalize(url)
+    let prefix = std.bytes.Bytes.new()
+    if directory != "." {
+        push_json_path(mut prefix, directory)
+        if directory != "/" { prefix.push_byte('/') }
+    }
+    let name = std.bytes.Bytes.new()
     let stamp = ""
     let previous: i64 = 0
     for file in files {
@@ -94,17 +113,21 @@ priv fn listing_json(url: str, parent: str, files: Vec<ListingEntry>, zone: Opti
             stamp = listing_date(zone, file.modified, false)
             previous = second
         }
-        out.push_str("{\"name\":")
-        push_json_path(mut out, file.name)
-        out.push_str(",\"size\":")
+        name.clear()
+        push_json_path(mut name, file.name)
+        out.push_str("{\"name\":\"")
+        out.push_bytes(name.view_of())
+        out.push_str("\",\"size\":")
         out.push_u64(file.size)
         out.push_str(",\"is_directory\":")
         out.push_str(if file.directory { "true" } else { "false" })
         out.push_str(",\"mod_time\":\"")
         out.push_str(stamp)
-        out.push_str("\",\"path\":")
-        push_json_path(mut out, listing_path(url, file))
-        out.push_byte('}')
+        out.push_str("\",\"path\":\"")
+        out.push_bytes(prefix.view_of())
+        out.push_bytes(name.view_of())
+        if file.directory { out.push_byte('/') }
+        out.push_str("\"}")
     }
     out.push_str("]}\n")
     Page { status: 200, content_type: "application/json", body: out.into_str_lossy() }

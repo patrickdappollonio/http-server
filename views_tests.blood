@@ -261,5 +261,12 @@ test "JSON preserves native names, escapes HTML and truncates fractional seconds
         expected.push("{\"name\":\"$escaped\",\"size\":42,\"is_directory\":true,\"mod_time\":\"1969-12-31T23:59:59Z\",\"path\":\"/\\u0026/x/$escaped/\"},")
         expected.push("{\"name\":\"�\",\"size\":0,\"is_directory\":false,\"mod_time\":\"1970-01-01T00:00:00Z\",\"path\":\"/\\u0026/x/�\"}]}\n")
         assert page.body == expected
+
+        let root = listing_json("/", "", files, .Some(time.TimeZone.utc()))
+        assert root.body.contains("\"path\":\"/$escaped/\"")
+        assert root.body.ends_with("\"path\":\"/�\"}]}\n")
+        let nested = listing_json("/gone/..//\0FE\t<\u{2029}", "/", files, .Some(time.TimeZone.utc()))
+        assert nested.body.contains("\"path\":\"/�\\t\\u003c\\u2029/$escaped/\"")
+        assert nested.body.ends_with("\"path\":\"/�\\t\\u003c\\u2029/�\"}]}\n")
     }
 }
