@@ -1266,15 +1266,25 @@ fn open_contained_inner(
 fn open_contained_entry_non_unix(path: &Path) -> io::Result<fs::File> {
     #[cfg(windows)]
     {
+        open_contained_entry_with(path, fs::File::open, open_dir_entry)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn open_dir_entry(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_BACKUP_SEMANTICS is required by CreateFileW to open directory handles.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        open_contained_entry_with(path, fs::File::open, |p| {
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(p)
-        })
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
     }
     #[cfg(not(windows))]
     {
@@ -2517,7 +2527,7 @@ mod tests {
             |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             |p| {
                 dir_fallback_called = true;
-                fs::File::open(p)
+                open_dir_entry(p)
             },
         );
         assert!(dir_fallback_called);
