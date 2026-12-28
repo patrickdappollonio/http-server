@@ -138,7 +138,7 @@ const beforeCode = 99
 
 // Trigger implements parser.InlineParser. At each of these characters the parser
 // can read the rest of the paragraph, and tells the context nothing as it does.
-func (m *meter) Trigger() []byte { return []byte{'`', '~'} }
+func (m *meter) Trigger() []byte { return []byte{'`', '~', '<'} }
 
 // Parse implements parser.InlineParser. It leaves the text to the other parsers.
 //
@@ -191,6 +191,7 @@ func (m *meter) OpenedBlocks() []parser.Block {
 // PushDelimiter implements parser.Context. The parser compares each mark of
 // emphasis with the ones before it, and tells the context nothing as it does.
 func (m *meter) PushDelimiter(d *parser.Delimiter) {
+	m.checkTime()
 	d.Processor = timedProcessor{DelimiterProcessor: d.Processor, meter: m}
 	m.Context.PushDelimiter(d)
 }
