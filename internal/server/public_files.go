@@ -574,7 +574,8 @@ func (f *shownFolders) readMounts() error {
 }
 
 // pathByMounts is pathOf for folder alone, whatever is above it, by the mount
-// it is on.
+// it is on. It fails with errUnsure if another folder is at that path: a mount
+// covers it, or the system gives no paths on the device, as for NFS.
 func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
 	number, opened, err := mountOf(folder)
 	if err != nil {
@@ -589,13 +590,21 @@ func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
 		return "", false, errUnsure
 	}
 
+	var other bool
 	for _, part := range f.parts {
 		if part.device != mount.device {
 			continue
 		}
 		if inside, err := filepath.Rel(part.folder, there); err == nil && filepath.IsLocal(inside) {
-			return filepath.Join(part.inside, inside), true, nil
+			inside = filepath.Join(part.inside, inside)
+			if isSameFile(folder, filepath.Join(f.root, inside)) {
+				return inside, true, nil
+			}
+			other = true
 		}
+	}
+	if other {
+		return "", false, errUnsure
 	}
 	return "", false, nil
 }
@@ -711,6 +720,16 @@ func (s *Server) privateFiles() []os.FileInfo {
 	return files
 }
 
+// isSameFile returns true if both paths lead to the same file or folder.
+func isSameFile(a, b string) bool {
+	first, err := os.Stat(a) //nolint:gosec // only compares where paths lead; files are opened through os.Root
+	if err != nil {
+		return false
+	}
+	second, err := os.Stat(b) //nolint:gosec // as above
+	return err == nil && os.SameFile(first, second)
+}
+
 // isAnyOf returns true if info describes the same file on disk as any of files.
 func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 	return slices.ContainsFunc(files, func(file os.FileInfo) bool {
@@ -821,11 +840,7 @@ func readsAsElsewhere(folder, link, text string) bool {
 		text = folder + string(filepath.Separator) + text
 	}
 
-	read, err := os.Stat(text) //nolint:gosec // only compares where links lead; files are opened through os.Root
-	if err != nil {
-		return true
-	}
-	if linked, err := os.Stat(link); err != nil || !os.SameFile(linked, read) { //nolint:gosec // as above
+	if !isSameFile(link, text) {
 		return true
 	}
 
