@@ -775,6 +775,115 @@ func TestReloadKeepsOldAndNewSettingsAndRulesPrivate(t *testing.T) {
 	}
 }
 
+// link makes name lead to target, in one step as write does.
+func (s *reloadSite) link(t *testing.T, target, name string) {
+	t.Helper()
+
+	location := filepath.Join(s.dir, name)
+	if err := os.Symlink(target, location+".new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(location+".new", location); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloadKeepsRejectedSettingsAndRulesPrivate(t *testing.T) {
+	bin := loggingBuild(t)
+
+	const (
+		settings = ".http-server.yaml"
+		rules    = "_redirections"
+		running  = "title: Running title\n"
+		secret   = "fake-pass-2"
+	)
+
+	// wantPrivate checks everything a visitor can ask for.
+	wantPrivate := func(t *testing.T, s *reloadSite, when, public string) {
+		t.Helper()
+
+		if got := s.visit(t, "/"+public, ""); got.Status != http.StatusNotFound || strings.Contains(got.Body, secret) {
+			t.Errorf("%s, GET /%s = %d %q, want 404", when, public, got.Status, got.Body)
+		}
+		if got := s.visit(t, "/?output=plain-list", ""); strings.Contains(got.Body, public) {
+			t.Errorf("%s, GET / lists %q, want no %s", when, got.Body, public)
+		}
+	}
+
+	// The files are read one after another, and each has mistakes of its own that
+	// are found while it is read, or later.
+	for name, mistake := range map[string]struct{ file, content string }{
+		"invalid YAML":                   {settings, "title: \"New title\npassword: " + secret + "\n"},
+		"an unknown setting":             {settings, "title: New title\npasswrd: " + secret + "\n"},
+		"half a login":                   {settings, "title: New title\npassword: " + secret + "\n"},
+		"a stylesheet that is not there": {settings, "username: ada\npassword: " + secret + "\ncustom-css-file: missing.css\n"},
+		"rules without a kind":           {rules, "/old /" + secret + "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			valid := map[string]string{settings: running, rules: "/old /running temporary\n"}
+			s := reloadStart(t, bin, valid, nil)
+
+			s.write(t, mistake.file, mistake.content)
+			s.reload(t, reloadRejected)
+
+			// The operator puts the file aside, and later goes on without it.
+			if err := os.Rename(filepath.Join(s.dir, mistake.file), filepath.Join(s.dir, "broken.txt")); err != nil {
+				t.Fatal(err)
+			}
+			wantPrivate(t, s, "after the reload that rejected it", "broken.txt")
+
+			s.write(t, mistake.file, mistake.content)
+			s.reload(t, reloadRejected)
+			wantPrivate(t, s, "after another rejected reload", "broken.txt")
+
+			for range 2 {
+				s.write(t, mistake.file, valid[mistake.file])
+				s.reload(t, reloadApplied)
+				wantPrivate(t, s, "after a reload that was applied", "broken.txt")
+			}
+		})
+	}
+
+	t.Run("rules that a token could leave the site with", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{settings: running}, nil)
+
+		s.write(t, settings, "path: inner\njwt-key: fake-key-that-is-long-enough-for-this\n")
+		s.write(t, "inner/"+rules, "/go?token=:t https://example.com/?"+secret+"=:t temporary\n")
+		s.reload(t, reloadRejected)
+
+		if err := os.Rename(filepath.Join(s.dir, "inner", rules), filepath.Join(s.dir, "broken.txt")); err != nil {
+			t.Fatal(err)
+		}
+		wantPrivate(t, s, "after the reload that rejected it", "broken.txt")
+	})
+
+	for _, tt := range []struct {
+		name  string
+		files map[string]string
+	}{
+		{"a link that leads elsewhere now", map[string]string{settings: running}},
+		{"a link where there was no settings file", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := reloadStart(t, bin, tt.files, nil)
+			s.write(t, "bad.txt", "password: "+secret+"\n")
+			s.write(t, "good.txt", "title: Good title\n")
+
+			s.link(t, "bad.txt", settings)
+			s.reload(t, reloadRejected)
+			wantPrivate(t, s, "after the reload that rejected it", "bad.txt")
+
+			s.link(t, "good.txt", settings)
+			wantPrivate(t, s, "once the link leads elsewhere", "bad.txt")
+
+			s.reload(t, reloadApplied)
+			s.wantVisit(t, "/", "", http.StatusOK, "Good title")
+			wantPrivate(t, s, "after a reload that was applied", "bad.txt")
+			wantPrivate(t, s, "after a reload that was applied", "good.txt")
+		})
+	}
+}
+
 // The program holds the files it read open, so that no new file gets the
 // identity of a private one. A deleted file has no name to be asked for by.
 func TestReloadLetsGoOfDeletedSettingsAndRules(t *testing.T) {
