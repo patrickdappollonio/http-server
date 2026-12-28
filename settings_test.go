@@ -2071,6 +2071,21 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			run:  settingsRun{Files: map[string]string{file: "port: 70000\n"}, NoPortFlag: true},
 			want: []string{file, "\"port\"", "at most 65535"},
 		},
+		{
+			name: "a status code that does not exist in the command line",
+			run:  settingsRun{Args: []string{"--custom-404", "hello.txt", "--custom-404-code", "40414041"}},
+			want: []string{"\"custom-404-code\"", "the command line", "HTTP status code"},
+		},
+		{
+			name: "a status code that does not exist in the environment",
+			run:  settingsRun{Env: []string{"CUSTOM_404=hello.txt", "CUSTOM_404_CODE=-40414041"}},
+			want: []string{"\"custom-404-code\"", "variable CUSTOM_404_CODE", "HTTP status code"},
+		},
+		{
+			name: "a status code that does not exist in the settings file",
+			run:  settingsRun{Files: map[string]string{file: "custom-404: hello.txt\ncustom-404-code: 40414041\n"}},
+			want: []string{file, "\"custom-404-code\"", "HTTP status code"},
+		},
 	}
 
 	for _, tt := range refusals {
@@ -2078,7 +2093,7 @@ func settingsValueJourneys(t *testing.T, bin string) {
 			out := tt.run.start(t, bin).refused(t)
 
 			settingsExpectContains(t, out, tt.want...)
-			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000")
+			settingsExpectAbsent(t, out, "tcp://", "abc", "sometimes", "eighty", "perhaps", "70000", "40414041")
 		})
 	}
 
