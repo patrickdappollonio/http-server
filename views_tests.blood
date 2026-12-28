@@ -241,3 +241,25 @@ test "system zone data supplies seasonal listing abbreviations" {
         }
     }
 }
+
+test "JSON preserves native names, escapes HTML and truncates fractional seconds" {
+    provide { std.sys.Clock.Fixed } {
+        let files: Vec<ListingEntry> = [
+            ListingEntry {
+                name: "a\"\\\n\x01<>&\u{2028}\u{2029}€",
+                sort_key: "", directory: true, size: 42,
+                modified: std.time.Timestamp { ns: -1 },
+            },
+            ListingEntry {
+                name: "\0FF", sort_key: "", directory: false, size: 0,
+                modified: std.time.Timestamp { ns: 123456789 },
+            },
+        ]
+        let page = listing_json("/&/./x/", "/&/", files, .Some(time.TimeZone.utc()))
+        let escaped = "a\\\"\\\\\\n\\u0001\\u003c\\u003e\\u0026\\u2028\\u2029€"
+        let expected = "{\"current_path\":\"/\\u0026/./x/\",\"parent_path\":\"/\\u0026/\",\"files\":["
+        expected.push("{\"name\":\"$escaped\",\"size\":42,\"is_directory\":true,\"mod_time\":\"1969-12-31T23:59:59Z\",\"path\":\"/\\u0026/x/$escaped/\"},")
+        expected.push("{\"name\":\"�\",\"size\":0,\"is_directory\":false,\"mod_time\":\"1970-01-01T00:00:00Z\",\"path\":\"/\\u0026/x/�\"}]}\n")
+        assert page.body == expected
+    }
+}
