@@ -430,102 +430,64 @@ func (s *Server) resolveNotFoundPage() (string, string, error) {
 		return "", "", fmt.Errorf("%w: %w", errServedFolder, err)
 	}
 
-	// A page that visitors could ask for is opened the way their files are.
-	inside, isInside := pathInFolder(root, folder, location)
+	// A page that visitors could ask for is opened the way their files are. Any
+	// other is the operator's choice, unless visitors' files hold a link on the way.
+	shown := shownFolders{root: root, info: folder}
+	at, isInside, unsure := shown.pathOf(filepath.Dir(location))
+	inside := filepath.Join(at, filepath.Base(location))
 	if isInside && !s.hasFiltered(inside) {
 		return root, inside, nil
 	}
-
-	// Any other page is the operator's choice, unless visitors' files hold a
-	// link or a folder on the way to it.
-	shown := shownFolders{root: root, info: folder}
-	var held bool
-	var unsure error
 	for link, target := range links {
 		if target == "" {
 			continue
 		}
-		switch _, ok, err := shown.pathOf(filepath.Dir(link)); {
-		case ok:
-			held = true
-		case errors.Is(err, errUnsure):
-			unsure = err
+		switch _, held, err := shown.pathOf(filepath.Dir(link)); {
+		case held && isInside:
+			return "", "", errPrivate
+		case held:
+			return "", "", errOutside
 		case err != nil:
-			return "", "", err
-		}
-	}
-	if !isInside {
-		at, ok, err := shown.pathOf(filepath.Dir(location))
-		switch {
-		case ok:
-			if inside, isInside = filepath.Join(at, filepath.Base(location)), true; !s.hasFiltered(inside) {
-				return root, inside, nil
-			}
-		case errors.Is(err, errUnsure):
 			unsure = err
-		case err != nil:
-			return "", "", err
 		}
 	}
 
-	switch {
-	case held && isInside:
-		return "", "", errPrivate
-	case held:
-		return "", "", errOutside
-	case unsure != nil:
+	if unsure != nil {
 		return "", "", unsure
-	case isInside:
+	}
+	if isInside {
 		return root, inside, nil
 	}
 	return "", location, nil
 }
 
-// pathInFolder returns the path that location, free of links, has inside the
-// folder at root that info describes, if a folder above it is that folder. The
-// folder can have other paths than root, as where letter case makes no difference.
-func pathInFolder(root string, info os.FileInfo, location string) (string, bool) {
-	for parent := location; ; parent = filepath.Dir(parent) {
-		found := parent == root
-		if !found {
-			named, err := os.Lstat(parent)
-			found = err == nil && os.SameFile(named, info)
-		}
-		if found {
-			inside, err := filepath.Rel(parent, location)
-			return inside, err == nil
-		}
-		if parent == filepath.Dir(parent) {
-			return "", false
-		}
-	}
-}
-
-// shownFolders tells which folders the served folder at root, which info
-// describes, shows to visitors. On Linux those are also the folders of every
-// mount below root, and they can have other paths by other mounts.
+// shownFolders tells which folders visitors are shown: those in the served
+// folder at root, which info describes. On Linux that includes the folders of
+// every mount below root, which can have other paths by other mounts.
 type shownFolders struct {
 	root string
 	info os.FileInfo
 
-	// The mounts of this process, read when a folder is not below root by its path.
+	// Read when a folder is not below root by its path.
 	mounts map[string]mounted
 	parts  []shownPart
 }
 
-// shownPart is a folder that visitors are shown: the device that has its files,
-// its path on that device, and its path inside the served folder.
-type shownPart struct{ device, folder, inside string }
+// shownPart is a folder on a device, and its path inside the served folder.
+type shownPart struct {
+	onDevice
+	inside string
+}
 
 // pathOf returns the path inside the served folder of folder, which is free of
 // links, if visitors are shown it. It fails with errUnsure if it can't tell, or
 // if they are shown a folder above it only: one of them can change what is there.
 func (f *shownFolders) pathOf(folder string) (string, bool, error) {
-	if inside, ok := pathInFolder(f.root, f.info, folder); ok || runtime.GOOS != "linux" {
+	if inside, ok := f.pathInRoot(folder); ok || runtime.GOOS != "linux" {
 		return inside, ok, nil
 	}
 	if f.mounts == nil {
-		if err := f.readMounts(); err != nil {
+		if err := f.readParts(); err != nil {
 			return "", false, err
 		}
 	}
@@ -544,30 +506,40 @@ func (f *shownFolders) pathOf(folder string) (string, bool, error) {
 	}
 }
 
-// readMounts looks up what f needs of the mounts. It fails with errUnsure for a
-// served folder on a mount of another process.
-func (f *shownFolders) readMounts() error {
+// pathInRoot is pathOf by the folders above folder: one of them is root, maybe
+// by another path, as where letter case makes no difference.
+func (f *shownFolders) pathInRoot(folder string) (string, bool) {
+	for above := folder; ; above = filepath.Dir(above) {
+		found := above == f.root
+		if !found {
+			named, err := os.Lstat(above)
+			found = err == nil && os.SameFile(named, f.info)
+		}
+		if found {
+			inside, err := filepath.Rel(above, folder)
+			return inside, err == nil
+		}
+		if above == filepath.Dir(above) {
+			return "", false
+		}
+	}
+}
+
+// readParts looks up the mounts, and what they show of the served folder.
+func (f *shownFolders) readParts() error {
 	mounts, err := readMounts()
 	if err != nil {
 		return fmt.Errorf("%w: %w", errUnsure, err)
 	}
-	number, root, err := mountOf(f.root)
+	served, err := findOnDevice(mounts, f.root)
 	if err != nil {
 		return err
 	}
-	mount, known := mounts[number]
-	if !known {
-		return errUnsure
-	}
-	served, ok := mount.pathOnDevice(root)
-	if !ok {
-		return errUnsure
-	}
 
-	f.mounts, f.parts = mounts, []shownPart{{device: mount.device, folder: served}}
-	for _, below := range mounts {
-		if inside, err := filepath.Rel(root, below.point); err == nil && filepath.IsLocal(inside) {
-			f.parts = append(f.parts, shownPart{device: below.device, folder: below.folder, inside: inside})
+	f.mounts, f.parts = mounts, []shownPart{{onDevice: served}}
+	for _, mount := range mounts {
+		if inside, ok := localPath(f.root, mount.point); ok {
+			f.parts = append(f.parts, shownPart{onDevice: mount.onDevice, inside: inside})
 		}
 	}
 	return nil
@@ -577,41 +549,42 @@ func (f *shownFolders) readMounts() error {
 // it is on. It fails with errUnsure if another folder is at that path: a mount
 // covers it, or the system gives no paths on the device, as for NFS.
 func (f *shownFolders) pathByMounts(folder string) (string, bool, error) {
-	number, opened, err := mountOf(folder)
+	found, err := findOnDevice(f.mounts, folder)
 	if err != nil {
 		return "", false, err
 	}
-	mount, known := f.mounts[number]
-	if !known {
-		return "", false, errUnsure
-	}
-	there, ok := mount.pathOnDevice(opened)
-	if !ok {
-		return "", false, errUnsure
-	}
 
-	var other bool
 	for _, part := range f.parts {
-		if part.device != mount.device {
+		below, ok := localPath(part.folder, found.folder)
+		if !ok || part.device != found.device {
 			continue
 		}
-		if inside, err := filepath.Rel(part.folder, there); err == nil && filepath.IsLocal(inside) {
-			inside = filepath.Join(part.inside, inside)
-			if isSameFile(folder, filepath.Join(f.root, inside)) {
-				return inside, true, nil
-			}
-			other = true
+		inside := filepath.Join(part.inside, below)
+		if isSameFile(folder, filepath.Join(f.root, inside)) {
+			return inside, true, nil
 		}
+		err = errUnsure
 	}
-	if other {
-		return "", false, errUnsure
-	}
-	return "", false, nil
+	return "", false, err
 }
 
-// mounted is a line of /proc/self/mountinfo: the device that has the files of
-// a mount, the path on it of the folder that is mounted, and where it is.
-type mounted struct{ device, folder, point string }
+// localPath returns the path that location has inside folder, "." for folder
+// itself, if it is there.
+func localPath(folder, location string) (string, bool) {
+	inside, err := filepath.Rel(folder, location)
+	return inside, err == nil && filepath.IsLocal(inside)
+}
+
+// onDevice is a folder by the device that has its files and its path on that
+// device, which are the same through every mount.
+type onDevice struct{ device, folder string }
+
+// mounted is a line of /proc/self/mountinfo: the folder that is mounted, and
+// the path where it is.
+type mounted struct {
+	onDevice
+	point string
+}
 
 // readMounts returns the mounts of this process by their number.
 func readMounts() (map[string]mounted, error) {
@@ -626,20 +599,25 @@ func readMounts() (map[string]mounted, error) {
 	mounts := map[string]mounted{}
 	for line := range strings.Lines(string(text)) {
 		if fields := strings.Fields(line); len(fields) > 4 {
-			mounts[fields[0]] = mounted{device: fields[2], folder: unescape.Replace(fields[3]), point: unescape.Replace(fields[4])}
+			mounts[fields[0]] = mounted{onDevice{device: fields[2], folder: unescape.Replace(fields[3])}, unescape.Replace(fields[4])}
 		}
 	}
 	return mounts, nil
 }
 
-// pathOnDevice returns the path that folder, reached through m, has on the
-// device of m. It is the same through every mount of that device.
-func (m mounted) pathOnDevice(folder string) (string, bool) {
-	below, err := filepath.Rel(m.point, folder)
-	if err != nil || !filepath.IsLocal(below) {
-		return "", false
+// findOnDevice looks up the folder at location. It fails with errUnsure for one
+// that no mount of this process has, as in the folders of another process.
+func findOnDevice(mounts map[string]mounted, location string) (onDevice, error) {
+	number, opened, err := mountOf(location)
+	if err != nil {
+		return onDevice{}, err
 	}
-	return filepath.Join(m.folder, below), true
+	mount, known := mounts[number]
+	below, ok := localPath(mount.point, opened)
+	if !known || !ok {
+		return onDevice{}, errUnsure
+	}
+	return onDevice{device: mount.device, folder: filepath.Join(mount.folder, below)}, nil
 }
 
 // openNotFoundPage opens the custom 404 page. Any failure gets another look: a
