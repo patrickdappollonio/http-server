@@ -7,6 +7,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -71,7 +72,7 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 					rw.headers.Set("ETag", etag)
 
 					// Check If-None-Match header.
-					if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+					if matchesEtag(r.Header.Get("If-None-Match"), etag) {
 						// Return 304 Not Modified.
 						rw.statusCode = http.StatusNotModified
 						rw.headers.Del("Content-Type")
@@ -88,6 +89,18 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 			// For responses where headers have already been written, we do not alter the response.
 		})
 	}
+}
+
+// matchesEtag reports whether known, the value of an If-None-Match header,
+// names etag or accepts any version.
+func matchesEtag(known, etag string) bool {
+	for value := range strings.SplitSeq(known, ",") {
+		value = strings.TrimSpace(value)
+		if value == "*" || strings.TrimPrefix(value, "W/") == etag {
+			return true
+		}
+	}
+	return false
 }
 
 // etagResponseWriter wraps http.ResponseWriter to compute the SHA1 hash
