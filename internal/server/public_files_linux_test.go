@@ -209,16 +209,17 @@ func TestExchangingForALinkToSomethingUnreadableIsNoErrorOfTheServer(t *testing.
 	}{
 		{name: "a folder for a link to one outside", target: "/d/page.txt", exchanged: "d", linkTo: "../locked", want: "public"},
 		{name: "a folder for a link to one inside", target: "/d/page.txt", exchanged: "d", linkTo: "locked", want: "public"},
-		{name: "a listed folder for a link to one inside", target: "/d/?output=plain-list", exchanged: "d", linkTo: "locked", want: "page.txt\n"},
+		{name: "a listed folder for a link to one inside", target: "/d/?output=plain-list", exchanged: "d", linkTo: "locked", want: "locked.txt\npage.txt\n"},
 		{name: "a file for a link to one inside", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: "../locked.txt", want: "public"},
+		{name: "a file for a link to one beside it", target: "/d/page.txt", exchanged: "d/page.txt", linkTo: "locked.txt", want: "public"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			served := newSite(t, map[string]string{"d/page.txt": "public", "locked/page.txt": "locked", "locked.txt": "locked"})
+			served := newSite(t, map[string]string{"d/page.txt": "public", "d/locked.txt": "locked", "locked/page.txt": "locked", "locked.txt": "locked"})
 			writeFiles(t, filepath.Dir(served), map[string]string{"locked/page.txt": "locked"})
 			link(t, tt.linkTo, served, tt.exchanged+".link")
-			for _, locked := range []string{"../locked", "locked", "locked.txt"} {
+			for _, locked := range []string{"../locked", "locked", "locked.txt", "d/locked.txt"} {
 				lockFolder(t, filepath.Join(served, locked))
 			}
 			addr := startSite(t, &Server{Path: served})
@@ -638,6 +639,47 @@ func TestFolderOfAContainerThatEndsIsNotTakenFromThisOne(t *testing.T) {
 	}
 }
 
+// The container ends while a server starts, which looks its folder up for the
+// first time: after that, it keeps where the folder was.
+func TestFolderOfAContainerThatEndsAsTheServerStartsIsNotTakenFromThisOne(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "this container"})
+	container := t.TempDir()
+	writeFiles(t, filepath.Join(container, served), map[string]string{"page.txt": "that container"})
+
+	for round := 0; round < 60 && !t.Failed(); round++ {
+		pid, stop := otherRoot(t, container)
+		path := fmt.Sprintf("/proc/%d/root%s", pid, served)
+
+		var found atomic.Int64
+		ended := make(chan struct{})
+		var servers sync.WaitGroup
+		for range 16 {
+			servers.Go(func() {
+				for {
+					keptLinks.Clear()
+					if root, err := evalLinks(nil, path); err == nil && root == served {
+						t.Errorf("the path of the folder of that container led to %q in round %d, a folder of this one", root, round)
+						return
+					}
+					found.Add(1)
+
+					select {
+					case <-ended:
+						return
+					default:
+					}
+				}
+			})
+		}
+		for found.Load() < 16 && !t.Failed() {
+			runtime.Gosched()
+		}
+		stop()
+		close(ended)
+		servers.Wait()
+	}
+}
+
 // The system gives the number of a process that ended to a new one, here a
 // process that has the root folder of the server: the path of the served
 // folder and of the page then leads to the server's own folder of that name.
@@ -939,14 +981,15 @@ func TestCustomNotFoundPageIsNotMixedUpWithOneThatCoversIt(t *testing.T) {
 	}
 }
 
-// The page is on a volume of its own, as a Kubernetes ConfigMap is, behind
-// links there that lead to the version in use.
+// The served folder and the page are on volumes of their own, as in Kubernetes,
+// and the page is behind links there that lead to the version in use.
 func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
 	if !inOwnMounts(t) {
 		return
 	}
 
-	served := newSite(t, map[string]string{"page.txt": "page"})
+	served := t.TempDir()
+	mountAt(t, served, "-t", "tmpfs", "none")
 	volume := filepath.Join(filepath.Dir(served), "config")
 	if err := os.Mkdir(volume, 0o755); err != nil {
 		t.Fatal(err)

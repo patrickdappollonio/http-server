@@ -1427,6 +1427,29 @@ func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
 	}
 }
 
+func TestCustomNotFoundPageTheServerCannotReadIsNamedInTheLog(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"404.html": "custom page"})
+	page := filepath.Join(parent, "404.html")
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: page, LogOutput: &logged})
+
+	if err := os.Chmod(page, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(page); err == nil {
+		t.Skip("this user can read a file whatever its mode")
+	}
+
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
+		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	}
+	if !strings.Contains(logged.String(), page+": permission denied") {
+		t.Errorf("the log has %q, want it to name the page and the missing permission", logged.String())
+	}
+}
+
 // Someone who can write to the served folder replaces the custom 404 page, or a
 // folder on the way to it, with a link to something that is not for visitors.
 func TestCustomNotFoundPageBehindALinkInTheServedFolderStaysPublic(t *testing.T) {
