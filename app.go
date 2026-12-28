@@ -225,10 +225,10 @@ var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
 // readSettingsFile loads the settings file from the working directory
-// into v and its identity into srv, and returns its absolute path and its
-// contents, or an empty path if there is no settings file. A file that exists
+// into v and its identity into srv, and returns its absolute path, its contents
+// and its text, or an empty path if there is no settings file. A file that exists
 // but cannot be used is an error, which never quotes the file's contents.
-func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, error) {
+func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
 	for _, ext := range viper.SupportedExts {
@@ -242,7 +242,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 		return !errors.Is(err, fs.ErrNotExist)
 	})
 	if found < 0 {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 
 	name := names[found]
@@ -254,26 +254,26 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 	info, err := os.Stat(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
+		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
 	}
 
 	if err != nil {
-		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 
 	// Without an extension, it can be a folder that has nothing to do with the settings
 	if name == configFilePrefix && info.IsDir() {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
 	if !hasContents(info) {
-		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
+		return "", nil, nil, fmt.Errorf("settings file %q is not a regular file", path)
 	}
 
 	data, loaded, err := server.ReadLoadedFile(path)
 	if err != nil {
-		return "", nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
 	}
 	srv.LoadedSettings = loaded
 
@@ -288,7 +288,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 	// An empty file has no document to read
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, invalidYAML(path, &contents, err)
+		return "", nil, nil, invalidYAML(path, &contents, err)
 	}
 
 	// Only the first document is loaded, so settings in the rest would be ignored
@@ -297,15 +297,15 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 
 		err := documents.Decode(&next)
 		if errors.Is(err, io.EOF) {
-			return path, &contents, nil
+			return path, &contents, data, nil
 		}
 
 		if err != nil {
-			return "", nil, invalidYAML(path, &contents, err)
+			return "", nil, nil, invalidYAML(path, &contents, err)
 		}
 
 		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
-			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+			return "", nil, nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 	}
 }
@@ -374,7 +374,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	// Settings files are always parsed as YAML, whatever their extension
 	v.SetConfigType("yaml")
 
-	settingsFile, contents, err := readSettingsFile(v, srv)
+	settingsFile, contents, text, err := readSettingsFile(v, srv)
 	if err != nil {
 		return err
 	}
@@ -385,6 +385,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
+	problems = append(problems, joinedSettings(contents, text, known, settingsFile)...)
 
 	onlyFromSystem := usernameOnlyFromSystem(v, flags)
 
@@ -923,6 +924,89 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 	}
 
 	return problems
+}
+
+// reLineEnd matches what the YAML parser counts as the end of a line.
+var reLineEnd = regexp.MustCompile(`\r\n|[\r\n\x{85}\x{2028}\x{2029}]`)
+
+// joinedSettings reports the lines that begin with the name of a setting and that YAML
+// reads as more text of the unquoted value above them, as with a setting that lost its colon.
+func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFile string) []error {
+	var problems []error
+
+	lines := reLineEnd.Split(string(text), -1)
+	nodes := writtenNodes(contents)
+
+	for i, n := range nodes {
+		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
+			continue
+		}
+
+		// An unquoted value can go on until the next thing written in the file
+		last := len(lines)
+		if i+1 < len(nodes) {
+			last = min(last, nodes[i+1].Line)
+			if startsLine(lines, nodes[i+1]) {
+				last--
+			}
+		}
+
+		for number := n.Line + 1; number <= last; number++ {
+			written := strings.TrimLeft(lines[number-1], " \t")
+			if strings.HasPrefix(written, "#") {
+				break
+			}
+
+			if name := settingAtStart(written, known); name != "" {
+				problems = append(problems, fmt.Errorf(
+					"line %d of the settings file %q begins with the name of the %q setting, without a colon after it, so it is read as more text of the value above it: add the colon, or put that value in quotes if the line is part of its text",
+					number, settingsFile, name,
+				))
+			}
+		}
+	}
+
+	return problems
+}
+
+// writtenNodes lists n and everything inside it in the order the file has them.
+func writtenNodes(n *yaml.Node) []*yaml.Node {
+	if n == nil {
+		return nil
+	}
+
+	nodes := []*yaml.Node{n}
+	for _, child := range n.Content {
+		nodes = append(nodes, writtenNodes(child)...)
+	}
+
+	return nodes
+}
+
+// startsLine reports whether only indentation comes before n on its line.
+func startsLine(lines []string, n *yaml.Node) bool {
+	if n.Line < 1 || n.Line > len(lines) {
+		return false
+	}
+
+	line := lines[n.Line-1]
+
+	return len(line)-len(strings.TrimLeft(line, " \t")) == n.Column-1
+}
+
+// settingAtStart returns the known setting that text begins with, in any letter case
+// and with "_" for "-", when a space, a tab, "=" or nothing follows it.
+func settingAtStart(text string, known []string) string {
+	if i := strings.IndexAny(text, " \t="); i >= 0 {
+		text = text[:i]
+	}
+
+	name := strings.ReplaceAll(strings.ToLower(text), "_", "-")
+	if slices.Contains(known, name) {
+		return name
+	}
+
+	return ""
 }
 
 // settingsEntry is a name in the settings file and what was written for it.
