@@ -486,6 +486,14 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			if contentType := got.header.Get("Content-Type"); contentType != "text/markdown; charset=utf-8" {
 				t.Errorf("GET /folder/README.md Content-Type = %q, want Markdown text", contentType)
 			}
+			// Only the time depends on how busy the computer is
+			cacheControl := ""
+			if tt.reason == "longer than 3s" {
+				cacheControl = "no-store"
+			}
+			if got := got.header.Get("Cache-Control"); got != cacheControl {
+				t.Errorf("GET /folder/README.md Cache-Control = %q, want %q", got, cacheControl)
+			}
 			wantLimitWarnings(t, logged.String(), tt.reason, 1)
 
 			got = get(t, addr, "/folder/")

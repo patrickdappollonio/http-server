@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -361,14 +362,14 @@ func TestManyHeavyMarkdownFilesAtOnce(t *testing.T) {
 		wantOrdinaryPageSoon(t, s)
 	}
 
-	temporary := 0
+	notStored := 0
 	for range heavyFiles {
 		got := <-answers
 		if got.err != nil || got.status != http.StatusOK || !strings.HasPrefix(got.body, "*a_ *a_ ") {
 			t.Errorf("GET a heavy file = %d %.20q, %v, want its text", got.status, got.body, got.err)
 		}
 		if got.cacheControl == "no-store" {
-			temporary++
+			notStored++
 		}
 	}
 
@@ -376,9 +377,83 @@ func TestManyHeavyMarkdownFilesAtOnce(t *testing.T) {
 	if got := strings.Count(logged, "[WARNING]"); got != heavyFiles {
 		t.Errorf("the log has %d warnings, want one for each of the %d visitors who got no page", got, heavyFiles)
 	}
+	if !strings.Contains(logged, busyWarning) {
+		t.Errorf("no warning says that %s, want a limit on the files drawn at once", busyWarning)
+	}
 	// Browsers would keep the text of a file for days, going by its age
-	if busy := strings.Count(logged, busyWarning); busy == 0 || busy != temporary {
-		t.Errorf("%d answers may not be stored, want the ones given while the server was busy, which are %d and more than none", temporary, busy)
+	if notStored != heavyFiles {
+		t.Errorf("%d answers may not be stored, want all %d, as the files can get their page later", notStored, heavyFiles)
+	}
+}
+
+// signal sends the program a signal, by the name that kill knows it by.
+func signal(t *testing.T, s *settingsServer, name string) {
+	t.Helper()
+
+	if out, err := exec.Command("kill", "-"+name, strconv.Itoa(s.cmd.Process.Pid)).CombinedOutput(); err != nil {
+		t.Skipf("programs can't be paused here: %v %s", err, out)
+	}
+}
+
+func TestMarkdownOfABusyComputerGetsItsPageSoonAfter(t *testing.T) {
+	// Drawing one of these takes a good part of a second, and far less than the limit
+	name := func(try int) string { return fmt.Sprintf("late-%d.md", try) }
+	const tries = 5
+	files := map[string]string{}
+	for i := range tries {
+		files[name(i)] = strings.Repeat("*a_ ", 9000-i)
+	}
+	s := settingsRun{Files: files, Args: []string{"--render-all-markdown"}}.start(t, settingsBuild(t))
+	s.serving(t)
+
+	var target string
+	for i := range tries {
+		answers := make(chan answer, 1)
+		go func() { answers <- visit(s, "/"+name(i)) }()
+
+		// A paused program gets as little done as one on a busy computer
+		time.Sleep(100 * time.Millisecond)
+		signal(t, s, "STOP")
+		time.Sleep(3500 * time.Millisecond)
+		signal(t, s, "CONT")
+
+		got := <-answers
+		if got.err != nil || got.status != http.StatusOK {
+			t.Fatalf("GET /%s = %d, %v, want 200", name(i), got.status, got.err)
+		}
+		// The pause can come before or after the drawing
+		if !strings.Contains(got.body, drawnPage) {
+			target = "/" + name(i)
+			break
+		}
+	}
+	if target == "" {
+		t.Skip("this computer is too fast or too slow to pause the program while it draws a page")
+	}
+
+	late := time.Now()
+	texts, notStored := 0, 0
+	for ; ; time.Sleep(250 * time.Millisecond) {
+		got := visit(s, target)
+		if got.err != nil || got.status != http.StatusOK {
+			t.Fatalf("GET %s = %d, %v, want 200", target, got.status, got.err)
+		}
+		if strings.Contains(got.body, drawnPage) {
+			t.Logf("GET %s got the page %s after it was late", target, time.Since(late))
+			break
+		}
+
+		texts++
+		if got.cacheControl == "no-store" {
+			notStored++
+		}
+		if since := time.Since(late); since > 15*time.Second {
+			t.Errorf("GET %s has no page %s after the computer was busy, want it within about 10s", target, since)
+			break
+		}
+	}
+	if notStored != texts {
+		t.Errorf("GET %s until it had its page gave %d of %d texts that may not be stored, want all", target, notStored, texts)
 	}
 }
 
