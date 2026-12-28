@@ -60,10 +60,9 @@ func run() error {
 	srv.PrintStartup()
 
 	// Run the server
-	return srv.ListenAndReload(reloads, func(running *server.Server) (*server.Server, error) { //nolint:wrapcheck // no need to wrap this error
-		next := running.Successor()
+	return srv.ListenAndReload(reloads, func(next *server.Server) error { //nolint:wrapcheck // no need to wrap this error
 		_, err := loadSettings(next, output)
-		return next, err
+		return err
 	})
 }
 

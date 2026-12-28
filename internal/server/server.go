@@ -62,7 +62,7 @@ type Server struct {
 	ConfigFilePrefix string
 	SettingsFile     string
 	LoadedSettings   *LoadedFile
-	earlierFiles     []*LoadedFile // settings and rules files in use before a reload
+	earlierFiles     []*LoadedFile // settings and rules files that were in use before, or that a reload rejected
 
 	// Internal fields
 	cacheBuster       string

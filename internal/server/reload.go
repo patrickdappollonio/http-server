@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -40,9 +41,9 @@ func (a *reloadable) use(s *Server) error {
 	return nil
 }
 
-// reload uses the server that load returns, and logs how that went. Nothing
-// changes if load fails, or once stopping is closed.
-func (a *reloadable) reload(load func(running *Server) (*Server, error), stopping <-chan struct{}) {
+// reload uses the server that load fills in, and logs how that went. The
+// settings stay as they are if load fails, or once stopping is closed.
+func (a *reloadable) reload(load func(next *Server) error, stopping <-chan struct{}) {
 	before := a.running
 	logOutput := before.LogOutput
 	fmt.Fprintln(logOutput, "Reload requested: reading the settings file and the redirection rules again")
@@ -56,7 +57,8 @@ func (a *reloadable) reload(load func(running *Server) (*Server, error), stoppin
 
 	portChanged := false
 
-	next, err := load(before)
+	next := before.Successor()
+	err := load(next)
 	if err == nil {
 		portChanged = next.Port != before.Port
 		next.Port = before.Port
@@ -64,6 +66,11 @@ func (a *reloadable) reload(load func(running *Server) (*Server, error), stoppin
 	}
 
 	if err != nil {
+		// The same settings go on in a server that also keeps the rejected files private
+		same := *before
+		same.earlierFiles = next.loadedFiles()
+		err = errors.Join(err, a.use(&same))
+
 		for line := range strings.Lines(err.Error()) {
 			before.printWarningf("%s", strings.TrimSuffix(line, "\n"))
 		}

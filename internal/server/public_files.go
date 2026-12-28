@@ -308,8 +308,8 @@ func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
 	return data, &LoadedFile{info: info, file: f}, nil
 }
 
-// loadedFiles lists the settings and rules files in use, and the ones in use
-// before a reload, each once.
+// loadedFiles lists the settings and rules files in use, and the ones that were
+// in use before a reload or that a reload rejected, each once.
 func (s *Server) loadedFiles() []*LoadedFile {
 	files := slices.Clone(s.earlierFiles)
 	for _, loaded := range []*LoadedFile{s.LoadedSettings, s.loadedRules} {
