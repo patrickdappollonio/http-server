@@ -896,10 +896,9 @@ type keptLink struct {
 	elsewhere bool
 }
 
-// keptLinks has a keptLink for the path of every link of /proc to a folder of a
-// process on the way to what a setting names. Through it the link is gone for
-// good once that process ends, while its path leads to the next process with
-// that number.
+// keptLinks has a keptLink by the path of a link to a folder of a process, for
+// what settings name. Through it the link is gone for good once that process
+// ends, while its path leads to the next process with that number.
 var keptLinks sync.Map
 
 // keeping says which links of a path are looked up in keptLinks.
@@ -1024,10 +1023,9 @@ func (l linkTargets) anyIn(folder string) bool {
 	return false
 }
 
-// evalLinks resolves every link in the absolute path that a setting names, and
-// keeps those of /proc. Unlike filepath.EvalSymlinks, it also follows Windows
-// directory junctions. It reads each link once, and remembers it if links is not
-// nil.
+// evalLinks resolves every link in the absolute path that a setting names, also
+// Windows directory junctions, and keeps those to a folder of a process. It
+// reads each link once, and remembers it if links is not nil.
 func evalLinks(links linkTargets, location string) (string, error) {
 	return evalSetting(links, location, keepAll)
 }
