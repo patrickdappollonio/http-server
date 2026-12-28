@@ -239,7 +239,9 @@ func openFolder(parent *os.Root, name string) (*os.Root, error) {
 			return nil, heldErr //nolint:wrapcheck // the error already names the path
 		}
 		defer held.Close()
-		folder, err = os.OpenRoot(pathOf(held) + asFolder)
+		if again, againErr := os.OpenRoot(pathOf(held) + asFolder); !lacksProc(againErr) {
+			folder, err = again, againErr
+		}
 	}
 	if metLink(parent, err) {
 		return nil, errReplaced
@@ -322,20 +324,30 @@ func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
 	}
 
 	// Opened only to refer to it, a named pipe waits for nobody either.
-	held, err := open(oPath)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the error already names the path
+	held, heldErr := open(oPath)
+	if heldErr != nil {
+		return nil, heldErr //nolint:wrapcheck // the error already names the path
 	}
 	defer held.Close()
 
-	info, err := held.Stat()
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the error already names the path
+	info, statErr := held.Stat()
+	if statErr != nil {
+		return nil, statErr //nolint:wrapcheck // the error already names the path
 	}
 	if !info.Mode().IsRegular() {
 		return nil, errReplaced
 	}
-	return os.OpenFile(pathOf(held), os.O_RDONLY, 0) //nolint:wrapcheck // the error already names the path
+	again, againErr := os.OpenFile(pathOf(held), os.O_RDONLY, 0)
+	if lacksProc(againErr) {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	return again, againErr //nolint:wrapcheck // the error already names the path
+}
+
+// lacksProc returns true if err, from opening what pathOf returns, means that
+// there is no /proc to open it through.
+func lacksProc(err error) bool {
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // openChecked opens the file that stat and open find at location, if
