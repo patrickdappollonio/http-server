@@ -51,8 +51,8 @@ type Limits struct {
 	output      int64 // in bytes
 }
 
-// LimitsFor returns the limits for files of up to size bytes. The others grow
-// and shrink with it, except for the ones on nesting and time.
+// LimitsFor returns the limits for files of up to size bytes. The rest of them
+// grow and shrink with it.
 func LimitsFor(size int64) Limits {
 	inProportion := func(limit float64) int64 {
 		const forSize = 128 << 10
