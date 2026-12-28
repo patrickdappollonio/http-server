@@ -1,6 +1,7 @@
 package server
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,6 +26,36 @@ func TestValidationErrorShowsOnlyHarmlessValues(t *testing.T) {
 
 			if got := strings.Contains(msg, "sties-fake"); got != tt.visible {
 				t.Errorf("Error() = %q, shows the value = %v, want %v", msg, got, tt.visible)
+			}
+		})
+	}
+}
+
+// Every field of Server has a mark, so the fields that a mistake would show
+// are made up here.
+func TestSettingIsSensitiveUnlessMarkedHarmless(t *testing.T) {
+	type settings struct {
+		Harmless   string `flagName:"harmless" sensitive:"false"`
+		Secret     string `flagName:"secret" sensitive:"true"`
+		Unmarked   string `flagName:"unmarked"`
+		Misspelled string `flagName:"misspelled" sensitive:"no"`
+	}
+
+	tests := []struct {
+		setting string
+		want    bool
+	}{
+		{"harmless", false},
+		{"secret", true},
+		{"unmarked", true},
+		{"misspelled", true},
+		{"unheard-of", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.setting, func(t *testing.T) {
+			if got := markedSensitive(reflect.TypeFor[settings](), tt.setting); got != tt.want {
+				t.Errorf("markedSensitive(%q) = %v, want %v", tt.setting, got, tt.want)
 			}
 		})
 	}
