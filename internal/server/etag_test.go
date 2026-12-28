@@ -573,62 +573,66 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
 	} {
 		for _, coding := range []string{"", "gzip", "zstd"} {
-			t.Run(strings.TrimSpace(tt.name+" "+coding), func(t *testing.T) {
-				var logged serverLog
-				s := &Server{GzipEnabled: coding != "", LogOutput: &logged}
-				var headers []string
-				if coding != "" {
-					headers = append(headers, "Accept-Encoding: "+coding)
-				}
-				if tt.known != "" {
-					headers = append(headers, "If-None-Match: "+tt.known)
-				}
-
-				s.Path = newSite(t, map[string]string{"file.txt": ""})
-				location := filepath.Join(s.Path, "file.txt")
-				if tt.target == "/missing" {
-					location = filepath.Join(filepath.Dir(s.Path), "404.html")
-					s.CustomNotFoundPage, s.CustomNotFoundStatusCode = location, tt.status
-				}
-				content := text[:tt.size]
-				if err := os.WriteFile(location, []byte(content), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				// A rewrite right after would leave the time of the file as it is.
-				earlier := time.Now().Add(-time.Hour)
-				if err := os.Chtimes(location, earlier, earlier); err != nil {
-					t.Fatal(err)
-				}
-
-				rest := startDownload(t, startSlowSite(t, s), tt.target, headers...)
-				if err := tt.change(location); err != nil {
-					t.Fatal(err)
-				}
-				got, err := rest()
-
-				if tt.complete {
-					etag := etagOf(content)
+			// An answer to HTTP/1.0 ends where the connection closes when it has no
+			// Content-Length, as compressed answers do: reverse proxies often ask so.
+			for _, proto := range []string{"HTTP/1.1", "HTTP/1.0"} {
+				t.Run(strings.TrimSpace(tt.name+" "+coding)+" over "+proto, func(t *testing.T) {
+					var logged serverLog
+					s := &Server{GzipEnabled: coding != "", LogOutput: &logged}
+					var headers []string
 					if coding != "" {
-						etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
+						headers = append(headers, "Accept-Encoding: "+coding)
 					}
-					if err != nil || got.status != http.StatusOK || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
-						t.Errorf("the download = %d with ETag %q, %d bytes and error %v, want 200 with ETag %q and the %d bytes the file had", got.status, got.header.Get("ETag"), len(got.body), err, etag, len(content))
+					if tt.known != "" {
+						headers = append(headers, "If-None-Match: "+tt.known)
 					}
-					return
-				}
 
-				if err == nil {
-					t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
-				}
-				// The server can close the connection a moment before it logs.
-				line := `GET "` + tt.target + `" -- HTTP/1.1 `
-				for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
-					time.Sleep(time.Millisecond)
-				}
-				if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") {
-					t.Errorf("the server logged %q, want the line of the request and no panic", log)
-				}
-			})
+					s.Path = newSite(t, map[string]string{"file.txt": ""})
+					location := filepath.Join(s.Path, "file.txt")
+					if tt.target == "/missing" {
+						location = filepath.Join(filepath.Dir(s.Path), "404.html")
+						s.CustomNotFoundPage, s.CustomNotFoundStatusCode = location, tt.status
+					}
+					content := text[:tt.size]
+					if err := os.WriteFile(location, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					// A rewrite right after would leave the time of the file as it is.
+					earlier := time.Now().Add(-time.Hour)
+					if err := os.Chtimes(location, earlier, earlier); err != nil {
+						t.Fatal(err)
+					}
+
+					rest := startDownloadOver(t, proto, startSlowSite(t, s), tt.target, headers...)
+					if err := tt.change(location); err != nil {
+						t.Fatal(err)
+					}
+					got, err := rest()
+
+					if tt.complete {
+						etag := etagOf(content)
+						if coding != "" {
+							etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
+						}
+						if err != nil || got.status != http.StatusOK || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
+							t.Errorf("the download = %d with ETag %q, %d bytes and error %v, want 200 with ETag %q and the %d bytes the file had", got.status, got.header.Get("ETag"), len(got.body), err, etag, len(content))
+						}
+						return
+					}
+
+					if err == nil {
+						t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
+					}
+					// The server can close the connection a moment before it logs.
+					line := `GET "` + tt.target + `" -- ` + proto + " "
+					for patience := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), line) && time.Now().Before(patience); {
+						time.Sleep(time.Millisecond)
+					}
+					if log := logged.String(); !strings.Contains(log, line) || strings.Contains(log, "panic") {
+						t.Errorf("the server logged %q, want the line of the request and no panic", log)
+					}
+				})
+			}
 		}
 	}
 }
@@ -690,6 +694,13 @@ func (l smallWriteBuffers) Accept() (net.Conn, error) {
 func startDownload(t *testing.T, addr, target string, headers ...string) func() (visit, error) {
 	t.Helper()
 
+	return startDownloadOver(t, "HTTP/1.1", addr, target, headers...)
+}
+
+// startDownloadOver is startDownload for a visitor who speaks proto.
+func startDownloadOver(t *testing.T, proto, addr, target string, headers ...string) func() (visit, error) {
+	t.Helper()
+
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -702,7 +713,7 @@ func startDownload(t *testing.T, addr, target string, headers ...string) func() 
 		t.Fatal(err)
 	}
 
-	lines := append([]string{"GET " + target + " HTTP/1.1", "Host: example.com"}, headers...)
+	lines := append([]string{"GET " + target + " " + proto, "Host: example.com"}, headers...)
 	fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n\r\n")
 	reader := bufio.NewReader(conn)
 	if _, err := reader.Peek(1); err != nil {
