@@ -567,18 +567,20 @@ func readLink(folder, location string) (string, error) {
 		return "", err //nolint:wrapcheck // the error already names the path
 	}
 
-	if readsAsElsewhere(folder, location, info, target) {
-		return "", nil
+	elsewhere, err := readsAsElsewhere(folder, location, info, target)
+	if err != nil || elsewhere {
+		return "", err
 	}
 	return target, nil
 }
 
 // readsAsElsewhere returns true if link, in folder, leads to something else
-// than its text does. Links of /proc into another container do: their text is a
-// path there. They have no size, unlike most links.
-func readsAsElsewhere(folder, link string, info os.FileInfo, text string) bool {
+// than its text does. Links of /proc to the folders of a process in another
+// container, or with mounts of its own, do: their text is a path for that
+// process. Their size is not the length of their text, unlike that of most links.
+func readsAsElsewhere(folder, link string, info os.FileInfo, text string) (bool, error) {
 	if runtime.GOOS != "linux" || info.Size() == int64(len(text)) {
-		return false
+		return false, nil
 	}
 
 	if !filepath.IsAbs(text) {
@@ -586,10 +588,45 @@ func readsAsElsewhere(folder, link string, info os.FileInfo, text string) bool {
 	}
 	linked, err := os.Stat(link)
 	if err != nil {
-		return false
+		return false, err //nolint:wrapcheck // the error already names the path
 	}
 	read, err := os.Stat(text)
-	return err != nil || !os.SameFile(linked, read)
+	if err != nil || !os.SameFile(linked, read) {
+		return true, nil
+	}
+
+	// One folder holds other files for a process that has other mounts below it.
+	there, err := mountOf(link)
+	if err != nil {
+		return false, err
+	}
+	here, err := mountOf(text)
+	return err != nil || there != here, nil
+}
+
+// oPath is O_PATH of Linux, which opens a file only to refer to it. The syscall
+// package does not have it for every processor.
+const oPath = 0x200000
+
+// mountOf returns the number that Linux gives the mount that location is on.
+// A process with mounts of its own has other numbers for all of them.
+func mountOf(location string) (string, error) {
+	f, err := os.OpenFile(location, oPath, 0)
+	if err != nil {
+		return "", err //nolint:wrapcheck // the error already names the path
+	}
+	defer f.Close()
+
+	about, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
+	if err != nil {
+		return "", err //nolint:wrapcheck // the error already names the path
+	}
+	for line := range strings.Lines(string(about)) {
+		if number, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			return strings.TrimSpace(number), nil
+		}
+	}
+	return "", fmt.Errorf("unable to find the mount of %q", location)
 }
 
 // linkTargets has the text of links by their path, and an empty one for what is
