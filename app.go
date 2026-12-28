@@ -267,7 +267,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
-	if !info.Mode().IsRegular() {
+	if !hasContents(info) {
 		return "", nil, fmt.Errorf("settings file %q is not a regular file", path)
 	}
 
@@ -308,6 +308,12 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, e
 			return "", nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 	}
+}
+
+// hasContents reports whether info describes a file with stored contents, unlike
+// a folder, a pipe or a device.
+func hasContents(info fs.FileInfo) bool {
+	return info.Mode().IsRegular()
 }
 
 // invalidYAML describes a parse error of the settings file without quoting it.
