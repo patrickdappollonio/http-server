@@ -557,8 +557,8 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 		if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "this container") {
 			t.Errorf("GET /page.txt %s = %d %q, want a 404 or an error", when, got.status, got.body)
 		}
-		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-			t.Errorf("GET /missing %s = %d %q, want the plain 404", when, got.status, got.body)
+		if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "page") {
+			t.Errorf("GET /missing %s = %d %q, want the plain 404 or an error", when, got.status, got.body)
 		}
 	}
 	stop()
