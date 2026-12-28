@@ -648,6 +648,44 @@ func TestReloadAndStartupGiveEveryVisitorTheWholeBanner(t *testing.T) {
 	}
 }
 
+func TestReloadSaysHowManyRedirectionsAreInUse(t *testing.T) {
+	const (
+		login = "username: fake-user-1\npassword: fake-pass-1\n"
+		none  = "> No redirections in use"
+	)
+
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": login,
+		"_redirections":     "/old /new temporary\n/other /new temporary\n",
+	}, nil)
+	settingsExpectContains(t, s.log.String(), `> Redirections enabled from "_redirections" (found 2 redirections)`)
+
+	reload := func(want string) {
+		t.Helper()
+
+		logged := s.reload(t, reloadApplied)
+		settingsExpectContains(t, logged, want)
+		settingsExpectAbsent(t, logged, "fake-user-1", "fake-pass-1")
+	}
+
+	s.write(t, "_redirections", "/old /newer temporary\n")
+	reload(`> Redirections enabled from "_redirections" (found 1 redirections)`)
+
+	// A rules file that went missing by mistake is no reason to reject the reload.
+	if err := os.Remove(filepath.Join(s.dir, "_redirections")); err != nil {
+		t.Fatal(err)
+	}
+	reload(none)
+	s.wantVisit(t, "/old", "", http.StatusUnauthorized, "")
+
+	s.write(t, "_redirections", "")
+	reload(`> Redirections enabled from "_redirections" (found 0 redirections)`)
+
+	s.write(t, "_redirections", "/old /new temporary\n")
+	s.write(t, ".http-server.yaml", login+"disable-redirects: true\n")
+	reload(none)
+}
+
 func TestReloadDoesNotApplyAChangedPort(t *testing.T) {
 	first, second := loggingFreePort(t), loggingFreePort(t)
 	s := reloadStart(t, loggingBuild(t), map[string]string{
