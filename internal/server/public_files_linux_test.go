@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -815,20 +817,42 @@ func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.
 func inOwnMounts(t *testing.T, more ...string) bool {
 	t.Helper()
 
+	unshare := append([]string{"unshare", "--user", "--map-root-user", "--mount"}, more...)
+	return inAnotherProcess(t, unshare, "mount", "-t", "tmpfs", "none", t.TempDir())
+}
+
+// inAnotherProcess is inOwnMounts for a process that program starts. The test is
+// skipped if program can't run trial.
+func inAnotherProcess(t *testing.T, program []string, trial ...string) bool {
+	t.Helper()
+
 	const marker = "HTTP_SERVER_TEST_IN_OWN_MOUNTS"
 	if os.Getenv(marker) != "" {
 		return true
 	}
 
-	unshare := append([]string{"unshare", "--user", "--map-root-user", "--mount"}, more...)
-	if out, err := exec.CommandContext(t.Context(), unshare[0], append(unshare[1:], "mount", "-t", "tmpfs", "none", t.TempDir())...).CombinedOutput(); err != nil {
-		t.Skipf("no process can mount folders here: %v: %s", err, out)
+	run := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(t.Context(), program[0], slices.Concat(program[1:], args)...)
+	}
+	if out, err := run(trial...).CombinedOutput(); err != nil {
+		t.Skipf("no process like that can run here: %v: %s", err, out)
 	}
 
-	cmd := exec.CommandContext(t.Context(), unshare[0], append(unshare[1:], os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.count=1")...)
+	cmd := run(os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), marker+"=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Errorf("in a process with mounts of its own: %v\n%s", err, out)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("in another process: %v\n%s", err, out)
+		return false
+	}
+
+	for _, skipped := range regexp.MustCompile(`(?m)^ *--- SKIP: (\S+) `).FindAllSubmatch(out, -1) {
+		skip := func(t *testing.T) { t.Skipf("in another process:\n%s", out) }
+		if part, ok := strings.CutPrefix(string(skipped[1]), t.Name()+"/"); ok {
+			t.Run(part, skip)
+		} else {
+			skip(t)
+		}
 	}
 	return false
 }
