@@ -2567,6 +2567,16 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key in a UTF-16 file, high byte first", settingsUTF16(binary.BigEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
 		{"a JWT key in a UTF-16 file, low byte first, with Windows line ends", settingsUTF16(binary.LittleEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
 		{"a JWT key in a UTF-16 file, high byte first, with Windows line ends", settingsUTF16(binary.BigEndian, "cors: true\r\ntitle: My site\r\n  jwt-key my-secret-fake\r\n"), "line 3", "jwt-key"},
+		{"a JWT key after a non-breaking space", "title: My site\n  \u00a0jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after an ideographic space", "title: My site\n  \u3000jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a zero width space", "title: My site\n  \u200bjwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a byte order mark", "title: My site\n  \ufeffjwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a soft hyphen", "title: My site\n  \u00adjwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a blank Hangul letter", "title: My site\n  \u3164jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key after a blank Braille pattern", "title: My site\n  \u2800jwt-key my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key with a non-breaking space right after it", "title: My site\n  jwt-key\u00a0my-secret-fake\n", "line 2", "jwt-key"},
+		{"a JWT key with a zero width space right after it", "title: My site\n  jwt-key\u200bmy-secret-fake\n", "line 2", "jwt-key"},
+		{"a password alone on its line between non-breaking spaces", "title: My site\n \u00a0 \u00a0password\u00a0\n", "line 2", "password"},
 	}
 
 	for _, tt := range joined {
@@ -2591,6 +2601,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a password on the third line of a value", "cors: true\ntitle: My site\n  is here\n  password:my-secret-fake\n", "line 4", "password"},
 		{"a JWT key under an item of a list", "force-download-extensions:\n  - jpg\n    jwt-key:my-secret-fake\n  - png\n", "line 3", "jwt-key"},
 		{"a JWT key in a UTF-16 file", settingsUTF16(binary.LittleEndian, "title: My site\r\n  jwt-key:my-secret-fake\r\n"), "line 2", "jwt-key"},
+		{"a JWT key after a non-breaking space", "title: My site\n  \u00a0jwt-key:my-secret-fake\n", "line 2", "jwt-key"},
 	}
 
 	for _, tt := range unspaced {
@@ -2621,6 +2632,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key with no space after its colon after an anchor", "title: &name\n  jwt-key:my-secret-fake\n", "line 2", "jwt-key", "add the space"},
 		{"a JWT key without its colon after a tag and a comment", "title: !!str\n  # a note\n  jwt-key my-secret-fake\n", "line 3", "jwt-key", "add the colon"},
 		{"a JWT key without its colon in a UTF-16 file", settingsUTF16(binary.BigEndian, "title:\r\n  jwt-key my-secret-fake\r\n"), "line 2", "jwt-key", "add the colon"},
+		{"a JWT key without its colon after a non-breaking space", "title:\n  \u00a0jwt-key my-secret-fake\n", "line 2", "jwt-key", "add the colon"},
 	}
 
 	for _, tt := range alone {
@@ -2644,6 +2656,8 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a value in a > block", "title: >-\n  My site\n  password is not asked\n", "My site password is not asked"},
 		{"an unquoted value whose next line begins with another word", "title: My site\n  has no password\n", "My site has no password"},
 		{"an unquoted value whose next line begins with a longer word", "title: My site\n  passwords are not asked\n", "My site passwords are not asked"},
+		{"an unquoted value whose next line begins with a non-breaking space and another word", "title: My site\n  \u00a0has no password\n", "My site \u00a0has no password"},
+		{"an unquoted value whose next line begins with a non-breaking space and a longer word", "title: My site\n  \u00a0passwords are not asked\n", "My site \u00a0passwords are not asked"},
 		{"an unquoted value over two lines with Windows line ends", "title: My site\r\n  has no password\r\ncors: true\r\n", "My site has no password"},
 		{"a comment that begins with the name of a setting", "title: My site\n# password is set elsewhere\ncors: true\n", "My site"},
 		{"a list in brackets with an item named like a setting on its own line", "title: My site\nforce-download-extensions: [jpg,\n  path]\n", "My site"},
