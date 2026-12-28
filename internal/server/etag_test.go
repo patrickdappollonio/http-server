@@ -278,11 +278,64 @@ func wantHeadLikeGet(t *testing.T, addr, target string, headers ...string) {
 
 	full.header.Del("Date")
 	head.header.Del("Date")
+	if full.header.Get("Content-Encoding") != "" {
+		// Only compressing the content tells its length.
+		full.header.Del("Content-Length")
+	}
 	if head.status != full.status || !maps.EqualFunc(head.header, full.header, slices.Equal) {
 		t.Errorf("HEAD %s with %q = %d %v, want what GET gives: %d %v", target, headers, head.status, head.header, full.status, full.header)
 	}
 	if head.body != "" {
 		t.Errorf("HEAD %s with %q has a body of %d bytes, want none", target, headers, len(head.body))
+	}
+}
+
+func TestCompressedAnswersHaveTheirOwnETag(t *testing.T) {
+	text := strings.Repeat("hello ", 200_000)
+	addr := startSite(t, &Server{GzipEnabled: true, Path: newSite(t, map[string]string{
+		"small.txt": text[:12_000],
+		"large.txt": text,
+		"tiny.txt":  "hello",
+		"image.png": strings.Repeat("\x89PNG", 2000),
+	})})
+
+	for _, coding := range []string{"gzip", "zstd"} {
+		accept := "Accept-Encoding: " + coding
+
+		for _, target := range []string{"/small.txt", "/large.txt", "/", "/_/assets/style.css"} {
+			plain, compressed := get(t, addr, target), get(t, addr, target, accept)
+			if got := compressed.header.Get("Content-Encoding"); got != coding {
+				t.Errorf("GET %s with %q has Content-Encoding %q, want %q", target, accept, got, coding)
+			}
+			if plain.header.Get("ETag") == compressed.header.Get("ETag") {
+				t.Errorf("GET %s has ETag %s both plain and with %q, want two", target, plain.header.Get("ETag"), accept)
+			}
+
+			wantRevalidation(t, addr, target, accept)
+
+			// A cache shared by visitors would hand its compressed copy to one
+			// who can't read it.
+			known := "If-None-Match: " + compressed.header.Get("ETag")
+			if got := get(t, addr, target, known); got.status != http.StatusOK || got.body != plain.body {
+				t.Errorf("GET %s with %q and no compression = %d with %d bytes, want 200 with the plain content", target, known, got.status, len(got.body))
+			}
+		}
+
+		for _, target := range []string{"/tiny.txt", "/image.png"} {
+			wantRevalidation(t, addr, target, accept)
+		}
+
+		for _, target := range []string{"/small.txt", "/large.txt", "/tiny.txt", "/image.png", "/", "/_/assets/style.css", "/missing"} {
+			wantHeadLikeGet(t, addr, target, accept)
+		}
+
+		compressed := get(t, addr, "/large.txt", accept).header.Get("ETag")
+		if got := get(t, addr, "/large.txt", accept, "Range: bytes=6-10", "If-Range: "+compressed); got.status != http.StatusOK {
+			t.Errorf("the rest of a compressed download = %d, want 200: parts are only sent plain", got.status)
+		}
+		if got := get(t, addr, "/large.txt", accept, "Range: bytes=6-10", "If-Range: "+etagOf(text)); got.status != http.StatusPartialContent || got.body != "hello" {
+			t.Errorf("a part of a plain download = %d %q, want 206 %q", got.status, got.body, "hello")
+		}
 	}
 }
 
