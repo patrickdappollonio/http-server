@@ -55,11 +55,6 @@ func (s *Server) router() http.Handler {
 		)
 	}
 
-	// Enable etag support for generated pages up to the size
-	// limit, and only if the feature is enabled
-	maxBodySize := s.etagMaxSizeBytes
-	r.Use(middlewares.Etag(!s.ETagDisabled, maxBodySize))
-
 	// Check if gzip is enabled
 	if s.GzipEnabled {
 		r.Use(func(h http.Handler) http.Handler {
@@ -67,6 +62,11 @@ func (s *Server) router() http.Handler {
 			return middlewares.Gzip(h)
 		})
 	}
+
+	// Enable etag support for generated pages up to the size
+	// limit, and only if the feature is enabled
+	maxBodySize := s.etagMaxSizeBytes
+	r.Use(middlewares.Etag(!s.ETagDisabled, maxBodySize))
 
 	// Enable CORS if needed
 	if s.CorsEnabled {
