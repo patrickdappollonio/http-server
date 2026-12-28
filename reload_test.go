@@ -703,3 +703,114 @@ func TestReloadWarnsWhenTheLoginIsGone(t *testing.T) {
 		})
 	}
 }
+
+func TestReloadKeepsOldAndNewSettingsAndRulesPrivate(t *testing.T) {
+	const secret = "# keep private"
+
+	settings := func(title string) string { return "title: " + title + "\n" + secret + "\n" }
+	rules := func(to string) string { return "/old " + to + " temporary\n" + secret + "\n" }
+
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": settings("title 0"),
+		"_redirections":     rules("/to-0"),
+		"page.txt":          "page",
+	}, nil)
+
+	// Each time, the files in use get a public name and new ones take their place.
+	var private []string
+	for i := range 3 {
+		for name, content := range map[string]string{
+			".http-server.yaml": settings(fmt.Sprintf("title %d", i+1)),
+			"_redirections":     rules(fmt.Sprintf("/to-%d", i+1)),
+		} {
+			public := fmt.Sprintf("%s-%d.txt", strings.Trim(name, "._"), i)
+			if err := os.Rename(filepath.Join(s.dir, name), filepath.Join(s.dir, public)); err != nil {
+				t.Fatal(err)
+			}
+			s.write(t, name, content)
+			private = append(private, public)
+		}
+
+		s.reload(t, reloadApplied)
+		s.wantVisit(t, "/", "", http.StatusOK, fmt.Sprintf("title %d", i+1))
+		s.wantRedirect(t, "/old", fmt.Sprintf("/to-%d", i+1))
+	}
+
+	// The files in use now have a public name too.
+	for _, name := range []string{".http-server.yaml", "_redirections"} {
+		public := strings.Trim(name, "._") + "-now.txt"
+		if err := os.Link(filepath.Join(s.dir, name), filepath.Join(s.dir, public)); err != nil {
+			t.Skipf("hard links are not available: %v", err)
+		}
+		private = append(private, public)
+	}
+
+	for _, name := range private {
+		if got := s.visit(t, "/"+name, ""); got.Status != http.StatusNotFound || strings.Contains(got.Body, "keep private") {
+			t.Errorf("GET /%s = %d %q, want 404", name, got.Status, got.Body)
+		}
+	}
+	if got := s.visit(t, "/?output=plain-list", ""); got.Body != "page.txt\n" {
+		t.Errorf("GET / lists %q, want only page.txt", got.Body)
+	}
+
+	// Nor can the new settings hand one of them to visitors.
+	s.write(t, ".http-server.yaml", "custom-404: "+private[0]+"\n")
+	s.reload(t, reloadRejected)
+	s.wantVisit(t, "/missing", "", http.StatusNotFound, "404 not found")
+
+	// The rules stay private when another folder is served.
+	s.write(t, "inner/page.txt", "inner page")
+	for i, name := range private {
+		if err := os.Link(filepath.Join(s.dir, name), filepath.Join(s.dir, "inner", fmt.Sprintf("%d.txt", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.write(t, ".http-server.yaml", "path: inner\n")
+	s.reload(t, reloadApplied)
+	if got := s.visit(t, "/?output=plain-list", ""); got.Body != "page.txt\n" {
+		t.Errorf("GET / lists %q in the other folder, want only page.txt", got.Body)
+	}
+}
+
+// The program holds the files it read open, so that no new file gets the
+// identity of a private one. A deleted file has no name to be asked for by.
+func TestReloadLetsGoOfDeletedSettingsAndRules(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads the open files of the program from /proc")
+	}
+
+	// GOGC=1 makes the program collect what it no longer uses all the time.
+	s := reloadStart(t, loggingBuild(t), map[string]string{
+		".http-server.yaml": "title: title 0\n",
+		"_redirections":     "/old /to-0 temporary\n",
+	}, []string{"GOGC=1"})
+
+	kept := func(public string) bool {
+		return slices.ContainsFunc(s.openFiles(t), func(name string) bool { return strings.HasSuffix(name, public) })
+	}
+	open := func() int { return len(s.openFiles(t)) }
+
+	if err := os.Rename(filepath.Join(s.dir, ".http-server.yaml"), filepath.Join(s.dir, "kept.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s.write(t, ".http-server.yaml", "title: another title\n")
+	s.reload(t, reloadApplied)
+	before := open()
+
+	for i := range 40 {
+		s.write(t, ".http-server.yaml", fmt.Sprintf("title: title %d\n", i))
+		s.write(t, "_redirections", fmt.Sprintf("/old /to-%d temporary\n", i))
+		s.reload(t, reloadApplied)
+	}
+
+	if !loggingWaitFor(func() bool {
+		s.visit(t, "/", "")
+		return open() <= before+4
+	}) {
+		t.Errorf("the program holds %d files open after 40 reloads, and %d after the first: %q", open(), before, s.openFiles(t))
+	}
+	if !kept("/kept.txt") {
+		t.Errorf("the program holds %q open, want the old settings file that still has a name too", s.openFiles(t))
+	}
+}
