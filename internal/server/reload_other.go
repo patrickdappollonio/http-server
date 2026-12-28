@@ -9,3 +9,8 @@ import "os"
 func ReloadRequests() <-chan os.Signal {
 	return nil
 }
+
+// isDeleted returns false, as the file is not kept open to tell.
+func (f *LoadedFile) isDeleted() bool {
+	return false
+}

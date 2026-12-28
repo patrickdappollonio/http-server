@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -88,5 +89,8 @@ func (s *Server) hasLogin() bool {
 // Successor returns a server that is ready to get the settings that replace the
 // ones of s. It has nothing of s but what is still needed after that.
 func (s *Server) Successor() *Server {
-	return &Server{SettingsFile: s.SettingsFile}
+	return &Server{
+		SettingsFile: s.SettingsFile,
+		earlierFiles: slices.DeleteFunc(s.loadedFiles(), (*LoadedFile).isDeleted),
+	}
 }
