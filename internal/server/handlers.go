@@ -187,8 +187,8 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 	// Find if among the files there's a markdown readme
 	page, release, err := s.renderMarkdownFile(f)
 	defer release()
-	if errors.Is(err, errServerBusy) {
-		w.Header().Set("Cache-Control", "no-store") // the next visit can get the page
+	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
+		w.Header().Set("Cache-Control", "no-store") // a later visit can get the page
 	}
 	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
 		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)

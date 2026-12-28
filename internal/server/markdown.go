@@ -45,6 +45,9 @@ const (
 
 	// pageLife is how long a page is kept for the next visitors.
 	pageLife = time.Minute
+
+	// lateLife is how long a file that ran out of time isn't tried again.
+	lateLife = 10 * time.Second
 )
 
 // Turning a file into a page can take 100 MB, so few of them are at it at once.
@@ -151,8 +154,13 @@ func (p *markdownPage) keep(version markdownVersion, size int64, err error) erro
 
 	p.size, p.kept = size, true
 	drawnPages.size += size
+
+	life := pageLife
+	if errors.Is(err, mdrendering.ErrOverTime) {
+		life = lateLife // the computer can be less busy by then
+	}
 	// The timer refers to no page, as it would keep a dropped one in memory
-	time.AfterFunc(pageLife, func() {
+	time.AfterFunc(life, func() {
 		drawnPages.Lock()
 		defer drawnPages.Unlock()
 		if page := drawnPages.byVersion[version]; page != nil {

@@ -139,9 +139,9 @@ A small file can also take a lot of work, so there are more limits:
 
 A file over any of them is served as Markdown text, like any other file, when a visitor opens it by its address. A directory listing leaves it out and shows the files only. With `--hide-files-in-markdown`, which hides the files, such a listing shows neither. Each such request logs a warning that says which limit the file is over.
 
-The time can run over by a second or so, or more on a slow processor.
+The time can run over by a second or so, or more on a slow processor. It depends on how busy the computer is, so the server renders a file that ran out of time again when a visitor asks for it more than 10 seconds later. Until then visitors get what they would for a file over any other limit, and browsers are told not to keep the text.
 
-The server keeps a rendered page, or which limit a file is over, for up to a minute, and shares it among all visitors. A change to the file shows at once.
+The server keeps a rendered page, or which other limit a file is over, for up to a minute, and shares it among all visitors. A change to the file shows at once.
 
 To keep memory use low, the server renders only a few files at once, and visitors wait up to 5 seconds for the turn of theirs. It also adds no more pages over 256 KB while the ones that visitors are downloading take 64 MB in total, or in proportion with another size. In both cases, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again.
 

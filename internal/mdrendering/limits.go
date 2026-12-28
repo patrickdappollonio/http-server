@@ -41,6 +41,10 @@ const (
 // ErrOverLimit is returned for Markdown that takes too much to turn into a page.
 var ErrOverLimit = errors.New("over a limit")
 
+// ErrOverTime is the ErrOverLimit of Markdown that takes too long, which also
+// depends on what else the computer is doing.
+var ErrOverTime = fmt.Errorf("%w: it takes longer than %s", ErrOverLimit, maxTime)
+
 // Limits say how much a Markdown file can take to be turned into a page.
 type Limits struct {
 	// Size is the largest file, in bytes.
@@ -87,6 +91,8 @@ func Convert(source []byte, limits Limits, options ...goldmark.Option) (page []b
 		case nil:
 		case overLimit:
 			page, err = nil, fmt.Errorf("%w: %s", ErrOverLimit, stopped)
+		case overTime:
+			page, err = nil, ErrOverTime
 		default:
 			panic(stopped)
 		}
@@ -106,6 +112,9 @@ func Convert(source []byte, limits Limits, options ...goldmark.Option) (page []b
 // overLimit is the panic that ends a conversion, and says which limit it is over.
 type overLimit string
 
+// overTime is the panic that ends a conversion that takes too long.
+type overTime struct{}
+
 // meter stops a conversion that goes over a limit. The parser uses it as its
 // context, so it sees every block that opens and every line.
 type meter struct {
@@ -120,7 +129,7 @@ type meter struct {
 
 func (m *meter) checkTime() {
 	if m.late.Load() {
-		panic(overLimit(fmt.Sprintf("it takes longer than %s", maxTime)))
+		panic(overTime{})
 	}
 }
 
