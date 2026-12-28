@@ -3,6 +3,7 @@ package middlewares
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,14 +21,6 @@ import (
 // compression at its end, such as "abc-gzip". Next only sees its own ETags.
 // An answer that ends short of its Content-Length breaks the connection.
 func Gzip(next http.Handler) http.Handler {
-	compressed := compress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		answer := &lengthWriter{ResponseWriter: w}
-		next.ServeHTTP(answer, r)
-		if answer.missing > 0 {
-			cutOff(w)
-		}
-	}))
-
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		known := r.Header.Get("If-None-Match")
 		if strings.Contains(known, `-gzip"`) || strings.Contains(known, `-zstd"`) {
@@ -47,7 +40,21 @@ func Gzip(next http.Handler) http.Handler {
 			}))(answer, asGet(r))
 			return
 		}
-		compressed(w, r)
+
+		var short bool
+		compress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			answer := &lengthWriter{ResponseWriter: w}
+			next.ServeHTTP(answer, r)
+			if short = answer.missing > 0; short && r.ProtoAtLeast(1, 1) {
+				cutOff(w)
+			}
+		}))(w, r)
+
+		// An HTTP/1.0 answer can end where the connection closes, so only a reset
+		// tells that it is short. It comes once gzhttp has written all it has.
+		if short && !r.ProtoAtLeast(1, 1) {
+			reset(w)
+		}
 	})
 }
 
@@ -194,6 +201,19 @@ func cutOff(w http.ResponseWriter) {
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0)); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// reset closes the connection of w with a reset in place of a normal end, if
+// net/http hands it over. What is still to be sent is lost.
+func reset(w http.ResponseWriter) {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		return
+	}
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		tcp.SetLinger(0)
+	}
+	conn.Close()
 }
 
 // Unwrap returns the http.ResponseWriter that the log counts the bytes of.
