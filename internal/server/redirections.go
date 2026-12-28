@@ -57,6 +57,7 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 
 		return fmt.Errorf("unable to read redirections file at %s: %w", s.shownRedirectionsFile(), err)
 	}
+	s.loadedRules = loaded
 
 	// Parse the redirections file
 	engine, err := redirects.New(string(b))
@@ -73,6 +74,5 @@ func (s *Server) LoadRedirectionsIfEnabled() error {
 
 	// Set the redirections engine
 	s.redirects = engine
-	s.loadedRules = loaded
 	return nil
 }

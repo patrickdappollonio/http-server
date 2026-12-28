@@ -2,7 +2,7 @@
 
 The core nature of `http-server` is to be a static file server. You can serve any folder in the node where `http-server` is running. Files are not hidden, which means if the user that's executing `http-server` can see them, then they will be listed, with these exceptions:
 
-* **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup stay hidden until the server stops.
+* **Configuration and redirections files.** Any file or folder whose name starts with `.http-server`, or is `_redirections` or `_redirects`, in any letter case, is not listed and answers `404 Not Found`, and so does everything inside such a folder. The configuration and redirections files in use stay hidden even if they are also reachable under another name. If their paths are later pointed at other files, those are hidden too, and the files read at startup or at a [reload](#changing-the-settings-of-a-running-server) stay hidden until the server stops, also the ones that a reload rejected.
 * **Links leading outside the served folder.** They are not listed and answer `404 Not Found`. This can't be turned off: to serve such files, copy them into the served folder or mount them there. Links between files in the served folder work, and the served folder itself can be a link.
 * **Named pipes, devices and broken links.** They are not listed and answer `404 Not Found`.
 * **Paths with too many links.** A path that goes through more than 40 links, or more than 1,000 folders counting those its links go through, answers `404 Not Found`, and links that do so are not listed.
@@ -14,7 +14,7 @@ The files served are type-hinted and their `Content-Type` header set through thi
 
 ## Who can change the settings
 
-The configuration file (`.http-server.yaml`) is read only at startup, from the folder the server starts in. Whoever can write to that folder can place a configuration file there, and it takes effect at the next start. It can, for example, change which folder is served.
+The configuration file (`.http-server.yaml`) is read only at startup and when you [ask for it](#changing-the-settings-of-a-running-server), from the folder the server starts in. Whoever can write to that folder can place a configuration file there, and it takes effect at the next start or reload. It can, for example, change which folder is served.
 
 If other people can write to the folder you serve, start the server from a folder they cannot write to, and give the served folder with `--path`:
 
@@ -35,6 +35,28 @@ Two settings behave differently with this setup:
 
 * `--custom-404` needs the full path of the page, such as `/html/404.html`.
 * `--custom-css-file` also needs a full path, and the link to the stylesheet comes out wrong: with `/html/theme.css` the pages link to `/html/theme.css` instead of `/theme.css`, so the stylesheet does not load.
+
+## Changing the settings of a running server
+
+After changing the configuration file or the `_redirections` file, send the signal `SIGUSR1` to the server, and it reads both again without a restart:
+
+```bash
+kill -USR1 <process id>
+docker kill --signal=USR1 <container>
+```
+
+Finish saving the file before you send the signal, or replace it in one step, for example by renaming a finished copy over it. The server uses the file as it is at that moment, and a file that is only half written can be valid: an empty one is, and it has no login.
+
+Nothing else makes a running server read them. Windows has no such signal, so there a change needs a restart.
+
+* **What changes.** New requests use the new settings and rules. Requests in progress, downloads included, end with the ones they began with. Flags and environment variables stay as they were at startup, and still take precedence over the configuration file.
+* **What needs a restart.** A new port, new flags and new environment variables. If the port in the configuration file changed, the server applies the other settings, keeps its port and says so in the log.
+* **Mistakes.** The checks are the same as at startup. If something is wrong, or the configuration file that was in use is gone, the log says what, and the server keeps all the settings it had.
+* **Logins.** If the username and password, or the JWT key, are no longer in a valid configuration file, the server goes on without a login, as it would after a restart, and the log warns about it.
+
+The log has a line when a reload is requested, and another one that says whether it was applied. If it was, the log also says how many redirections are in use now, or that there are none: a `_redirections` file that is gone is not a mistake.
+
+With Docker, a configuration file mounted on its own stays the old one in the container if your editor replaces the file when it saves it. Restart the container then, or mount the folder that has the file and start the server in it with `-w`.
 
 ## Slow and idle connections
 

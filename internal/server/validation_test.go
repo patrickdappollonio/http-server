@@ -37,3 +37,20 @@ func TestServedFolderThatCannotBeReadIsNamedOnlyWhenHarmless(t *testing.T) {
 		})
 	}
 }
+
+// checkedLog is a log output that the rules for settings would turn down.
+type checkedLog struct {
+	Pending string `validate:"required"`
+}
+
+func (l *checkedLog) Write(p []byte) (int, error) { return len(p), nil }
+
+// At a reload, requests write to the log while the new settings are checked, so
+// a check that looks into the log output reads it as it changes.
+func TestCheckingTheSettingsLeavesTheLogOutputAlone(t *testing.T) {
+	s := &Server{Port: 5000, Path: t.TempDir(), ETagMaxSize: "5M", LogOutput: &checkedLog{}}
+
+	if err := s.Validate(); err != nil {
+		t.Errorf("Validate() looked for settings in the log output: %v", err)
+	}
+}

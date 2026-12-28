@@ -15,14 +15,13 @@ const repositoryURL = "https://github.com/patrickdappollonio/http-server/"
 // leave out the value of every setting not tagged sensitive:"false".
 type Server struct {
 	// Core settings
-	Port                 int    `flagName:"port" sensitive:"true" validate:"required,min=1,max=65535"`
-	Path                 string `flagName:"path" sensitive:"false" validate:"required,dir"`
-	PathPrefix           string `flagName:"pathprefix" sensitive:"true" validate:"omitempty,ispathprefix"`
-	PageTitle            string `flagName:"title" sensitive:"true" validate:"omitempty,max=100"`
-	BannerMarkdown       string `flagName:"banner" sensitive:"true" validate:"omitempty,max=1000"`
-	cachedBannerMarkdown string
-	LogOutput            io.Writer
-	DisableDirectoryList bool `flagName:"disable-directory-listing" sensitive:"true"`
+	Port                 int       `flagName:"port" sensitive:"true" validate:"required,min=1,max=65535"`
+	Path                 string    `flagName:"path" sensitive:"false" validate:"required,dir"`
+	PathPrefix           string    `flagName:"pathprefix" sensitive:"true" validate:"omitempty,ispathprefix"`
+	PageTitle            string    `flagName:"title" sensitive:"true" validate:"omitempty,max=100"`
+	BannerMarkdown       string    `flagName:"banner" sensitive:"true" validate:"omitempty,max=1000"`
+	LogOutput            io.Writer `validate:"-"`
+	DisableDirectoryList bool      `flagName:"disable-directory-listing" sensitive:"true"`
 
 	// Custom NOTFOUND setting
 	CustomNotFoundPage       string `flagName:"custom-404" sensitive:"false"`
@@ -62,6 +61,7 @@ type Server struct {
 	ConfigFilePrefix string
 	SettingsFile     string
 	LoadedSettings   *LoadedFile
+	earlierFiles     []*LoadedFile // settings and rules files that were in use before, or that a reload rejected
 
 	// Internal fields
 	cacheBuster       string

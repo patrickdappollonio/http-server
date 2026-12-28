@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"log"
 	"net/http"
 	"path"
 	"strings"
@@ -57,10 +56,7 @@ func (s *Server) router() http.Handler {
 
 	// Check if gzip is enabled
 	if s.GzipEnabled {
-		r.Use(func(h http.Handler) http.Handler {
-			log.Printf("Gzip enabled for all requests")
-			return middlewares.Gzip(h)
-		})
+		r.Use(middlewares.Gzip)
 	}
 
 	// Enable etag support for generated pages up to the size

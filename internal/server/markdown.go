@@ -108,15 +108,9 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 // generateBannerMarkdown generates the markdown needed to render the banner
 // in the directory listing page.
 func (s *Server) generateBannerMarkdown() (string, error) {
-	if s.cachedBannerMarkdown != "" {
-		return s.cachedBannerMarkdown, nil
-	}
-
 	if s.BannerMarkdown == "" {
 		return "", nil
 	}
-
-	s.BannerMarkdown = strings.ReplaceAll(s.BannerMarkdown, "\n", "")
 
 	srvParser := parser.NewParser(
 		parser.WithBlockParsers(
@@ -133,10 +127,9 @@ func (s *Server) generateBannerMarkdown() (string, error) {
 	md := goldmark.New(goldmark.WithParser(srvParser))
 
 	var buf bytes.Buffer
-	if err := md.Convert([]byte(s.BannerMarkdown), &buf); err != nil {
+	if err := md.Convert([]byte(strings.ReplaceAll(s.BannerMarkdown, "\n", "")), &buf); err != nil {
 		return "", fmt.Errorf("unable to render banner markdown: %w", err)
 	}
 
-	s.cachedBannerMarkdown = buf.String()
-	return s.cachedBannerMarkdown, nil
+	return buf.String(), nil
 }

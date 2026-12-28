@@ -272,7 +272,7 @@ func isRegular(info os.FileInfo) bool {
 	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
-// LoadedFile identifies a file that was read at startup.
+// LoadedFile identifies a file that was read at startup or at a reload.
 type LoadedFile struct {
 	info os.FileInfo
 
@@ -308,14 +308,25 @@ func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
 	return data, &LoadedFile{info: info, file: f}, nil
 }
 
-// privateFiles describes the settings and rules files, both the ones read at
-// startup and the ones their paths lead to now, whatever their real names are.
+// loadedFiles lists the settings and rules files in use, and the ones that were
+// in use before a reload or that a reload rejected, each once.
+func (s *Server) loadedFiles() []*LoadedFile {
+	files := slices.Clone(s.earlierFiles)
+	for _, loaded := range []*LoadedFile{s.LoadedSettings, s.loadedRules} {
+		if loaded == nil || slices.ContainsFunc(files, func(file *LoadedFile) bool { return os.SameFile(file.info, loaded.info) }) {
+			continue
+		}
+		files = append(files, loaded)
+	}
+	return files
+}
+
+// privateFiles describes the settings and rules files, both the ones that were
+// read and the ones their paths lead to now, whatever their real names are.
 func (s *Server) privateFiles() []os.FileInfo {
 	var files []os.FileInfo
-	for _, loaded := range []*LoadedFile{s.LoadedSettings, s.loadedRules} {
-		if loaded != nil {
-			files = append(files, loaded.info)
-		}
+	for _, loaded := range s.loadedFiles() {
+		files = append(files, loaded.info)
 	}
 	for _, location := range []string{s.SettingsFile, s.getPathToRedirectionsFile()} {
 		if info, err := os.Stat(location); err == nil {
