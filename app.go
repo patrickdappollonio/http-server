@@ -83,14 +83,14 @@ func run() error {
 
 			// Validate fields to make sure they're correct
 			if err := srv.Validate(); err != nil {
-				return fmt.Errorf("unable to validate configuration: %w", withoutValues(cmd.Flags(), err))
+				return fmt.Errorf("unable to validate configuration: %w", withSources(cmd.Flags(), err))
 			}
 
 			// Add custom CSS file to skip force download list if specified
 			if srv.CustomCSS != "" {
 				stylesheet, err := filepath.Abs(srv.CustomCSS)
 				if err != nil {
-					return fmt.Errorf("unable to find custom CSS file %q: %w", srv.CustomCSS, err)
+					return fmt.Errorf("unable to find custom CSS file: %w", err)
 				}
 				srv.SkipForceDownloadFiles = append(srv.SkipForceDownloadFiles, stylesheet)
 			}
@@ -420,7 +420,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	if size := flags.Lookup(etagSizeSetting); size != nil {
 		if _, err := common.ParseSize(size.Value.String()); err != nil {
-			problems = append(problems, unusableValue(size, err.Error()))
+			problems = append(problems, unusableValue(size, size.Value.String(), err.Error()))
 		}
 	}
 
@@ -456,18 +456,22 @@ func settingSource(f *pflag.Flag) string {
 	return "the command line"
 }
 
-// unusableValue reports a setting whose value can't be used, by its name, where
-// it was read from and what it accepts.
-func unusableValue(f *pflag.Flag, accepted string) error {
+// unusableValue reports a value that can't be used for a setting, with where it
+// was read from and what the setting accepts, and shows it only if it's harmless.
+func unusableValue(f *pflag.Flag, value, accepted string) error {
+	if quoted, ok := server.HarmlessValue(f.Name, value); ok {
+		return fmt.Errorf("the value %s of the %q setting, read from %s, cannot be used: %s", quoted, f.Name, settingSource(f), accepted)
+	}
+
 	return fmt.Errorf(
 		"the value of the %q setting, read from %s, cannot be used, and is not shown because it may hold a secret: %s",
 		f.Name, settingSource(f), accepted,
 	)
 }
 
-// withoutValues rewrites the problems that validating the server found in
-// single settings, whose messages include the value.
-func withoutValues(flags *pflag.FlagSet, err error) error {
+// withSources rewrites the problems that validating the server found in single
+// settings, to say where their values were read from.
+func withSources(flags *pflag.FlagSet, err error) error {
 	found, ok := errors.AsType[*server.MultiError](err)
 	if !ok {
 		return err
@@ -481,7 +485,7 @@ func withoutValues(flags *pflag.FlagSet, err error) error {
 
 		if f := flags.Lookup(invalid.Field); f != nil {
 			if accepted := acceptedValue(f, invalid); accepted != "" {
-				found.Errors[i] = unusableValue(f, accepted)
+				found.Errors[i] = unusableValue(f, f.Value.String(), accepted)
 			}
 		}
 	}
@@ -661,8 +665,8 @@ func unknownFlagError(name string, known []string) error {
 	return errors.New(msg)
 }
 
-// secretSettings are the parts of a login, where a blank value is a mistake.
-var secretSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
+// loginSettings are the parts of a login, where a blank value is a mistake.
+var loginSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
 
 // reSettingName matches text that looks like the name of a setting.
 var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -686,10 +690,10 @@ func printableName(name string, known []string) bool {
 		return false
 	}
 
-	likelySecret := closestSetting(name, secretSettings) != ""
+	likelySecret := closestSetting(name, loginSettings) != ""
 	for i := range name {
 		start := name[:i]
-		guess := closestSetting(start, secretSettings)
+		guess := closestSetting(start, loginSettings)
 
 		if guess != "" && (!likelySecret || len(start) >= len(guess)) {
 			return false
@@ -713,17 +717,13 @@ func intendedSetting(text string, known []string) string {
 }
 
 // pathMistake describes a path given to a flag as written that is not a
-// directory, without the path, or returns nil.
+// directory, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	if f.Name != pathSetting || isDirectory(path) {
 		return nil
 	}
 
-	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
 	short := "-" + f.Shorthand
-	if guess := intendedSetting(f.Shorthand+path, known); guess != "" && written == short+path {
-		return fmt.Errorf("the path given to the %q flag is not a directory; if you meant %q, write it with two dashes", short, "--"+guess)
-	}
 
 	flag := "--" + f.Name
 	if !strings.HasPrefix(written, "--") {
@@ -731,6 +731,15 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	}
 
 	msg := fmt.Sprintf("the %q setting given to the %q flag is not a directory, and is not shown because it may hold a secret", f.Name, flag)
+	if quoted, ok := server.HarmlessValue(f.Name, path); ok {
+		msg = fmt.Sprintf("the path %s given to the %q flag is not a directory", quoted, flag)
+	}
+
+	// With one dash, -disable-etag is the -d flag with the value "isable-etag"
+	if guess := intendedSetting(f.Shorthand+path, known); guess != "" && written == short+path {
+		return fmt.Errorf("%s; if you meant %q, write it with two dashes", msg, "--"+guess)
+	}
+
 	if guess := intendedSetting(path, known); guess != "" {
 		msg += fmt.Sprintf("; if you meant the %q setting, write it as a flag, as in %q", guess, "--"+guess)
 	}
@@ -824,7 +833,7 @@ func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 		))
 	}
 
-	for _, name := range secretSettings {
+	for _, name := range loginSettings {
 		if f := flags.Lookup(name); f != nil && f.Changed && f.Value.String() == "" {
 			problems = append(problems, fmt.Errorf(
 				"the %q setting read from %s is empty: give it a value or remove it (without a username, a password or a JWT key, the server starts without a login)",
@@ -1007,7 +1016,7 @@ type settingValue struct {
 
 // lookupSetting finds the value of a flag not given in the command line: in the
 // environment first and the settings file after. A blank value counts as not set, but
-// for a secret setting when no variable has a value. Errors never include the value.
+// for the parts of a login when no variable has a value. Errors never include the value.
 func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	var blank settingValue
 
@@ -1019,7 +1028,7 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsF
 			return setting, nil
 		}
 
-		if present && !blank.found && slices.Contains(secretSettings, f.Name) {
+		if present && !blank.found && slices.Contains(loginSettings, f.Name) {
 			blank = setting
 		}
 	}
@@ -1042,7 +1051,7 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 			return strings.EqualFold(entry.key.Value, f.Name)
 		})
 
-		return settingValue{source: source, found: written && slices.Contains(secretSettings, f.Name)}, nil
+		return settingValue{source: source, found: written && slices.Contains(loginSettings, f.Name)}, nil
 	}
 
 	switch raw := v.Get(f.Name).(type) {
@@ -1081,18 +1090,18 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 
 	value := v.GetString(f.Name)
 
-	return settingValue{value, source, value != "" || slices.Contains(secretSettings, f.Name)}, nil
+	return settingValue{value, source, value != "" || slices.Contains(loginSettings, f.Name)}, nil
 }
 
 // applySetting sets a flag from a value read from the environment or the
 // settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	if f.Name == pathSetting && !isDirectory(value) {
-		return unusableValue(f, "it is not a directory")
+		return unusableValue(f, value, "it is not a directory")
 	}
 
 	if err := flags.Set(f.Name, value); err != nil {
-		return unusableValue(f, acceptedType(f))
+		return unusableValue(f, value, acceptedType(f))
 	}
 
 	return nil
