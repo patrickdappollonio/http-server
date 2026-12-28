@@ -1257,6 +1257,64 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		})
 	}
 
+	// Checking the dates of tokens turns no login on, so without one the site would be open
+	datesOnly := []struct {
+		name string
+		run  settingsRun
+	}{
+		{"in the command line", settingsRun{Args: []string{"--ensure-unexpired-jwt"}}},
+		{"in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=true"}}},
+		{"in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}},
+		{"in the command line over false in the environment", settingsRun{
+			Args: []string{"--ensure-unexpired-jwt"},
+			Env:  []string{"ENSURE_UNEXPIRED_JWT=false"},
+		}},
+	}
+
+	for _, tt := range datesOnly {
+		t.Run("checking the dates of tokens "+tt.name+" without a login stops startup saying that the JWT key is missing", func(t *testing.T) {
+			settingsExpectContains(t, tt.run.start(t, bin).refused(t), "\"ensure-unexpired-jwt\"", "JWT key is missing", "\"jwt-key\"")
+		})
+	}
+
+	login := []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"}
+
+	datesStart := []struct {
+		name  string
+		run   settingsRun
+		login bool
+	}{
+		{"off in the command line over true in the environment", settingsRun{
+			Args: []string{"--ensure-unexpired-jwt=false"},
+			Env:  []string{"ENSURE_UNEXPIRED_JWT=true"},
+		}, false},
+		{"off in the environment", settingsRun{Env: []string{"ENSURE_UNEXPIRED_JWT=false"}}, false},
+		{"off in the settings file", settingsRun{Files: map[string]string{file: "ensure-unexpired-jwt: false\n"}}, false},
+		{"on in the command line next to a username and password", settingsRun{Args: []string{"--ensure-unexpired-jwt"}, Env: login}, true},
+		{"on in the environment next to a username and password", settingsRun{Env: append(login[:2:2], "ENSURE_UNEXPIRED_JWT=true")}, true},
+		{"on in the settings file next to a username and password", settingsRun{Env: login, Files: map[string]string{file: "ensure-unexpired-jwt: true\n"}}, true},
+	}
+
+	for _, tt := range datesStart {
+		t.Run("checking the dates of tokens "+tt.name+" starts the server", func(t *testing.T) {
+			s := tt.run.start(t, bin)
+			s.serving(t)
+
+			open := http.StatusOK
+			if tt.login {
+				open = http.StatusUnauthorized
+			}
+
+			if got := s.get(t, "/hello.txt", "", "", ""); got.Status != open {
+				t.Errorf("GET /hello.txt without a login = %d, want %d", got.Status, open)
+			}
+
+			if got := s.get(t, "/hello.txt", "bobfake", "hunter2-fake", ""); got.Status != http.StatusOK {
+				t.Errorf("GET /hello.txt with the login = %d, want 200", got.Status)
+			}
+		})
+	}
+
 	// Another complete login takes the place of a blank one
 	complete := []struct {
 		name string
