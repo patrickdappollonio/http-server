@@ -293,6 +293,48 @@ func TestExchangesOnTheWayToTheCustomNotFoundPageShowNothingPrivate(t *testing.T
 	}
 }
 
+// A file server for Windows clients takes such a lease on a file a client has
+// open. The system asks it to give the lease up when another program opens the
+// file, and answers that program that the file is busy unless it wants to wait.
+func TestFileUnderAWriteLeaseIsSentOnceTheLeaseIsGivenUp(t *testing.T) {
+	tests := []struct {
+		name       string
+		leased     string
+		target     string
+		wantStatus int
+		want       string
+	}{
+		{name: "a file", leased: "served/page.txt", target: "/page.txt", wantStatus: http.StatusOK, want: "page"},
+		{name: "the custom 404 page", leased: "404.html", target: "/missing", wantStatus: http.StatusNotFound, want: "custom page"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			served := newSite(t, map[string]string{"page.txt": "page"})
+			parent := filepath.Dir(served)
+			writeFiles(t, parent, map[string]string{"404.html": "custom page"})
+			addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(parent, "404.html")})
+
+			holder, err := os.OpenFile(filepath.Join(parent, filepath.FromSlash(tt.leased)), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			giveUp := sync.OnceFunc(func() { holder.Close() })
+			t.Cleanup(giveUp)
+			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, holder.Fd(), syscall.F_SETLEASE, syscall.F_WRLCK); errno != 0 {
+				t.Skipf("no lease can be taken on a file here: %v", errno)
+			}
+
+			// Long enough for the request to find the file busy first.
+			time.AfterFunc(200*time.Millisecond, giveUp)
+
+			if got := get(t, addr, tt.target); got.status != tt.wantStatus || got.body != tt.want {
+				t.Errorf("GET %s = %d %q, want %d %q", tt.target, got.status, got.body, tt.wantStatus, tt.want)
+			}
+		})
+	}
+}
+
 // unshared starts a shell with mounts of its own that runs script, which gets
 // folder as $1, and then waits. It returns the number of the process and a
 // function that stops it at once.
