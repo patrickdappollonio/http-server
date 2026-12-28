@@ -15,12 +15,11 @@ const repositoryURL = "https://github.com/patrickdappollonio/http-server/"
 // leave out the value of every setting not tagged sensitive:"false".
 type Server struct {
 	// Core settings
-	Port                 int    `flagName:"port" sensitive:"true" validate:"required,min=1,max=65535"`
-	Path                 string `flagName:"path" sensitive:"false" validate:"required,dir"`
-	PathPrefix           string `flagName:"pathprefix" sensitive:"true" validate:"omitempty,ispathprefix"`
-	PageTitle            string `flagName:"title" sensitive:"true" validate:"omitempty,max=100"`
-	BannerMarkdown       string `flagName:"banner" sensitive:"true" validate:"omitempty,max=1000"`
-	cachedBannerMarkdown string
+	Port                 int       `flagName:"port" sensitive:"true" validate:"required,min=1,max=65535"`
+	Path                 string    `flagName:"path" sensitive:"false" validate:"required,dir"`
+	PathPrefix           string    `flagName:"pathprefix" sensitive:"true" validate:"omitempty,ispathprefix"`
+	PageTitle            string    `flagName:"title" sensitive:"true" validate:"omitempty,max=100"`
+	BannerMarkdown       string    `flagName:"banner" sensitive:"true" validate:"omitempty,max=1000"`
 	LogOutput            io.Writer `validate:"-"`
 	DisableDirectoryList bool      `flagName:"disable-directory-listing" sensitive:"true"`
 

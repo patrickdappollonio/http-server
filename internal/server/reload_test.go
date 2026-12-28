@@ -23,7 +23,7 @@ import (
 func TestReloadHasAPlaceForEveryServerField(t *testing.T) {
 	fresh := []string{
 		"LogOutput", "ConfigFilePrefix", "LoadedSettings", "SkipForceDownloadFiles",
-		"cachedBannerMarkdown", "etagMaxSizeBytes", "redirects", "loadedRules",
+		"etagMaxSizeBytes", "redirects", "loadedRules",
 		"cacheBuster", "templates", "version",
 		"forbiddenPrefixes", "forbiddenSuffixes", "forbiddenMatches",
 	}
