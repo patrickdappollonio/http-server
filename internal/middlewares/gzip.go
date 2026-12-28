@@ -155,14 +155,7 @@ func (w *headAnswer) Write(p []byte) (int, error) {
 	}
 
 	w.placeholder = false
-	if len(p) == 1 {
-		return 1, nil
-	}
-	n, err := w.ResponseWriter.Write(p[1:])
-	if err != nil {
-		return n + 1, fmt.Errorf("failed to write response: %w", err)
-	}
-	return n + 1, nil
+	return len(p), nil
 }
 
 // lengthWriter counts down what an answer still owes to its Content-Length.
