@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // etagOf is the ETag that released versions give to content.
@@ -431,20 +434,44 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 	text := hex.EncodeToString(random)
 
 	shorten := func(location string) error { return os.Truncate(location, 1000) }
+	write := func(location string, flag int, content string) error {
+		f, err := os.OpenFile(location, flag, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := f.WriteString(content); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	}
+	rewrite := func(location string) error { return write(location, os.O_WRONLY, text[1<<20:2<<20]) }
+	extend := func(location string) error { return write(location, os.O_WRONLY|os.O_APPEND, "more") }
+	replace := func(location string) error {
+		if err := write(location+".new", os.O_WRONLY|os.O_CREATE, "another"); err != nil {
+			return err
+		}
+		return os.Rename(location+".new", location)
+	}
 
 	for _, tt := range []struct {
-		name   string
-		target string // "/missing" makes the file the custom 404 page
-		size   int
-		status int // of the custom 404 page
-		known  string
-		change func(location string) error
+		name     string
+		target   string // "/missing" makes the file the custom 404 page
+		size     int
+		status   int // of the custom 404 page
+		known    string
+		change   func(location string) error
+		complete bool // the visitor gets the whole file as it was
 	}{
 		{name: "file made shorter", target: "/file.txt", size: 1 << 20, change: shorten},
 		{name: "file made shorter for a visitor with an older compressed copy", target: "/file.txt", size: 1 << 20, known: `"0-gzip"`, change: shorten},
 		{name: "file above the ETag limit made shorter", target: "/file.txt", size: 6 << 20, change: shorten},
 		{name: "custom 404 page made shorter", target: "/missing", size: 1 << 20, change: shorten},
 		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten},
+		{name: "file rewritten in place", target: "/file.txt", size: 1 << 20, change: rewrite},
+		{name: "custom 404 page sent as found rewritten in place", target: "/missing", size: 1 << 20, status: http.StatusOK, change: rewrite},
+		{name: "file with data added at its end", target: "/file.txt", size: 1 << 20, change: extend, complete: true},
+		{name: "file replaced by another of its name", target: "/file.txt", size: 1 << 20, change: replace, complete: true},
 	} {
 		for _, coding := range []string{"", "gzip", "zstd"} {
 			t.Run(strings.TrimSpace(tt.name+" "+coding), func(t *testing.T) {
@@ -464,7 +491,13 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					location = filepath.Join(filepath.Dir(s.Path), "404.html")
 					s.CustomNotFoundPage, s.CustomNotFoundStatusCode = location, tt.status
 				}
-				if err := os.WriteFile(location, []byte(text[:tt.size]), 0o644); err != nil {
+				content := text[:tt.size]
+				if err := os.WriteFile(location, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				// A rewrite right after would leave the time of the file as it is.
+				earlier := time.Now().Add(-time.Hour)
+				if err := os.Chtimes(location, earlier, earlier); err != nil {
 					t.Fatal(err)
 				}
 
@@ -473,6 +506,17 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, err := rest()
+
+				if tt.complete {
+					etag := etagOf(content)
+					if coding != "" {
+						etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
+					}
+					if err != nil || got.status != http.StatusOK || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
+						t.Errorf("the download = %d with ETag %q, %d bytes and error %v, want 200 with ETag %q and the %d bytes the file had", got.status, got.header.Get("ETag"), len(got.body), err, etag, len(content))
+					}
+					return
+				}
 
 				if err == nil {
 					t.Errorf("the download ended as a complete answer, %d with %d bytes, want it to fail", got.status, len(got.body))
@@ -483,6 +527,34 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 			})
 		}
 	}
+}
+
+// decoded returns body without its coding, "gzip", "zstd", or "" for none.
+func decoded(t *testing.T, coding, body string) string {
+	t.Helper()
+
+	var plain io.Reader = strings.NewReader(body)
+	switch coding {
+	case "gzip":
+		gz, err := gzip.NewReader(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain = gz
+	case "zstd":
+		zs, err := zstd.NewReader(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer zs.Close()
+		plain = zs
+	}
+
+	content, err := io.ReadAll(plain)
+	if err != nil {
+		t.Fatalf("unable to decode a body of %d bytes as %q: %v", len(body), coding, err)
+	}
+	return string(content)
 }
 
 // startSlowSite is startSite for visitors on a slow line: the system takes
