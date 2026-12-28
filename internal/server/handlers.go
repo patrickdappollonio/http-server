@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/patrickdappollonio/http-server/internal/ctype"
@@ -541,7 +542,55 @@ func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
 		return f, ""
 	}
 
-	return content, middlewares.FormatEtag(hasher.Sum(nil))
+	return &steadyContent{SectionReader: content, f: f, info: info}, middlewares.FormatEtag(hasher.Sum(nil))
+}
+
+// errFileChanged is the state of a file that no longer has the content it had.
+var errFileChanged = errors.New("file changed while it was read")
+
+const (
+	// growWait is how long a file with a new modification time gets to show a
+	// larger size, looked at every growCheck: data being added to a file moves
+	// its time first.
+	growWait  = 100 * time.Millisecond
+	growCheck = time.Millisecond
+)
+
+// steadyContent is the content that f had at info. Reading it fails once f is
+// shorter than that or, at the same size, modified since: data added to the
+// end of f leaves the content as it was.
+type steadyContent struct {
+	*io.SectionReader
+	f    *os.File
+	info os.FileInfo
+}
+
+// Read implements the io.Reader interface.
+func (c *steadyContent) Read(p []byte) (int, error) {
+	n, err := c.SectionReader.Read(p)
+	if err := c.check(); err != nil {
+		return 0, err
+	}
+	return n, err
+}
+
+// check returns an error if f no longer has the content.
+func (c *steadyContent) check() error {
+	for waited := time.Duration(0); ; waited += growCheck {
+		now, err := c.f.Stat()
+		if err != nil {
+			return fmt.Errorf("failed to stat file %q: %w", c.f.Name(), err)
+		}
+
+		size, modified := c.info.Size(), !now.ModTime().Equal(c.info.ModTime())
+		if now.Size() > size || now.Size() == size && !modified {
+			return nil
+		}
+		if now.Size() < size || waited >= growWait {
+			return errFileChanged
+		}
+		time.Sleep(growCheck)
+	}
 }
 
 // healthCheck is a simple health check endpoint that returns 200 OK
