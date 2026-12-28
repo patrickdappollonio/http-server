@@ -613,6 +613,28 @@ func TestFullPathLinksAndStepsPastAnotherProcessRootAreRefused(t *testing.T) {
 					return "/sub/" + climbToHost(hostPrivate)
 				},
 			},
+			{
+				name: "full-path link to a folder that exists only in the container",
+				setup: func(t *testing.T, container, _ string) string {
+					writeFiles(t, filepath.Join(container, "container_only_dir"), map[string]string{"key.txt": "container only"})
+					link(t, "/container_only_dir", container, "site")
+					return "/site"
+				},
+			},
+			{
+				name: "relative link stepping back past the container root to a missing host path",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					link(t, climbToHost(filepath.Join(hostPrivate, "missing")), container, "site")
+					return "/site"
+				},
+			},
+			{
+				name: "steps back past the container root in --path to a missing host path",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					writeFiles(t, filepath.Join(container, "sub"), map[string]string{"a.txt": "a"})
+					return "/sub/" + climbToHost(filepath.Join(hostPrivate, "missing"))
+				},
+			},
 		}
 
 		for _, tt := range tests {
