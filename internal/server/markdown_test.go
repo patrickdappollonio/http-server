@@ -51,6 +51,9 @@ func TestMarkdownFeaturesRender(t *testing.T) {
 		{"image with a title that has HTML", "![logo](a.png#align-left '<b class=\"x\"> & more')\n", []string{
 			`<img src="a.png" align="left" alt="logo" title="&lt;b class=&quot;x&quot;&gt; &amp; more">`,
 		}},
+		{"image whose text has other formatting", "![a *b **c*** `d & e`\n~~f~~ <https://g.h> <b>\"i\"</b> ![j](k) \\* &lt;](a.png)\n", []string{
+			`<img src="a.png" alt="a b c d &amp; e` + "\n" + `f https://g.h &lt;b&gt;&quot;i&quot;&lt;/b&gt; j \* &amp;lt;">`,
+		}},
 		{"embedded image", "![photo](data:image/png;base64,AAAA)\n", []string{`<img src="data:image/png;base64,AAAA" alt="photo">`}},
 		{"links", "[site](https://example.com/?a=1&b=2) <https://example.org> [file](notes.txt)\n", []string{
 			`<a href="https://example.com/?a=1&amp;b=2">site</a>`, `<a href="https://example.org">`, `<a href="notes.txt">file</a>`,
@@ -339,6 +342,12 @@ func TestMarkdownWithinItsLimitsRenders(t *testing.T) {
 		limitedPage{name: "many quotes, one after the other", within: strings.Repeat("> Text.\n\n", 200), page: "<p>Text.</p>"},
 		limitedPage{name: "a long list", within: strings.Repeat("- Text.\n", 2000), page: "<li>Text.</li>"},
 		limitedPage{name: "a long list with items on six levels", within: sixLevels(12_000), page: "<li>x</li>"},
+		limitedPage{
+			name:   "an image whose text has many levels of emphasis",
+			size:   "512K",
+			within: "![" + strings.Repeat("*a ", 87_000) + strings.Repeat("a* ", 87_000) + "](x.png)",
+			page:   `<img src="x.png" alt="a a a `,
+		},
 	)
 
 	for _, tt := range tests {
@@ -391,6 +400,26 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			name:   "time, with marks of emphasis of lengths that don't match",
 			size:   "256K",
 			over:   "a**a" + strings.Repeat(" *", 48<<10) + strings.Repeat(" a*", 48<<10),
+			reason: "longer than 3s",
+		},
+		// Each of these has an escaped backtick, and a real one that looks for its
+		// end in the rest of the paragraph
+		limitedPage{
+			name:   "time, with escaped backticks followed by a real one",
+			over:   strings.Repeat("\\``\n", 9_999),
+			reason: "longer than 3s",
+		},
+		limitedPage{
+			name:   "time, with escaped backticks followed by a real one on a single line",
+			size:   "256K",
+			over:   strings.Repeat("\\`` ", 64<<10),
+			reason: "longer than 3s",
+		},
+		// At each of these the parser reads the rest of them
+		limitedPage{
+			name:   "time, with a long run of tildes",
+			size:   "256K",
+			over:   "a" + strings.Repeat("~", 256<<10-1),
 			reason: "longer than 3s",
 		},
 		// Each link definition taken out of a paragraph moves all the lines under it,
