@@ -1463,6 +1463,105 @@ func TestServedFolderInAnotherProcessRoot(t *testing.T) {
 			wantBody(t, addr, "/?output=plain-list", tt.wantList)
 		})
 	}
+
+	t.Run("swapping served folder with symlink", func(t *testing.T) {
+		swapTests := []struct {
+			name         string
+			lockSite     bool
+			linkToHost   bool
+			wantAccepted bool
+		}{
+			{
+				name:         "relative link inside container",
+				wantAccepted: true,
+			},
+			{
+				name:       "full-path link to host folder",
+				lockSite:   true,
+				linkToHost: true,
+			},
+		}
+
+		for _, tt := range swapTests {
+			t.Run(tt.name, func(t *testing.T) {
+				container := t.TempDir()
+				writeFiles(t, container, map[string]string{
+					"site/page.txt":  "public",
+					"other/page.txt": "other",
+				})
+				linkTarget := "other"
+				if tt.linkToHost {
+					hostDir := t.TempDir()
+					writeFiles(t, hostDir, map[string]string{"page.txt": "readable host site"})
+					linkTarget = hostDir
+				}
+				link(t, linkTarget, container, "site.link")
+
+				pid, _ := otherRoot(t, container)
+				siteDir := filepath.Join(container, "site")
+				siteLink := filepath.Join(container, "site.link")
+				if tt.lockSite {
+					if err := os.Chmod(siteDir, 0o000); err != nil {
+						t.Fatal(err)
+					}
+					if f, err := os.Open(siteDir); err == nil {
+						f.Close()
+						_ = os.Chmod(siteDir, 0o755)
+						t.Skip("this user can read a folder without read permission")
+					}
+					t.Cleanup(func() {
+						for _, candidate := range []string{siteDir, siteLink} {
+							if info, err := os.Lstat(candidate); err == nil && info.IsDir() {
+								_ = os.Chmod(candidate, 0o755)
+							}
+						}
+					})
+				}
+
+				servedPath := fmt.Sprintf("/proc/%d/root/site", pid)
+				keepExchanging(t, siteDir, siteLink)
+
+				var observed atomic.Int64
+				var wg sync.WaitGroup
+				deadline := time.Now().Add(2 * time.Second)
+				for range 4 {
+					wg.Go(func() {
+						s := &Server{Path: servedPath}
+						for i := 0; !t.Failed() && (i < 300 || time.Now().Before(deadline)); i++ {
+							err := s.validateServedFolder()
+							if tt.wantAccepted {
+								if err != nil {
+									if !strings.Contains(err.Error(), "replaced") {
+										t.Errorf("validateServedFolder() = %v, want nil or replaced error", err)
+										return
+									}
+									continue
+								}
+								observed.Add(1)
+								continue
+							}
+
+							if err == nil {
+								t.Errorf("validateServedFolder() = nil during concurrent leaf swap, followed symlink to readable folder")
+								return
+							}
+							msg := err.Error()
+							if !strings.Contains(msg, "permission denied") && !strings.Contains(msg, "another process") && !strings.Contains(msg, "replaced") {
+								t.Errorf("validateServedFolder() = %v, want permission denied, another-process refusal, or replaced error", err)
+								return
+							}
+							observed.Add(1)
+						}
+					})
+				}
+				wg.Wait()
+
+				if !t.Failed() && observed.Load() == 0 {
+					t.Error("validateServedFolder() recorded 0 expected outcomes during concurrent leaf swaps")
+				}
+			})
+		}
+	})
 }
 
 // Rejected reloads and private-file checks must never follow an out-of-root
