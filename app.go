@@ -420,8 +420,6 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 	problems = append(problems, joinedSettings(contents, text, known, settingsFile)...)
 
-	onlyFromSystem := usernameOnlyFromSystem(v, flags)
-
 	flags.VisitAll(func(f *pflag.Flag) {
 		// Skip those flags that don't need to be bound
 		if _, ok := ignoredFlags[f.Name]; ok {
@@ -431,14 +429,6 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		// Flags given in the command line take precedence over everything else
 		if f.Changed {
 			return
-		}
-
-		if f.Name == usernameSetting && !usernameVariableSet(f) {
-			// The system can set USERNAME, so it doesn't make up for a mistake in the file
-			if _, err := fileSetting(v, f, contents, settingsFile); err != nil {
-				problems = append(problems, err)
-				return
-			}
 		}
 
 		setting, err := lookupSetting(v, f, contents, settingsFile)
@@ -482,7 +472,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 
 	// A login that could not be read would also look incomplete
 	if len(problems) == 0 {
-		problems = loginProblems(flags, onlyFromSystem)
+		problems = loginProblems(flags, usernameOnlyFromSystem(flags))
 	}
 
 	return errors.Join(problems...)
@@ -849,21 +839,12 @@ const (
 	ambientUsernameVar = "USERNAME"
 )
 
-// usernameVariableSet reports whether a variable other than USERNAME sets
-// the username, which only an operator does.
-func usernameVariableSet(username *pflag.Flag) bool {
-	return slices.ContainsFunc(settingEnvNames(username), func(name string) bool {
-		return name != ambientUsernameVar && os.Getenv(name) != ""
-	})
-}
-
-// usernameOnlyFromSystem reports whether USERNAME, which the system can set, is
-// the only place a username comes from.
-func usernameOnlyFromSystem(v *viper.Viper, flags *pflag.FlagSet) bool {
+// usernameOnlyFromSystem reports whether a non-empty username came solely from USERNAME.
+func usernameOnlyFromSystem(flags *pflag.FlagSet) bool {
 	username := flags.Lookup(usernameSetting)
 
-	return username != nil && !username.Changed && !usernameVariableSet(username) &&
-		os.Getenv(ambientUsernameVar) != "" && v.GetString(usernameSetting) == ""
+	return username != nil && username.Value.String() != "" &&
+		settingSource(username) == "the environment variable "+ambientUsernameVar
 }
 
 // loginProblems reports a username that comes only from USERNAME and has no password,
@@ -1215,13 +1196,16 @@ type settingValue struct {
 	found         bool
 }
 
-// lookupSetting finds the value of a flag not given in the command line: in the
-// environment first and the settings file after. A blank value counts as not set, but
-// for the parts of a login when no variable has a value. Errors never include the value.
+// lookupSetting resolves an unset flag from deliberate environment variables,
+// the settings file, and finally USERNAME; errors never include the value.
 func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	var blank settingValue
 
 	for _, name := range settingEnvNames(f) {
+		if f.Name == usernameSetting && name == ambientUsernameVar {
+			continue
+		}
+
 		value, present := os.LookupEnv(name)
 		setting := settingValue{value, "the environment variable " + name, true}
 
@@ -1238,7 +1222,16 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsF
 		return blank, nil
 	}
 
-	return fileSetting(v, f, contents, settingsFile)
+	setting, err := fileSetting(v, f, contents, settingsFile)
+	if err != nil || setting.found || f.Name != usernameSetting {
+		return setting, err
+	}
+
+	if value, present := os.LookupEnv(ambientUsernameVar); present {
+		return settingValue{value, "the environment variable " + ambientUsernameVar, true}, nil
+	}
+
+	return settingValue{}, nil
 }
 
 // fileSetting finds the value of a flag in the settings file, and returns the
