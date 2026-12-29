@@ -162,7 +162,7 @@ func walkBoundaryDir(boundary string, segments []string, replacedOnNotDir bool) 
 		}
 		next.Close()
 		dir.Close()
-		if info.Mode()&fs.ModeSymlink != 0 || replacedOnNotDir {
+		if info.Mode()&fs.ModeSymlink != 0 || i < len(segments)-1 || replacedOnNotDir {
 			return nil, errReplaced
 		}
 		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
