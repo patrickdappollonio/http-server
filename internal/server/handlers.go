@@ -276,6 +276,23 @@ func (t *trackingWriter) Write(p []byte) (int, error) {
 	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(statusCode int) {
+	if statusCode < 100 || statusCode >= 200 {
+		w.started = true
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
 // sizedHash is a hash that counts what is written to it.
 type sizedHash struct {
 	hash.Hash
@@ -332,10 +349,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		}
 	}
 
-	// Check if directory listing is disabled, if so,
-	// return here with a 404 error
 	if s.DisableDirectoryList {
-		httpErrorf(http.StatusNotFound, w, "404 not found")
+		s.serveNotFound(w, r)
 		return
 	}
 
@@ -428,8 +443,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 			Logger:      s.LogOutput,
 		}
 
-		// Render the directory listing
-		if err := renderer.Render(outputFormat, config, w, files); err != nil {
+		tw := &trackingResponseWriter{ResponseWriter: w}
+		if err := renderer.Render(outputFormat, config, tw, files); err != nil {
 			if errors.Is(err, renderer.UnsupportedFormatError{}) {
 				s.printRequestWarningf(r, "unsupported output format: %s", err)
 				httpErrorf(http.StatusBadRequest, w, "unsupported output format: %q (supported formats: %s)",
@@ -438,7 +453,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 			}
 
 			s.printRequestWarningf(r, "error rendering directory listing: %s", err)
-			httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
+			if !tw.started {
+				httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
+			}
 			return
 		}
 		return
