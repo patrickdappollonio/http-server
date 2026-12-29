@@ -125,7 +125,7 @@ func (s *Server) router() http.Handler {
 
 func rejectTooManyQueryParams(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery != "" && strings.Count(r.URL.RawQuery, "&") >= middlewares.MaxQueryParams-1 {
+		if middlewares.HasTooManyQueryParams(r.URL.RawQuery) {
 			httpErrorf(http.StatusBadRequest, w, "too many query parameters")
 			return
 		}
