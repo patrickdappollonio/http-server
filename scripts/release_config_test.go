@@ -25,17 +25,27 @@ type workflow struct {
 }
 
 type job struct {
-	If          string `yaml:"if"`
-	RunsOn      string `yaml:"runs-on"`
-	Permissions any    `yaml:"permissions"`
-	Steps       []step `yaml:"steps"`
+	If          string      `yaml:"if"`
+	RunsOn      string      `yaml:"runs-on"`
+	Permissions any         `yaml:"permissions"`
+	Concurrency concurrency `yaml:"concurrency"`
+	Steps       []step      `yaml:"steps"`
+}
+
+type concurrency struct {
+	Group            string `yaml:"group"`
+	Queue            string `yaml:"queue"`
+	CancelInProgress any    `yaml:"cancel-in-progress"`
 }
 
 type step struct {
-	Name string            `yaml:"name"`
-	Uses string            `yaml:"uses"`
-	Run  string            `yaml:"run"`
-	Env  map[string]string `yaml:"env"`
+	Name            string            `yaml:"name"`
+	Uses            string            `yaml:"uses"`
+	If              string            `yaml:"if"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+	With            map[string]any    `yaml:"with"`
+	Run             string            `yaml:"run"`
+	Env             map[string]string `yaml:"env"`
 }
 
 const image = "ghcr.io/patrickdappollonio/docker-http-server"
@@ -171,6 +181,10 @@ func TestPublishedImageName(t *testing.T) {
 			"pre-release leaves the final version's image alone", "v1.2.0-rc.1", "1", "1.2.0-rc.1", "1.2.0", image + ":v1.2.0-rc.1",
 			[]string{image + ":v1.2.0-rc.1-amd64", image + ":v1.2.0-rc.1-arm64"},
 		},
+		{
+			"tag without leading v", "1.2.0", "1", "1.2.0", "1.2.0", image + ":1.2.0",
+			[]string{image + ":1.2.0-amd64", image + ":1.2.0-arm64"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -234,6 +248,25 @@ func TestReleaseLatestBadge(t *testing.T) {
 	readYAML(t, ".github/workflows/releasing.yaml", &release)
 
 	goreleaserJob := release.Jobs["goreleaser"]
+	if goreleaserJob.Concurrency.Group == "" {
+		t.Errorf("goreleaser job concurrency.group = %q, want non-empty", goreleaserJob.Concurrency.Group)
+	}
+	if sharedGroup := release.Jobs["shared-tags"].Concurrency.Group; sharedGroup != "" && goreleaserJob.Concurrency.Group == sharedGroup {
+		t.Errorf("goreleaser job concurrency.group = %q, must differ from shared-tags concurrency.group %q", goreleaserJob.Concurrency.Group, sharedGroup)
+	}
+	if goreleaserJob.Concurrency.Queue != "max" {
+		t.Errorf("goreleaser job concurrency.queue = %q, want %q", goreleaserJob.Concurrency.Queue, "max")
+	}
+	if cancel := goreleaserJob.Concurrency.CancelInProgress; cancel != nil && cancel != false {
+		t.Errorf("goreleaser job concurrency.cancel-in-progress = %v, want false or unset", cancel)
+	}
+
+	checkoutIdx := slices.IndexFunc(goreleaserJob.Steps, func(s step) bool {
+		return strings.HasPrefix(s.Uses, "actions/checkout")
+	})
+	if checkoutIdx < 0 {
+		t.Fatal(`releasing.yaml has no actions/checkout step in the goreleaser job`)
+	}
 	decideIdx := slices.IndexFunc(goreleaserJob.Steps, func(s step) bool {
 		return strings.Contains(s.Run, "MAKE_LATEST")
 	})
@@ -246,13 +279,45 @@ func TestReleaseLatestBadge(t *testing.T) {
 	if releaseIdx < 0 {
 		t.Fatal(`releasing.yaml has no goreleaser-action step in the goreleaser job`)
 	}
+	if checkoutIdx >= decideIdx {
+		t.Errorf("actions/checkout step index = %d, must precede MAKE_LATEST step index %d", checkoutIdx, decideIdx)
+	}
 	if decideIdx >= releaseIdx {
 		t.Errorf("MAKE_LATEST step index = %d, must precede goreleaser-action step index %d", decideIdx, releaseIdx)
+	}
+	if depth := goreleaserJob.Steps[checkoutIdx].With["fetch-depth"]; depth != 0 {
+		t.Errorf("goreleaser checkout fetch-depth = %v (%T), want 0", depth, depth)
+	}
+	for _, idx := range []int{checkoutIdx, decideIdx, releaseIdx} {
+		s := goreleaserJob.Steps[idx]
+		if s.If != "" {
+			t.Errorf("step %q has if = %q, want empty", s.Name, s.If)
+		}
+		if s.ContinueOnError != nil && s.ContinueOnError != false {
+			t.Errorf("step %q has continue-on-error = %v, want false or unset", s.Name, s.ContinueOnError)
+		}
+	}
+
+	releaseStep := goreleaserJob.Steps[releaseIdx]
+	if val, overridden := releaseStep.Env["MAKE_LATEST"]; overridden {
+		t.Errorf("goreleaser-action step env overrides MAKE_LATEST with %q", val)
 	}
 
 	decide := goreleaserJob.Steps[decideIdx]
 	if got, want := decide.Env["TAG"], "${{ github.ref_name }}"; got != want {
 		t.Errorf("MAKE_LATEST step TAG env = %q, want %q", got, want)
+	}
+	var scriptLines []string
+	for line := range strings.Lines(decide.Run) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			scriptLines = append(scriptLines, line)
+		}
+	}
+	script := strings.Join(scriptLines, "")
+	fetchPos := strings.Index(script, "git fetch --tags --force")
+	tagsPos := strings.Index(script, "scripts/release-tags.sh")
+	if fetchPos < 0 || tagsPos < 0 || fetchPos >= tagsPos {
+		t.Errorf("MAKE_LATEST step must run %q before %q; got:\n%s", "git fetch --tags --force", "scripts/release-tags.sh", decide.Run)
 	}
 
 	scripts, err := filepath.Abs(".")
@@ -261,12 +326,13 @@ func TestReleaseLatestBadge(t *testing.T) {
 	}
 
 	stepTests := []struct {
-		name     string
-		tag      string
-		existing []string
-		gitFails bool
-		wantFail bool
-		wantEnv  string
+		name       string
+		tag        string
+		existing   []string
+		remoteOnly []string
+		gitFails   bool
+		wantFail   bool
+		wantEnv    string
 	}{
 		{
 			name:     "newest stable release sets MAKE_LATEST=true",
@@ -279,6 +345,13 @@ func TestReleaseLatestBadge(t *testing.T) {
 			tag:      "v2.11.7",
 			existing: []string{"v3.7.4", "v2.11.6"},
 			wantEnv:  "MAKE_LATEST=false",
+		},
+		{
+			name:       "newer release pushed to origin after checkout sets MAKE_LATEST=false",
+			tag:        "v2.11.7",
+			existing:   []string{"v2.11.6"},
+			remoteOnly: []string{"v3.7.4"},
+			wantEnv:    "MAKE_LATEST=false",
 		},
 		{
 			name:     "pre-release newer than stable sets MAKE_LATEST=false",
@@ -302,7 +375,14 @@ func TestReleaseLatestBadge(t *testing.T) {
 
 	for _, tt := range stepTests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := repoWith(t, append(tt.existing, tt.tag)...)
+			remote := repoWith(t, slices.Concat(tt.existing, tt.remoteOnly, []string{tt.tag})...)
+			dir := repoWith(t, append(slices.Clone(tt.existing), tt.tag)...)
+			addRemote := exec.Command("git", "remote", "add", "origin", remote)
+			addRemote.Dir = dir
+			addRemote.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+			if out, err := addRemote.CombinedOutput(); err != nil {
+				t.Fatalf("git remote add origin %q: %v\n%s", remote, err, out)
+			}
 			if err := os.Symlink(scripts, filepath.Join(dir, "scripts")); err != nil {
 				t.Fatal(err)
 			}
@@ -327,9 +407,14 @@ func TestReleaseLatestBadge(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to read GITHUB_ENV: %v", err)
 			}
-			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			if !slices.Contains(lines, tt.wantEnv) {
-				t.Errorf("GITHUB_ENV = %q, want %q", lines, tt.wantEnv)
+			var makeLatestLines []string
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if strings.HasPrefix(line, "MAKE_LATEST=") {
+					makeLatestLines = append(makeLatestLines, line)
+				}
+			}
+			if !slices.Equal(makeLatestLines, []string{tt.wantEnv}) {
+				t.Errorf("MAKE_LATEST lines in GITHUB_ENV = %q, want %q", makeLatestLines, []string{tt.wantEnv})
 			}
 		})
 	}
