@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -84,5 +85,65 @@ func TestGzipContentTypeFilter(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGzipHeadDiscardsBody(t *testing.T) {
+	smallHTML := []byte("<html><body>directory</body></html>")
+	largeHTML := bytes.Repeat([]byte("<li>directory-entry</li>"), 150)
+	incompressible := bytes.Repeat([]byte("\x89PNG"), 600)
+
+	tests := []struct {
+		name           string
+		contentType    string
+		body           []byte
+		acceptEncoding string
+		withEtag       bool
+		wantEncoding   string
+	}{
+		{name: "small generated page with gzip", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip", withEtag: true},
+		{name: "small generated page with zstd", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "zstd", withEtag: true},
+		{name: "small generated page without compression", contentType: "text/html; charset=utf-8", body: smallHTML, withEtag: true},
+		{name: "large generated page with gzip", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "gzip", withEtag: true, wantEncoding: "gzip"},
+		{name: "large generated page with zstd", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "zstd", withEtag: true, wantEncoding: "zstd"},
+		{name: "large generated page without compression", contentType: "text/html; charset=utf-8", body: largeHTML, withEtag: true},
+		{name: "incompressible generated page with gzip", contentType: "image/png", body: incompressible, acceptEncoding: "gzip"},
+		{name: "chunked generated page without etag", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			inner := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				_, _ = w.Write(tt.body)
+			}))
+			if tt.withEtag {
+				inner = Etag(true, 1<<20)(inner)
+			}
+			handler := LogRequest(&logged, `{http_method} "{url}" ({status_code}; {bytes_written} bytes)`)(Gzip(inner))
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "/dir/", nil)
+			if tt.acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			}
+			rr := httptest.NewRecorder()
+
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("HEAD /dir/ status = %d, want 200", rr.Code)
+			}
+			if rr.Body.Len() != 0 {
+				t.Errorf("HEAD /dir/ body length = %d, want 0", rr.Body.Len())
+			}
+			if got := rr.Header().Get("Content-Encoding"); got != tt.wantEncoding {
+				t.Errorf("HEAD /dir/ Content-Encoding = %q, want %q", got, tt.wantEncoding)
+			}
+			wantLog := `HEAD "/dir/" (200; 0 bytes)`
+			if got := strings.TrimSpace(logged.String()); got != wantLog {
+				t.Errorf("HEAD /dir/ log = %q, want %q", got, wantLog)
+			}
+		})
 	}
 }
