@@ -464,8 +464,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	s.servePage(content, page, w, r)
 }
 
-// detectContentType determines the Content-Type header value for location from its
-// extension, up to sniffSize bytes of sample, and detected text charset.
+// detectContentType determines the Content-Type header value for location from
+// its extension, leading bytes, and detected text charset.
 func detectContentType(location string, sample []byte) string {
 	contentType := ctype.GetContentTypeForFilename(filepath.Base(location))
 	if len(sample) > sniffSize {

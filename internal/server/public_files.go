@@ -460,7 +460,7 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			return nil, err
 		}
 
-		// Clone links so links only on the way to the served folder aren't checked
+		// Use a copy so links only on the way to the served folder aren't checked
 		// against the custom 404 page.
 		root, _, releaseRoot, err := evalSetting(maps.Clone(links), served, true)
 		if err != nil {
