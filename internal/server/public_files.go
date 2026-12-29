@@ -340,7 +340,7 @@ func leavesRoot(root *os.Root, err error) bool {
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
-		return s.checkPublic(folder.Lstat(base))
+		return s.checkPublic(lstatNoJunction(folder.Lstat, folder.Readlink, base))
 	})
 }
 
@@ -349,7 +349,7 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublicWith(name string, privateFiles []os.FileInfo) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
-		info, err := folder.Lstat(base)
+		info, err := lstatNoJunction(folder.Lstat, folder.Readlink, base)
 		return checkPublicWith(info, err, privateFiles)
 	})
 }
@@ -389,17 +389,38 @@ func boundaryTarget(boundary, location string) (fileTarget, error) {
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
+func lstatNoJunction(lstat func(string) (os.FileInfo, error), readlink func(string) (string, error), name string) (os.FileInfo, error) {
+	info, err := lstat(name)
+	if err == nil && info.Mode()&fs.ModeIrregular != 0 && readlink != nil {
+		// Windows reports directory junctions as irregular; cloud files fail Readlink.
+		if _, linkErr := readlink(name); linkErr == nil {
+			return nil, errReplaced
+		}
+	}
+	return info, err
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
+func lstatDirHandle(folder dirHandle, base string) (os.FileInfo, error) {
+	var readlink func(string) (string, error)
+	if reader, ok := folder.(interface {
+		Readlink(name string) (string, error)
+	}); ok {
+		readlink = reader.Readlink
+	}
+	return lstatNoJunction(folder.Lstat, readlink, base)
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
 func lstatIn(boundary, location string) (os.FileInfo, error) {
 	if boundary == "" {
-		return os.Lstat(location) //nolint:wrapcheck // the error already names the path
+		return lstatNoJunction(os.Lstat, os.Readlink, location)
 	}
 	target, err := boundaryTarget(boundary, location)
 	if err != nil {
 		return nil, err
 	}
-	return useInBoundary(target.dir, target.rel, func(folder dirHandle, base string) (os.FileInfo, error) {
-		return folder.Lstat(base)
-	})
+	return useInBoundary(target.dir, target.rel, lstatDirHandle)
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
@@ -420,21 +441,16 @@ func statIn(boundary, location string) (os.FileInfo, error) {
 // openFileIn opens the file called base in folder, unless it is a link.
 func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
 	return s.openChecked(func(name string) (os.FileInfo, error) {
-		info, err := folder.Lstat(name)
-		if err == nil && runtime.GOOS == "windows" && info.Mode()&fs.ModeIrregular != 0 {
-			// Windows reports directory junctions as irregular; cloud files fail Readlink.
-			if _, linkErr := folder.Readlink(name); linkErr == nil {
-				return nil, errReplaced
-			}
-		}
-		return info, err //nolint:wrapcheck // the error already names the path
+		return lstatNoJunction(folder.Lstat, folder.Readlink, name)
 	}, func(name string) (*os.File, error) {
 		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	}, base)
 }
 
 func (s *Server) openFileAt(folder dirHandle, base string) (*os.File, error) {
-	return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
+	return s.openChecked(func(name string) (os.FileInfo, error) {
+		return lstatDirHandle(folder, name)
+	}, func(name string) (*os.File, error) {
 		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	}, base)
 }
@@ -665,7 +681,9 @@ func (s *Server) openCustomNotFound(root, rootBoundary, location, boundary strin
 	case isInside:
 		f, err = useInside(root, inside, s.openFileIn)
 	default:
-		f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
+		f, err = s.openChecked(func(name string) (os.FileInfo, error) {
+			return lstatNoJunction(os.Lstat, os.Readlink, name)
+		}, func(name string) (*os.File, error) {
 			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
 		}, location)
 	}

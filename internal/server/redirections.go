@@ -98,9 +98,9 @@ func rulesTarget(root, boundary, file string) (fileTarget, error) {
 // readLoadedRegularFile reads base in folder without following symlinks,
 // returning its bytes and LoadedFile identity from the same open file.
 func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error) {
-	found, err := folder.Lstat(base)
+	found, err := lstatDirHandle(folder, base)
 	if err != nil {
-		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
+		return loadedContent{}, err
 	}
 	if found.Mode()&fs.ModeSymlink != 0 {
 		return loadedContent{}, errReplaced
