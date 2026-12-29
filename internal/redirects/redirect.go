@@ -68,7 +68,16 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 					return
 				}
 
-				http.Error(w, "error: "+err.Error(), http.StatusInternalServerError)
+				cause := tokens.HideIn(err.Error())
+				if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
+					cause = tokens.HideIn(urlErr.Err.Error())
+				}
+
+				if logger != nil {
+					line := fmt.Sprintf("[WARNING] >>> unable to handle redirection for %q: %s", tokens.HideIn(r.URL.RequestURI()), cause)
+					fmt.Fprintln(logger, middlewares.EscapeLogText(line))
+				}
+				http.Error(w, "internal error handling redirection -- see application logs for more information", http.StatusInternalServerError)
 				return
 			}
 
