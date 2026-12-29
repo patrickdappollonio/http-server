@@ -1,0 +1,17 @@
+namespace fileserver;
+
+pub fn asset_names() -> Vec<str> {
+    asset_generated_names()
+}
+
+pub fn asset_bytes(name: str) -> Option<Vec<u8>> {
+    asset_generated_bytes(name)
+}
+
+priv fn asset_decode(encoded: str) -> Option<Vec<u8>> {
+    try {
+        .Some(std.enc.base64_decode_vec(encoded, .Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}

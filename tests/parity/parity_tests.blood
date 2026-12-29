@@ -1,0 +1,97 @@
+namespace parity
+
+test "gzip rejects a validator computed from the decoded payload" {
+    let wire = std.enc.hex_decode_vec("1f8b08000000000000034bcecf2d284a2d2e4e4d5148cbac28292d4a0500df30119212000000")?
+    let decoded_etag = "\"bf6dd7a05461d9423b1cfc0dba8670835aaa4e46\""
+    let headers = Map.new<str, Vec<str>>()
+    headers.insert("content-encoding", ["gzip"])
+    headers.insert("etag", [decoded_etag.clone()])
+    assert (try normalize(wire, mut headers, Map.new(), 200, "test")).is_err()
+    headers.insert("etag", ["\"17785fc214aae435d79df7a8ad8b91a9912f9d6f\""])
+    assert (normalize(wire, mut headers, Map.new(), 200, "test") ?? []) == std.bytes.of_str("compressed fixture")
+    assert single(headers, "etag") == decoded_etag
+}
+
+test "chunk framing stops at the last trailer" {
+    let input = b"3\r\nabc\r\n2\r\nde\r\n0\r\nx-end: ok\r\n\r\n"
+    assert (chunks(input) ?? .None) == .Some(std.bytes.of_str("abcde"))
+    assert (chunks(input[0..input.len - 1]) ?? .None).is_none()
+    assert (try chunks(b"3\r\nabc!!")).is_err()
+    assert (try chunks(b";x\r\n\r\n")).is_err()
+    assert (chunks(b"1;x\r\na\r\n0;x\r\n\r\n") ?? .None) == .Some(std.bytes.of_str("a"))
+}
+
+test "only matching wire metadata is rewritten when HTML is normalized" {
+    let bytes = std.bytes.of_str("/_/dev/assets/style.css")
+    let headers = Map.new<str, Vec<str>>()
+    headers.insert("content-type", ["text/html"])
+    headers.insert("etag", ["wrong"])
+    headers.insert("content-length", ["1"])
+    let page = normalize(bytes, mut headers, Map.new(), 200, "dev") ?? []
+    assert page == std.bytes.of_str("/_/{build-version}/assets/style.css")
+    assert single(headers, "etag") == "wrong"
+    assert single(headers, "content-length") == "1"
+    headers.insert("etag", ["\"60f52cce8c73c0258a264a9de499984af2be7053\""])
+    headers.insert("content-length", ["${bytes.len()}"])
+    assert (normalize(bytes, mut headers, Map.new(), 200, "dev") ?? []) == page
+    assert single(headers, "etag") == "\"490369e1826fa2a0074357a62c38b93b0e1389f4\""
+    assert single(headers, "content-length") == "${page.len()}"
+}
+
+test "multipart normalization only rewrites complete delimiter lines" {
+    let token = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef"
+    let kind = "multipart/byteranges; boundary=$token"
+    let text = "--$token\r\n--${token}x\r\n--$token--\r\n"
+    let headers = Map.new<str, Vec<str>>()
+    let canonical = "000000000000000000000000000000000000000000000000000000000000"
+    assert normalize_text(text, kind, Map.new(), 206, "dev", mut headers) == "--$canonical\r\n--${token}x\r\n--$canonical--\r\n"
+    assert single(headers, "content-type") == "multipart/byteranges; boundary=$canonical"
+    assert normalize_text(text, kind, Map.new(), 200, "dev", mut headers) == text
+}
+
+test "recording requires one unfiltered reference and version labels are path components" {
+    assert (try parse(["bin", "--record", "file", "--only", "default"])).is_err()
+    assert (try parse(["bin", "reference", "--record", "file"])).is_err()
+    for label in ["../bad", "a/b", ".hidden", ""] {
+        assert (try parse(["bin", "--candidate-version", label.clone()])).is_err()
+    }
+    assert valid_version("1.0.0-rc1+build_2")
+}
+
+test "comparison ignores header order and preserves repeated header values" {
+    let a = parse_headers("HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nx-a: c") ?? Response { status: 0 }
+    let b = parse_headers("HTTP/1.1 200 OK\r\nx-b: b\r\nx-a: a\r\nx-a: c") ?? Response { status: 0 }
+    assert a.status == 200
+    let padded = parse_headers("HTTP/1.1 200 OK\r\nX-B: \tb \t") ?? Response { status: 0 }
+    assert single(padded.headers, "x-b") == "b \t"
+    assert same(header_object(a.headers), header_object(b.headers))
+    b.headers.insert("x-a", ["c", "a"])
+    assert !same(header_object(a.headers), header_object(b.headers))
+}
+
+test "help flags following the option delimiter name binaries" {
+    for flag in ["--help", "-h"] {
+        assert (parse([flag.clone()]) ?? Options {}).help
+        let opts = parse(["candidate", "--only", "cli", "--", flag.clone()]) ?? Options {}
+        assert !opts.help
+        assert opts.reference == flag
+    }
+}
+
+test "fixtures beside the executable work outside the checkout" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        std.sys.write_text("$dir/cases.json", "{}")?
+        assert fixture_dir("$dir/parity")? == dir
+    }
+}
+
+test "scratch accepts a relative directory" {
+    provide { std.sys.Host } {
+        let temp = scratch_dir(".")?
+        defer temp.close_quiet()
+        assert std.path.parent(temp.path())? == std.sys.Fs.resolve(".")?
+    }
+}

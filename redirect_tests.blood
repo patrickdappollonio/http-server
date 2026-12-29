@@ -1,0 +1,159 @@
+namespace fileserver
+
+test "redirections file is optional and reports invalid rules with source lines" {
+    provide { std.sys.MemFs } {
+        let c = Config { path: "site" }
+        std.sys.Fs.make_dir_all(c.path)?
+        let .Ok(missing) = load_private_rules(mut c) else {
+            assert false
+            return
+        }
+        assert missing.is_empty()
+        std.sys.write_text("site/_redirections", "# comments\n\n/old /new unsupported\n")?
+        let disabled_config = Config { path: "site", disable_redirects: true }
+        let .Ok(disabled) = load_private_rules(mut disabled_config) else {
+            assert false
+            return
+        }
+        assert disabled.is_empty()
+        assert load_private_rules(mut c) is .Err("redirection error on file \"site/_redirections\": invalid status code on line 3: unsupported redirection status: \"unsupported\"")
+        std.sys.write_text("site/_redirections", "# comments\n/old /new PERMANENT # comment\n/old /other temporary\n")?
+        let .Ok(rules) = load_private_rules(mut c) else {
+            assert false
+            return
+        }
+        assert rules.len() == 2
+        assert resolve_redirect(rules, "/old", "q=1") is .Some(Destination { status: 301, location: "/new" })
+        assert resolve_redirect(rules, "/other", "") is .None
+    }
+}
+
+test "invalid redirects report malformed patterns and fields" {
+    let invalid: Vec<str> = ["this is an invalid rule", "/old", "/old /new", "/old /new temporary extra", "/old /new 301", "/:splat/more /new temporary", "/old/*/more /new temporary", "/foo:id /new temporary"]
+    for line in invalid { assert parse_redirects(line).is_err() }
+    assert parse_redirects("# hi\n /old /new # inline") is .Err("invalid redirect rule on line 2: \"/old /new \"")
+    assert parse_redirects("/foo:id /new temporary") is .Err("invalid use of \":\" in segment \"foo:id\" on line 1: \":\" can only be used at the beginning of a path section")
+}
+
+test "redirects match segments and the first query value and preserve ordered extras" {
+    let cases: Vec<(str, str, str, str)> = [
+        ("/x/:id/:ids /:ids/:id temporary", "/x/short/long", "", "/long/short"),
+        ("/x/:id/:other /:id/:other temporary", "/x/:other/name", "", "/:other/name"),
+        ("/x?key=:id /:id temporary", "/x", "key=a%0d%0ab", "/a%0D%0Ab"),
+        ("/x/\\:id /articles temporary", "/x/:id", "", "/articles"),
+        ("/x?key=\\:id /articles temporary", "/x", "key=:id", "/articles"),
+        ("/articles/*?! https://example.com/blog/* temporary", "/articles/123/456", "id=456&name=foo", "https://example.com/blog/123/456?id=456&name=foo"),
+        ("/old /new temporary\n/old2?! /new2 temporary", "/old2", "name=foo", "/new2?name=foo"),
+        ("/posts/:id/comments/:comment /posts?id=:id&comment=:comment temporary", "/posts/123/comments/456", "skip=yes", "/posts?id=123&comment=456"),
+        ("/posts/:id?! /posts?id=:id temporary", "/posts/123", "id=456", "/posts?id=123"),
+        ("/posts?id=:id /posts/:id temporary", "/posts", "id=123&name=foo", "/posts/123"),
+        ("/posts/* /posts temporary", "/posts/123", "", "/posts"),
+        ("/posts/:splat /posts temporary", "/posts/123/456", "", "/posts"),
+        ("/posts/*?! /posts temporary", "/posts/123", "name=foo", "/posts?name=foo"),
+        ("/old /new temporary", "/old", "name=foo", "/new"),
+        ("/?! /api temporary", "/", "name=foo", "/api?name=foo"),
+        ("/posts/:id/:comment?! /posts?id=:id&comment=:comment temporary", "/posts/123/456", "name=foo&id=bad&comment=x", "/posts?id=123&comment=456&name=foo"),
+        ("/posts?id=:id?! /posts/:id temporary", "/posts", "id=123&id=456&name=foo", "/posts/123?name=foo"),
+        ("/posts/* /articles/:splat temporary", "/posts/1/2", "", "/articles/1/2"),
+        ("/posts/:splat?! /articles/* temporary", "/posts/1/2", "name&foo=bar&&", "/articles/1/2?name=&foo=bar"),
+        ("/posts?! /articles temporary", "/posts", "&&&", "/articles"),
+        ("/posts/:id?! https://example.com/blog/:id temporary", "/posts/123", "id=456&name=foo", "https://example.com/blog/123?name=foo"),
+        ("/:id/foo\\:bar /posts/:id temporary", "/123/foo:bar", "", "/posts/123"),
+        ("/:id?name=foo\\:bar /posts/:id temporary", "/123", "name=foo%3Abar", "/posts/123"),
+        ("/pick/:id?key=:value?! /target/:id?selected=:value temporary", "/pick/a b", "key=two+words&selected=no&q=a%2Bb&q=*&bad=%zz", "/target/a%20b?selected=two+words&q=a%2Bb&q=%2A&bad=%25zz"),
+        ("/old/* /* temporary", "/old///other.example", "", "/other.example"),
+        ("/old/:name?key=:q /:name?q=:q temporary", path_key(b"/old/a%FF\xff\n"), "key=%00FF", "/a%25FF%FF%0A?q=%00FF"),
+        ("/old/*?! /* temporary", path_key(b"/old/sub/a\xff"), "q=1", "/sub/a%FF?q=1"),
+        ("/old?next=:url /:url temporary", "/old", "next=%5Cother.example", "/%5Cother.example"),
+        ("/old/* //other.example/* temporary", "/old/123", "", "//other.example/123"),
+    ]
+    for (line, path, query, expected) in cases {
+        let .Ok(rules) = parse_redirects(line) else {
+            assert false
+            return
+        }
+        let .Some(dest) = resolve_redirect(rules, path, query) else {
+            assert false
+            return
+        }
+        assert dest.status == 302
+        assert dest.location == expected
+    }
+    let .Ok(rules) = parse_redirects("/docs/:name /:name permanent\n/posts?id=:id /:id temporary\n/posts/* /articles temporary\n/x/\\:id /articles temporary\n/x?key=\\:id /articles temporary") else {
+        assert false
+        return
+    }
+    assert resolve_redirect(rules, "/x/123", "").is_none()
+    assert resolve_redirect(rules, "/x", "key=123").is_none()
+    assert resolve_redirect(rules, "/docs/", "").is_none()
+    assert resolve_redirect(rules, "/posts", "").is_none()
+    assert resolve_redirect(rules, "/posts", "id=1;more").is_none()
+    assert resolve_redirect(rules, "/posts", "id=%zz").is_none()
+}
+
+test "redirects preserve absolute URI schemes and resolve local paths against the escaped parent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let cases: Vec<(str, str)> = [
+            ("next", "/chapter%3Fnotes/next"),
+            ("/reader/22?by=José", "/reader/22?by=Jos%c3%a9"),
+            ("/reader/22?by=Jos%C3%A9", "/reader/22?by=Jos%C3%A9"),
+            ("mailto:example@example.org", "mailto:example@example.org"),
+            ("App+v2.0-test:open", "App+v2.0-test:open"),
+            ("new?next=https://example.org", "/chapter%3Fnotes/new?next=https://example.org"),
+        ]
+        let opened = Vec.new_linear<std.os.Fd>()
+        for (target, expected) in cases {
+            let .Ok(rules) = parse_redirects("/:chapter/old $target permanent") else { assert false; continue }
+            let raw = "GET /chapter%3Fnotes/old HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            let .Ok(head) = try http.parse_head(raw, raw.len()) else { assert false; continue }
+            let .Some(r) = read_request(raw, head) else { assert false; continue }
+            assert r.path == "/chapter?notes/old"
+            let reply = route(Config {}, rules, r, mut opened)
+            assert reply.status == 301 && reply.headers.contains("Location: $expected\r\n")
+        }
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
+}
+
+test "JWT redirects exclude all token fields before matching captures and forwarding extras" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Stdio.Capture } {
+            let .Ok(rules) = parse_redirects("/old?token=:splat /new/* temporary\n/old?token=:id /new/:id temporary\n/old?q=:id?! https://example.org/:id temporary") else { assert false; return }
+            let opened = Vec.new_linear<std.os.Fd>()
+            let r = Request { path: "/old", query: "%74oken=first&q=public&token=second&to%6ben=%zz&x=1&x=2" }
+            let reply = route(Config { jwt_key: "fixture" }, rules, r, mut opened)
+            for file in move opened { std.sys.Fs.close(move file) ?? () }
+            assert reply.headers.contains("Location: https://example.org/public?x=1&x=2\r\n")
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert log.contains("token=REDACTED") && !log.contains("first") && !log.contains("second")
+        }
+    }
+}
+
+test "JWT content including redirects errors and ranges is private and cannot be stored" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("site")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/sample", "content")?
+        let c = Config { path: root.clone(), jwt_key: "secret" }
+        let .Ok(rules) = parse_redirects("/sample?token=:id /new/:id temporary") else { assert false; return }
+        let opened = Vec.new_linear<std.os.Fd>()
+        let token = signed_fixture("{}")
+        let cases: Vec<(Request, u64)> = [
+            (Request { path: "/sample" }, 401),
+            (Request { path: "/sample", query: "toke%6E=$token" }, 200),
+            (Request { path: "/sample", auth: "Bearer $token", ranges: "bytes=1-2" }, 206),
+            (Request { path: "/sub", query: "token=$token" }, 301),
+            (Request { path: "/missing", query: "token=$token" }, 404),
+        ]
+        for (r, status) in cases {
+            let reply = route(c, rules, r, mut opened)
+            assert reply.status == status
+            assert reply.headers.contains("Cache-Control: private, no-store\r\n")
+        }
+        assert !route(c, rules, Request { path: "/_/health" }, mut opened).headers.contains("private")
+        for file in move opened { std.sys.Fs.close(move file) ?? () }
+    }
+}

@@ -1,0 +1,348 @@
+namespace release
+
+@derive(Show)
+priv struct Invalid { message: str }
+
+priv struct Release {
+    image: str
+    version: str
+    tag: str
+    staging: str
+    revision: str
+    artifacts: str
+    helper: str
+    source: str
+}
+
+priv struct Version {
+    core: Vec<str>
+    suffix: semver.Version
+}
+
+priv fn version(text: str) -> Version fails { Invalid } {
+    let invalid = Invalid { message: "invalid release version $text" }
+    let end: u64 = 0
+    while end < text.len() && (std.text.is_ascii_digit(text.byte(end)) || text.byte(end) == '.') { end += 1 }
+    let core = text[0..end].clone().split(".")
+    if core.len() != 3 { fail invalid }
+    for part in core {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { fail invalid }
+    }
+    let suffix = semver.Version.parse("0.0.0${text[end..text.len()]}") catch { _ => fail invalid }
+    Version { core, suffix }
+}
+
+priv fn compare_versions(a: Version, b: Version) -> Ordering {
+    // SemVer places no u64 bound on numeric components.
+    for i in 0..3 {
+        let x = a.core[i]
+        let y = b.core[i]
+        if x.len() != y.len() { return if x.len() < y.len() { .Less } else { .Greater } }
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    a.suffix.cmp_precedence(b.suffix)
+}
+
+priv struct Reply { ok: bool, out: str, err: str }
+
+priv fn execute(program: str, args: Vec<str>) -> Reply needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let result = std.sys.Process.run_status(cmd)?
+    Reply { ok: result.status == .Code { code: 0 }, out: result.stdout.clone(), err: result.stderr.trim() }
+}
+
+priv service Remote {
+    fn run(args: Vec<str>) -> Reply fails { std.sys.IoError, Invalid };
+}
+
+priv layer Remote.Live: Remote needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> Reply fails { std.sys.IoError } {
+        execute(args[0], args.slice(1, args.len()))?
+    }
+}
+
+priv fn run(args: Vec<str>) needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let result = Remote.run(args)?
+    if !result.ok { fail Invalid { message: "${std.text.join(args, " ")} failed: ${result.err}" } }
+    std.sys.Stdio.write_out(result.out)?
+    if !result.err.is_empty() { std.sys.Stdio.eprintln(result.err) }
+}
+
+priv fn query(args: Vec<str>, missing: str) -> Option<str> needs { Remote } fails { std.sys.IoError, Invalid } {
+    let result = Remote.run(args)?
+    if result.ok {
+        let doc = std.json.Cursor.new(result.out)
+        doc.skip_value() catch { _ => fail Invalid { message: "invalid JSON from ${args[0]}" } }
+        if !doc.at_end() { fail Invalid { message: "trailing data from ${args[0]}" } }
+        return .Some(result.out)
+    }
+    if !missing.is_empty() && result.err == missing { return .None }
+    fail Invalid { message: "${std.text.join(args, " ")} failed: ${result.err}" }
+}
+
+priv fn archive(helper: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Invalid } {
+    let result = execute(helper, args)?
+    if !result.ok { fail Invalid { message: result.err.clone() } }
+}
+
+priv fn targets() -> Vec<str> {
+    ["linux_x86_64", "linux_arm64", "darwin_x86_64", "darwin_arm64", "windows_x86_64", "windows_arm64"]
+}
+
+priv fn archive_name(target: str) -> str {
+    let ext = if target.starts_with("windows_") { "zip" } else { "tar.gz" }
+    "http-server_$target.$ext"
+}
+
+priv fn names() -> Vec<str> {
+    targets().map { target => archive_name(target) }
+}
+
+priv fn checksum(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))
+}
+
+priv fn write_checksums(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for name in names() {
+        let digest = checksum("$root/$name")?
+        text.push("$digest  $name\n")
+    }
+    std.sys.write_text("$root/checksums.txt", text)?
+}
+
+priv fn verify_archives(root: str, expected: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let seen = Set.new<str>()
+    let text = std.sys.Fs.read_text("$root/checksums.txt") catch {
+        std.Malformed {} => fail Invalid { message: "invalid checksum file" },
+        e => fail e,
+    }
+    for line in text.lines() {
+        let fields = line.split("  ")
+        if fields.len() != 2 || fields[0].len() != 64 || !std.enc.is_lower_hex(fields[0])
+            || !expected.contains(fields[1]) || !seen.insert(fields[1].clone()) {
+            fail Invalid { message: "invalid checksum entry: $line" }
+        }
+        let name = fields[1]
+        if checksum("$root/$name")? != fields[0] {
+            fail Invalid { message: "$name: checksum did not match the published release" }
+        }
+    }
+    if seen.len() != expected.len() { fail Invalid { message: "incomplete checksum inventory" } }
+}
+
+priv fn verify_payloads(job: Release, downloads: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Invalid } {
+    for target in targets() {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let name = archive_name(target)
+        let tested = "${temp.path()}/tested"
+        let published = "${temp.path()}/published"
+        archive(job.helper, ["extract", "${job.artifacts}/$name", tested.clone(), target.clone(), job.source.clone()])?
+        archive(job.helper, ["extract", "$downloads/$name", published.clone(), target.clone(), job.source.clone()])?
+        let exe = if target.starts_with("windows_") { "http-server.exe" } else { "http-server" }
+        if checksum("$tested/$exe")? != checksum("$published/$exe")? {
+            fail Invalid { message: "$name: executable differs from the tested archive" }
+        }
+    }
+}
+
+priv fn draft_state(tag: str) -> Option<bool> needs { Remote } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let .Some(state) = query(["gh", "release", "view", tag.clone(), "--json", "isDraft"], "release not found")? else { return .None }
+    let fields = std.json.decode<Map<str, bool>>(state)?
+    if fields.len() != 1 || !fields.contains("isDraft") { fail Invalid { message: "unexpected release state for $tag" } }
+    fields.lookup("isDraft")
+}
+
+priv fn publish_release(job: Release)
+    needs { Remote, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let tag = job.tag
+    let state = draft_state(tag)?
+    if state.is_none() {
+        run(["gh", "release", "create", tag.clone(), "--verify-tag", "--title", tag.clone(), "--generate-notes", "--draft"])?
+    }
+    let draft = state ?? true
+    let assets: Vec<str> = ["checksums.txt"]
+    assets.append_move(names())
+    if draft {
+        write_checksums(job.artifacts)?
+        let upload: Vec<str> = ["gh", "release", "upload", tag.clone(), "--clobber"]
+        for name in assets { upload.push("${job.artifacts}/$name") }
+        run(upload)?
+    }
+    let temp = std.r#test.TempDir.with_prefix("release-assets-")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let download: Vec<str> = ["gh", "release", "download", tag.clone(), "--dir", temp.path().clone()]
+    for name in assets {
+        download.push("--pattern")
+        download.push(name.clone())
+    }
+    run(download)?
+    verify_archives(temp.path(), names())?
+    verify_payloads(job, temp.path())?
+    if draft {
+        run(["gh", "release", "edit", tag.clone(), "--draft=false"])?
+        if draft_state(tag)? != .Some(false) { fail Invalid { message: "could not confirm $tag is published" } }
+    }
+}
+
+priv struct Image {
+    arch: str
+    digest: str
+    version: str
+    revision: str
+}
+
+priv fn create_manifest(tag: str, sources: Vec<str>) needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let args: Vec<str> = ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", tag.clone()]
+    args.append_cloned(sources)
+    run(args)?
+}
+
+priv fn manifest(reference: str) -> Option<str> needs { Remote } fails { std.sys.IoError, Invalid } {
+    query(["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", reference.clone()],
+          "ERROR: $reference: not found")?
+}
+
+priv fn inspect_image(image: str, reference: str) -> Vec<Image>
+    needs { Remote } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let .Some(index) = manifest(reference)? else { return [] }
+    let entries = std.json.Cursor.new(index).field("manifests")?
+    let images: Vec<Image> = []
+    let seen = Set.new<str>()
+    loop {
+        let .Some(entry) = entries.next_elem()? else { break }
+        let .Some(platform) = entry.opt_field("platform")? else { continue }
+        let arch = platform.str_or("architecture", "")?
+        if platform.str_or("os", "")? != "linux" || (arch != "amd64" && arch != "arm64") { continue }
+        if !seen.insert(arch.clone()) { fail Invalid { message: "$reference contains multiple Linux $arch images" } }
+        let digest = entry.field("digest")?.as_str()?
+        let .Some(config) = query(["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Image}}", "$image@$digest"], "")?
+            else { fail Invalid { message: "missing image $image@$digest" } }
+        let labels = std.json.Cursor.new(config).field("config")?.field("Labels")?
+        images.push(Image {
+            arch, digest,
+            version: labels.field("org.opencontainers.image.version")?.as_str()?,
+            revision: labels.field("org.opencontainers.image.revision")?.as_str()?,
+        })
+    }
+    if images.len() != 2 { fail Invalid { message: "$reference does not contain both Linux architectures" } }
+    images
+}
+
+priv fn expect_image(images: Vec<Image>, reference: str, job: Release) fails { Invalid } {
+    if images.is_empty() { fail Invalid { message: "$reference is missing" } }
+    for item in images {
+        if item.version != job.version || item.revision != job.revision {
+            fail Invalid { message: "$reference does not match ${job.version} at ${job.revision}" }
+        }
+    }
+}
+
+priv fn stage_images(job: Release) -> str
+    needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let sources: Vec<str> = []
+    let staged = "${job.image}:${job.staging}"
+    for arch in ["amd64", "arm64"] {
+        let source = "$staged-$arch"
+        run(["docker", "load", "-i", "${job.artifacts}/image-$arch.tar"])?
+        run(["docker", "tag", "${job.image}:${job.tag}-$arch", source.clone()])?
+        run(["docker", "push", source.clone()])?
+        sources.push(source.clone())
+    }
+    create_manifest(staged, sources)?
+    expect_image(inspect_image(job.image, staged)?, staged, job)?
+    staged
+}
+
+priv fn promote_aliases(image: str, candidate: Version, source: str)
+    needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    for reference in ["$image:v${candidate.core[0]}", "$image:latest"] {
+        let current = inspect_image(image, reference)?
+        if !current.is_empty() {
+            let v = current[0].version
+            if current[1].version != v { fail Invalid { message: "$reference contains multiple published versions" } }
+            if compare_versions(version(v)?, candidate) != .Less {
+                std.sys.Stdio.write_out("Keeping $reference at $v\n")?
+                continue
+            }
+        }
+        create_manifest(reference, [source.clone()])?
+    }
+}
+
+priv fn promote_images(job: Release, staged: str, candidate: Version)
+    needs { Remote, std.sys.Stdio } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let reference = "${job.image}:${job.tag}"
+    let images = inspect_image(job.image, reference)?
+    if images.is_empty() {
+        create_manifest(reference, [staged.clone()])?
+        images = inspect_image(job.image, reference)?
+    }
+    expect_image(images, reference, job)?
+    for item in images {
+        let tag = "$reference-${item.arch}"
+        if manifest(tag)? is .Some(old) {
+            if std.json.Cursor.new(old).field("digest")?.as_str()? != item.digest {
+                fail Invalid { message: "$tag points to a different published image" }
+            }
+        } else {
+            create_manifest(tag, ["${job.image}@${item.digest}"])?
+        }
+    }
+    promote_aliases(job.image, candidate, reference)?
+}
+
+priv fn publish(job: Release)
+    needs { Remote, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Invalid, std.json.Bad } {
+    let candidate = version(job.version)?
+    let staged = stage_images(job)?
+    publish_release(job)?
+    promote_images(job, staged, candidate)?
+}
+
+priv fn parse_release(argv: Vec<str>) -> Option<Release> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let positional = false
+    for arg in argv {
+        if !positional && arg == "--" { positional = true; continue }
+        if !positional && arg.starts_with("-") && arg != "-" { return .None }
+        args.push(arg.clone())
+    }
+    if args.len() != 6 { return .None }
+    if args[5].is_empty() { args[5] = "." }
+    .Some(Release {
+        image: args[0].clone(), version: args[1].clone(), tag: args[2].clone(),
+        staging: args[3].clone(), revision: args[4].clone(), artifacts: args[5].clone(),
+        helper: std.sys.Env.var("HTTP_SERVER_ARCHIVE") ?? "http-server-archive", source: ".",
+    })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(job) = parse_release(args) else {
+        std.sys.Stdio.eprintln("Usage: release IMAGE VERSION TAG STAGING_TAG REVISION ARTIFACTS (set HTTP_SERVER_ARCHIVE to the archive helper)")
+        return if args == ["--help"] || args == ["-h"] { 0 } else { 2 }
+    }
+    provide { Remote.Live } {
+        try {
+            publish(job)?
+            0
+        } catch {
+            Invalid { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("invalid release or image metadata")
+                1
+            },
+        }
+    }
+}

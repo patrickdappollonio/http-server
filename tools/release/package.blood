@@ -1,0 +1,9 @@
+Package {
+    name: "release"
+    entry: "release.main"
+    toolchain: "0.0.23"
+    caps: [.Env, .Fs, .Stdio, .Process]
+    deps: [
+        Dep { name: "semver", source: .Blood, caps: [] }
+    ]
+}

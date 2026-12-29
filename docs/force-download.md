@@ -1,6 +1,6 @@
 # Force Download Extensions
 
-The `--force-download-extensions` flag allows you to specify file extensions or exact filenames that should always be downloaded when accessed through the server, rather than being displayed in the browser.
+Use `--force-download-extensions` to send files that match an extension or filename as attachments.
 
 ## Usage
 
@@ -64,9 +64,9 @@ When a client requests a file, the server checks if the file's extension or full
 
 ## Limitations
 
-- **Markdown in directory listing**: When using the directory listing feature, Markdown files (like `README.md`) that are rendered as part of the page won't be affected by this flag, since they're processed before the file serving logic is applied.
-- **Direct markdown links**: If a user directly accesses a Markdown file and the directory listing is enabled, then Markdown files will not be force downloaded.
-- **Case sensitivity**: All matches are case-insensitive for consistency across different operating systems.
+- The flag applies to file responses. [Markdown rendered as HTML](directory-listing.md#markdown-support), including direct requests that are eligible for rendering, bypasses the attachment handling.
+- The file selected by `--custom-css-file` is excluded so the browser can load the stylesheet.
+- Matches are case-insensitive.
 
 ## Examples
 
@@ -80,12 +80,7 @@ When a client requests a file, the server checks if the file's extension or full
    http-server --force-download-extensions min.js,min.css
    ```
 
-3. Force download CSS files but exclude specific ones:
-   ```bash
-   http-server --force-download-extensions css --skip-force-download-files styles.css,themes/dark.css
-   ```
-
-4. Complex configuration in YAML:
+3. Set several extensions in YAML.
    ```yaml
    force-download-extensions:
      - css

@@ -1,0 +1,85 @@
+namespace parity
+
+@derive(std.Json)
+priv struct Probe {
+    name: str
+    method: str
+    target: str
+    headers: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct Scenario {
+    flags: Vec<str>
+    requests: Vec<Probe>
+    env: Map<str, str>
+    cwd: str
+    port_env: str
+    reject: bool
+}
+
+@derive(std.Json)
+priv struct Cases {
+    cli: Map<str, Vec<str>>
+    extra_cli: Map<str, Vec<str>>
+    groups: Map<str, Scenario>
+    extra: Map<str, Scenario>
+}
+
+priv struct Fixture {
+    root: str
+    dirs: Map<str, str> = Map.new()
+    file_etag: str
+    stream: Vec<u8> = []
+}
+
+priv fn repeated(text: [u8], count: u64) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(text.len * count)
+    for _ in 0..count { bytes.push_bytes(text) }
+    bytes
+}
+
+priv fn stamp(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let date: std.sys.FileTime = .At(std.time.Timestamp { ns: 1577934245000000000 })
+    std.sys.Fs.set_times(path, date, date)?
+}
+
+priv fn fixture(root: str, files: Map<str, str>, safety: bool) -> Fixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs = Set.new<str>()
+    for name in files.keys_view() {
+        let path = "$root/$name"
+        let dir = std.path.parent(path) ?? root.clone()
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = dirs.insert(dir)
+        std.sys.write_text(path, files.get(name) ?? "")?
+        stamp(path)?
+    }
+    let binary = Vec.new<u8>()
+    for n in 0..256 { binary.push(n.to_u8()) }
+    std.sys.Fs.write("$root/site/data.bin", binary)?
+    std.sys.Fs.write("$root/site/legacy.txt", repeated(b"caf\xe9 ", 40))?
+    std.sys.Fs.write("$root/site/large.txt", repeated(b"A sentence that compresses well.\n", 640))?
+    for name in ["data.bin", "legacy.txt", "large.txt"] { stamp("$root/site/$name")? }
+    std.sys.Fs.make_dir_all("$root/site/empty")?
+    let _ = dirs.insert("$root/site/empty")
+    let result = Fixture { root: root.clone(), file_etag: etag(std.sys.Fs.read("$root/site/hello.txt")?) }
+    for path in dirs.items_view() {
+        stamp(path)?
+        let prefix = "$root/site/"
+        if path.starts_with(prefix) {
+            let size = std.sys.Fs.stat(path)?.len
+            result.dirs.insert(path[prefix.len()..path.len()].clone(), "$size")
+        }
+    }
+    if safety {
+        for name in ["safe", "safe-other", "bad-pattern"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        std.sys.write_text("$root/safe-other/theme.css", "private")?
+        std.sys.Fs.symlink("../safe-other/theme.css", "$root/safe/link.css")?
+        std.sys.Fs.symlink("_redirections", "$root/safe/rules")?
+        std.sys.write_text("$root/safe/_redirections", "/jump?next=:url /:url temporary\n/carry?! /target temporary\n")?
+        std.sys.write_text("$root/bad-pattern/_redirections", "# bad pattern\n/old/*/more /new temporary\n")?
+        result.stream = repeated(b"Hello from a large file!\n", 220000)
+        std.sys.Fs.write("$root/safe/stream.txt", result.stream)?
+    }
+    result
+}

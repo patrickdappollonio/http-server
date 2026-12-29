@@ -1,0 +1,28 @@
+namespace journeys
+
+priv const SO_LINGER: i32 = 13
+priv const SO_RCVTIMEO: i32 = 20
+priv const SO_SNDTIMEO: i32 = 21
+priv const MSG_PEEK: i32 = 2
+priv const MSG_DONTWAIT: i32 = 64
+priv const RLIMIT_NOFILE: i32 = 7
+
+@derive(Copy)
+@repr(C)
+priv struct Limit { soft: u64, hard: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Timeval { seconds: i64, micros: i64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Linger { enabled: i32, seconds: i32 }
+
+priv shareable extern service Linux {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+    fn prlimit(pid: i32, resource: i32, limit: Limit, old: u64) -> i32 fails { std.os.Errno } = "prlimit"
+    fn timeout(fd: i32, level: i32, name: i32, value: Timeval, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+}

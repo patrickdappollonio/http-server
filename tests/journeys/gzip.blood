@@ -1,0 +1,112 @@
+namespace journeys
+
+priv const GZIP: str = "Accept-Encoding: gzip\r\n"
+priv const RANGES: str = "Range: bytes=100-900,140000-300000\r\n"
+
+priv fn etag(bytes: [u8]) -> str {
+    "\"${std.enc.hex_str(std.crypto.sha1(bytes))}\""
+}
+
+priv fn decode(reply: http.Reply, status: u16, tagged: bool) -> Vec<u8> fails { std.sys.IoError } {
+    expect(reply.status == status, "gzip expected HTTP $status, got ${reply.status}")?
+    expect(header(reply.headers, "content-encoding") == .Some("gzip"), "missing gzip encoding")?
+    expect(header(reply.headers, "transfer-encoding") == .Some("chunked"), "missing chunked encoding")?
+    let expected: Option<str> = if tagged { .Some(etag(reply.body)) } else { .None }
+    expect(header(reply.headers, "etag") == expected, "wrong gzip ETag")?
+    let decoder = std.compress.gzip.Decoder.new()
+    let decoded: Vec<u8> = []
+    let (used, _) = decoder.push_bounded(reply.body, 0, mut decoded) ?? fail std.sys.io(.Invalid, "invalid gzip stream")
+    let _ = decoder.finish(mut decoded) ?? fail std.sys.io(.Invalid, "unfinished gzip stream")
+    expect(used == reply.body.len() && decoder.members() == 1 && decoder.staged_input() == 0, "trailing gzip data")?
+    decoded
+}
+
+priv fn conditions(port: u16, source: [u8], encoded: [u8]) -> Vec<str>
+    needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let identity = etag(source)
+    let partial = request(port, "GET", "/page.txt", "$GZIP${RANGES}If-Range: $identity\r\nIf-Match: $identity\r\n")?
+    expect(partial.status == 206 && header(partial.headers, "etag") == .Some(identity.clone()), "identity ETag on range request")?
+    expect(header(partial.headers, "content-encoding").is_none()
+        && std.bytes.find(partial.body, 0, partial.body.len(), source[140000..300001]) < partial.body.len(), "missing uncompressed range")?
+    let full = request(port, "GET", "/missing", "$GZIP${RANGES}If-Range: W/$identity\r\n")?
+    expect(full.status == 200 && header(full.headers, "etag") == .Some(identity.clone())
+        && std.bytes.eq(full.body, source), "weak If-Range did not return complete identity response")?
+    for (condition, code) in [("If-None-Match: *", 304u16), ("If-Match: $identity", 412)] {
+        let reply = request(port, "GET", "/missing", "$GZIP$RANGES$condition\r\n")?
+        expect(reply.status == code && reply.body.is_empty(), "$condition expected empty HTTP $code, got ${reply.status}")?
+    }
+    ["", "If-None-Match: $identity\r\n", "If-None-Match: ${etag(encoded)}\r\n", "If-Match: *\r\nIf-Range: $identity\r\n"]
+}
+
+priv fn boundary(kind: str) -> str fails { std.sys.IoError } {
+    let pattern = r#";\s*([^\s;=]+)\s*=\s*("(?:\\.|[^"\\])*"|[^\s;"]*)"#
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? fail std.sys.io(.Invalid, pattern)
+    let value = ""
+    for field in matcher.captures_all(kind) {
+        if std.text.lower(field.text(kind, 1) ?? "") != "boundary" { continue }
+        expect(value.is_empty(), "duplicate multipart boundary: $kind")?
+        let raw = field.text(kind, 2) ?? fail std.sys.io(.Invalid, kind)
+        value = if raw.starts_with("\"") { raw[1..raw.len() - 1].clone() } else { raw.clone() }
+        expect(!value.is_empty(), "empty multipart boundary: $kind")?
+    }
+    expect(!value.is_empty(), "missing multipart boundary: $kind")?
+    value
+}
+
+test "multipart boundary may be quoted or followed by more parameters" {
+    let media = "multipart/byteranges"
+    assert boundary("$media; boundary=abc")? == "abc"
+    assert boundary("$media; boundary=\"abc:123\"; charset=utf-8")? == "abc:123"
+    assert boundary("$media; name=other; Boundary=abc; x=1")? == "abc"
+    assert boundary("$media; name=\"text; boundary=other; more\"; boundary=abc")? == "abc"
+    assert (try boundary("$media; boundary=abc; boundary=def")).is_err()
+    assert (try boundary("$media; boundary=\"\"")).is_err()
+    assert (try boundary("$media; otherboundary=abc")).is_err()
+}
+
+priv fn multipart(reply: http.Reply, code: u16, tagged: bool, source: [u8]) fails { std.sys.IoError } {
+    let decoded = decode(reply, code, tagged)?
+    let kind = header(reply.headers, "content-type") ?? fail std.sys.io(.Invalid, "missing multipart type")
+    let marker = "--${boundary(kind)?}"
+    let expected = std.bytes.Bytes.new()
+    for (lo, hi) in [(100u64, 900u64), (140000, 300000)] {
+        expected.push_str("$marker\r\nContent-Range: bytes $lo-$hi/${source.len}\r\n")
+        expected.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+        expected.push_bytes(source[lo..hi + 1])
+        expected.push_str("\r\n")
+    }
+    expected.push_str("$marker--\r\n")
+    expect(std.bytes.eq(decoded, expected), "incorrect gzip multipart body")?
+}
+
+priv fn gzip_request(port: u16, target: str, fields: str) -> http.Reply
+    needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nHost: fixture.test\r\n$GZIP$fields\r\n")?
+    receive(fd)?
+}
+
+priv fn gzip(binary: str, root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let source = std.bytes.of_str(std.text.repeat("abcdefgh", 16384))
+    source.push_bytes(std.rand.stream_bytes(7, 6 * 1024 * 1024))
+    source.push_bytes(std.text.repeat("z", 131089))
+    std.sys.Fs.write("$root/page.txt", source)?
+    let first: Vec<u8> = []
+    let cases: Vec<(u16, Vec<str>, bool)> = [(404, ["--disable-etag"], false), (200, ["--etag-max-size", "8M"], true), (200, ["--etag-max-size", "4K"], false)]
+    for (code, options, tagged) in cases {
+        let flags: Vec<str> = ["--gzip", "--custom-404", "page.txt", "--custom-404-code", "$code"]
+        for arg in options { flags.push(arg.clone()) }
+        let _ = server(binary, root, flags, .Normal) { mut _child, port =>
+            let reply = gzip_request(port, "/page.txt", "")?
+            expect(std.bytes.eq(decode(reply, 200, tagged)?, source), "gzip decoded content mismatch")?
+            if first.is_empty() { first = reply.body.clone() }
+            expect(std.bytes.eq(reply.body, first), "gzip output changed with ETag settings")?
+            let fields: Vec<str> = if tagged { conditions(port, source, reply.body)? } else { [""] }
+            for field in fields {
+                multipart(gzip_request(port, "/missing", "$RANGES$field")?, code, tagged, source)?
+            }
+        }?
+    }
+}

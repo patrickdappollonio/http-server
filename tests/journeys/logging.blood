@@ -1,0 +1,108 @@
+namespace journeys
+
+priv fn matches(log: str, pattern: str) fails { std.sys.IoError } {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? fail std.sys.io(.Invalid, pattern)
+    expect(regex.is_match(matcher, log), "missing $pattern in $log")?
+}
+
+priv fn logs(binary: str, root: str, body: [u8])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let log = server(binary, root, ["-d", "site"], .Normal) { mut _child, port =>
+        expect(request(port, "HEAD", "/_/health", "")?.status == 200, "HEAD health failed")?
+        for _ in 0..3 {
+            expect(request(port, "INVALID", "/sensitive?token=hidden", "")?.status == 405, "invalid method accepted")?
+        }
+        {
+            let fd = pause(port, body)?
+            defer std.sys.Net.close_quiet(move fd)
+            resize("$root/site/large.bin", 0)?
+            expect(read_until_close(fd)?.len() < SIZE - PREFIX, "entire truncated file arrived")?
+        }
+        next_request(port, "after file read failure")?
+    }?
+    matches(log, "HEAD \"/_/health\".*; 0 bytes\\)")?
+    matches(log, "read file.*Unexpected end of file.*[1-9][0-9]* bytes")?
+    expect(log.split("rejected request").len() == 2 && log.contains("405"), log)?
+    expect(!log.contains("sensitive") && !log.contains("hidden"), log)?
+}
+
+priv fn flood(port: u16, count: u64) needs { std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let query = "?q=${std.text.repeat("a", 1024)}"
+    for _ in 0..count { health(fd, query)? }
+}
+
+priv fn pressure(binary: str, root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let blocked = server(binary, root, ["-d", "site"], .Blocked) { mut child, port =>
+        flood(port, 600)?
+        next_request(port, "while log output was blocked")?
+        terminate(child)?
+        let status = child.wait_within(PROCESS)? ?? fail std.sys.io(.TimedOut, "draining log pipe")
+        expect(status == .Code(0), "log pressure exited $status")?
+    }?
+    expect(blocked.contains("dropped"), "missing dropped log count")?
+    if std.sys.Fs.exists("/dev/full")? {
+        let out = server(binary, root, ["-d", "site"], .FullOut) { mut _child, port =>
+            next_request(port, "when stdout failed")?
+        }?
+        expect(out.contains("write stdout"), out)?
+        let err = server(binary, root, ["-d", "site", "--gzip"], .FullErr) { mut _child, port =>
+            next_request(port, "when stderr failed")?
+        }?
+        expect(err.contains("dropped 1 log entries due to write stderr"), err)?
+    }
+}
+
+priv fn deadline_exit(mut child: std.sys.IoChild, code: u8)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    terminate(child)?
+    let status = await_exit(mut child, std.sys.Clock.now() + PROCESS)?
+    expect(status == .Code(code), "deadline expected $code, got $status")?
+}
+
+priv fn deadlines(binary: str, root: str, body: [u8])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let out = server(binary, root, ["-d", "site"], .Normal) { mut child, port =>
+        let fd = pause(port, body)?
+        defer std.sys.Net.close_quiet(move fd)
+        deadline_exit(mut child, 0)?
+    }?
+    expect(out.contains("1 unfinished transfers") && !out.contains("Server closed"), out)?
+    for paused in [false, true] {
+        let log = server(binary, root, ["-d", "site"], .Blocked) { mut child, port =>
+            flood(port, 128)?
+            if paused {
+                let fd = pause(port, body)?
+                defer std.sys.Net.close_quiet(move fd)
+                deadline_exit(mut child, 1)?
+            } else { deadline_exit(mut child, 1)? }
+        }?
+        if paused { expect(log.contains("1 unfinished transfers"), log)? }
+    }
+}
+
+priv fn backoff(binary: str, root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let log = server(binary, root, ["-d", "site"], .Limited) { mut _child, port =>
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        health(fd, "")?
+        {
+            let clients = Vec.new_linear<std.os.Fd>()
+            defer close_all(move clients)
+            for _ in 0..64 { clients.push_linear(dial(port)?) }
+            let deadline = std.sys.Clock.now() + NETWORK
+            loop {
+                let data = std.sys.Fs.read_text("$root/output.log") ?? fail std.sys.io(.Invalid, "read accept log")
+                if data.contains("accept client") { break }
+                let _ = remaining(deadline, "server never reached the descriptor limit")?
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            health(fd, "")?
+        }
+        next_request(port, "after the descriptor limit cleared")?
+    }?
+    expect(log.split("accept client: Too many open files").len() == 2, log)?
+}

@@ -1,0 +1,122 @@
+namespace distribution
+
+priv fn fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/licenses/blood")?
+    for name in ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/blood/LICENSE",
+                 "licenses/blood/THIRD-PARTY-NOTICES.md", "licenses/blood/UNICODE-LICENSE.txt",
+                 "licenses/musl.txt", "README.md"] {
+        let _ = std.sys.Fs.copy_file("../../../$name", "$root/$name")?
+    }
+    write_executable("$root/binary", std.bytes.of_str("compiled binary"))?
+}
+
+test "tar and zip include the exact executable and notice texts" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        fixture(root)?
+        for target in ["linux_x86_64", "darwin_x86_64", "windows_arm64"] {
+            let dest = "$root/output/nested/$target"
+            let source = Source { target: target.clone(), root: root.clone() }
+            pack("$root/binary", "$root/archive", source)?
+            extract("$root/archive", dest, source)?
+            let reused: Option<()> = try extract("$root/archive", dest, source)
+            assert reused.is_none()
+            let exe = if target.starts_with("windows_") { "http-server.exe" } else { "http-server" }
+            assert std.sys.Fs.read_text("$dest/$exe")? == "compiled binary"
+            for name in ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/blood/LICENSE",
+                         "licenses/blood/THIRD-PARTY-NOTICES.md", "licenses/blood/UNICODE-LICENSE.txt",
+                         "licenses/musl.txt", "README.md"] {
+                if name == "licenses/musl.txt" && !target.starts_with("linux_") {
+                    assert !std.sys.Fs.exists("$dest/$name")?
+                } else {
+                    assert std.sys.Fs.read("$dest/$name")? == std.sys.Fs.read("$root/$name")?
+                }
+            }
+        }
+    }
+}
+
+test "reject missing notices, nonexecutables, duplicate names and links" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        fixture(root)?
+        let target = "linux_x86_64"
+        for fault in ["notice", "mode", "duplicate", "symlink"] {
+            let writer = tar.Writer.new()
+            let out: Vec<u8> = []
+            for name in file_names(target) {
+                if fault == "notice" && name == "licenses/blood/LICENSE" { continue }
+                if fault == "symlink" && name == "LICENSE" {
+                    writer.write_entry(tar.Header.symlink(name, "README.md"), b"", mut out)?
+                    continue
+                }
+                let binary = name == "http-server"
+                let data = std.sys.Fs.read(if binary { "$root/binary" } else { "$root/$name" })?
+                let header = tar.Header.file(name, data.len())
+                if binary && fault != "mode" { header.mode = 0o755 }
+                writer.write_entry(header, data, mut out)?
+                if fault == "duplicate" && binary { writer.write_entry(header, data, mut out)? }
+            }
+            tar.Writer.finish(move writer, mut out)?
+            std.sys.Fs.write("$root/archive", std.compress.gzip.compress(out))?
+            let message = rejection("$root/archive", "$root/result", Source { target: target.clone(), root: root.clone() })?
+            if fault == "mode" { assert message.contains("executable") }
+            if fault == "notice" { assert message.contains("contents") }
+            assert !std.sys.Fs.exists("$root/result")?
+        }
+    }
+}
+
+test "a modified notice cannot be extracted" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        fixture(root)?
+        pack("$root/binary", "$root/archive", Source { target: "linux_x86_64", root: root.clone() })?
+        std.sys.write_text("$root/licenses/blood/LICENSE", "changed")?
+        let message = rejection("$root/archive", "$root/result", Source { target: "linux_x86_64", root: root.clone() })?
+        assert message.contains("licenses/blood/LICENSE")
+        assert !std.sys.Fs.exists("$root/result")?
+    }
+}
+
+priv fn rejection(archive: str, dest: str, source: Source) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, tar.Error, std.compress.gzip.Error } {
+    extract(archive, dest, source) catch { Invalid { message } => return message.clone(), e => fail e }
+    assert false
+    ""
+}
+
+test "zip extraction refuses links and traversal before writing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        fixture(root)?
+        let source = Source { target: "windows_arm64", root: root.clone() }
+        pack("$root/binary", "$root/archive", source)?
+        for fault in ["symlink", "traversal"] {
+            let archive = zip.Archive.from_bytes(std.sys.Fs.read("$root/archive")?)?
+            let entries = zip.Archive.into_entries(move archive)
+            let broken = zip.Archive.new()
+            while !entries.is_empty() {
+                let entry = entries.pop()?
+                if entry.path == "http-server.exe" {
+                    if fault == "symlink" { entry.external_attrs = 0o120777 << 16 }
+                    else { entry.path = "../outside" }
+                }
+                broken.put_entry(move entry)?
+            }
+            std.sys.Fs.write("$root/broken", broken.to_bytes())?
+            let message = rejection("$root/broken", "$root/result", source)?
+            if fault == "symlink" { assert message.contains("regular file") }
+            else { assert message.contains("contents") }
+            assert !std.sys.Fs.exists("$root/result")? && !std.sys.Fs.exists("$root/outside")?
+        }
+    }
+}

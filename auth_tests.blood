@@ -1,0 +1,60 @@
+namespace fileserver
+
+priv fn signed_fixture(claims: str, alg: str = "HS256") -> str {
+    let header = std.enc.base64_str("{\"alg\":\"$alg\"}", .UrlNoPad)
+    let body = std.enc.base64_str(claims, .UrlNoPad)
+    let input = "$header.$body"
+    let signature = std.enc.base64_str(std.crypto.hmac_sha256("secret", input), .UrlNoPad)
+    "$input.$signature"
+}
+
+test "Basic needs both credentials, a case-insensitive scheme and a matching password" {
+    let c = Config { username: "a", password: "b:c" }
+    assert authenticate(Config { username: "a" }, "", "", 0, "/").allowed
+    assert authenticate(Config { password: "b" }, "", "", 0, "/").allowed
+    assert authenticate(c, "baSic YTpiOmM=", "", 0, "/").allowed
+    let invalid: Vec<str> = ["", "YTpiOmM=", "Basic YTpiOmM", "Basic  YTpiOmM=", "Basic YTpiOmQ=", "Basic YjpiOmM=", "Basic YTpiOmM=="]
+    for header in invalid {
+        let denial = authenticate(c, header, "", 0, "/")
+        assert !denial.allowed && denial.log.is_empty()
+    }
+}
+
+test "JWT header precedence, short signing keys and diagnostics" {
+    let c = Config { jwt_key: "secret" }
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IiLCJpc3MiOiJpc3N1ZXIifQ.DvBeoqzr_abDfed3NLa0gsSzbyx4Hd3j1istHQFpYY0"
+    let missing = authenticate(c, "Bearer   ", "\t", 0, "/")
+    assert !missing.allowed && missing.log.is_empty()
+    let result = authenticate(c, "Bearer $jwt", "wrong", 0, "/home")
+    assert result.allowed
+    assert result.log == "JWT auth passed for url \"/home\": user: \"bob\" (issuer: \"issuer\")\n"
+    assert authenticate(c, jwt, "", 0, "/").allowed
+    assert authenticate(c, "Bearer   ", "\t$jwt ", 0, "/").allowed
+    assert !authenticate(c, "bad", jwt, 0, "/").allowed
+    let wrong = authenticate(Config { jwt_key: "wrong" }, jwt, "", 0, "/")
+    assert !wrong.allowed && wrong.log.contains("signature is invalid")
+    assert !wrong.log.contains(jwt)
+    let rejected: Vec<str> = ["bad", "a.b.c", "bearer $jwt", "$jwt=", "$jwt.", signed_fixture("{}", "HS384"), signed_fixture("{}", "RS256"), signed_fixture("{}", "none"), signed_fixture("[]"), signed_fixture("null"), signed_fixture("{")]
+    for token in rejected {
+        let denial = authenticate(c, token, "", 100, "/")
+        assert !denial.allowed && denial.log.starts_with("[WARNING] >>> ")
+    }
+}
+
+test "JWT time claims honor default validation, strict issued-at checks and second boundaries" {
+    let c = Config { jwt_key: "secret" }
+    let strict = Config { jwt_key: "secret", ensure_unexpired_jwt: true }
+    let expired = authenticate(c, signed_fixture("{\"exp\":100.9}"), "", 100, "/")
+    assert !expired.allowed && expired.log.contains("token has invalid claims")
+    assert !authenticate(c, signed_fixture("{\"exp\":101,\"exp\":99}"), "", 100, "/").allowed
+    assert !authenticate(c, signed_fixture("{\"nbf\":101}"), "", 100, "/").allowed
+    assert !authenticate(c, signed_fixture("{\"exp\":null}"), "", 100, "/").allowed
+    assert authenticate(c, signed_fixture("{\"iat\":101}"), "", 100, "/").allowed
+    assert !authenticate(c, signed_fixture("{\"exp\":0}"), "", 100, "/").allowed
+    assert authenticate(strict, signed_fixture("{\"exp\":101,\"iat\":0}"), "", 100, "/").allowed
+    let invalid: Vec<str> = ["{}", "{\"exp\":101}", "{\"exp\":101,\"iat\":101}", "{\"exp\":\"never\",\"iat\":99}", "{\"exp\":101,\"iat\":false}", "{\"exp\":0,\"iat\":99}"]
+    for claims in invalid {
+        assert !authenticate(strict, signed_fixture(claims), "", 100, "/").allowed
+    }
+    assert authenticate(strict, signed_fixture("{\"iat\":100,\"exp\":101,\"nbf\":100}"), "", 100, "/").allowed
+}

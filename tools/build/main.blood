@@ -1,0 +1,241 @@
+namespace builder
+
+priv const TAG: str = "v0.0.23"
+priv const COMMIT: str = "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+priv const ARCHIVE_DIR: str = "tools/build/archive"
+priv const USAGE: str = "Usage: repo | prepare | build | test | check | lint | ci | archive TARGET VERSION | extract ARCHIVE DEST TARGET | short-drain OUTPUT"
+
+@derive(Show)
+priv struct Failure { message: str }
+
+priv fn execute(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.is_empty() { "" } else { ": ${output.stderr}" }
+            fail Failure { message: "${cmd.program} ${cmd.args[0]} failed$detail" }
+        },
+        e => fail e,
+    }
+    result.stdout.clone()
+}
+
+priv fn run(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    execute(cmd)?
+}
+
+priv fn verify(mirror: str, pin: str) needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let actual = run(["git", "--git-dir", mirror.clone(), "rev-parse", "--verify", "refs/tags/$TAG^{commit}"])?.trim()
+    if actual != pin { fail Failure { message: "$mirror: $TAG resolved to $actual, expected $pin" } }
+}
+
+priv fn package_mirror(mirror: str, pin: str, clone_repo: |str| -> () fails E) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure, E } {
+    if !std.sys.Fs.exists(mirror)? {
+        let parent = std.path.parent(mirror) ?? "."
+        std.sys.Fs.make_dir_all(parent)?
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(parent)?, "mirror")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let staged = temp.join("repo.git")?
+        clone_repo(staged)?
+        verify(staged, pin)?
+        // A verified bare repository is nonempty, so rename cannot replace another winner.
+        std.sys.Fs.rename(staged, mirror) catch {
+            e => if !(std.sys.Fs.stat(mirror)?.kind is .Dir) { fail e }
+        }
+    }
+    verify(mirror, pin)?
+    mirror.clone()
+}
+
+priv fn official_repo() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    if std.sys.Env.var_non_empty("BLOOD_PKG_OFFICIAL_REPO") is .Some(repo) { return repo.clone() }
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.home_dir() ?? "."}/.cache"
+    let dir = "$cache/http-server"
+    std.sys.Fs.make_dir_all(dir)?
+    let mirror = "${std.sys.Fs.resolve(dir)?}/blood-$COMMIT.git"
+    package_mirror(mirror, COMMIT) { staged =>
+        let _ = run(["gh", "repo", "clone", "anomalyco/blood", staged.clone(), "--",
+                     "--bare", "--depth=1", "--branch=$TAG"])?
+    }?
+}
+
+priv fn blood(move args: Vec<str>, cwd: str, repo: str, target: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("blood")
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let env: Vec<str> = ["BLOOD_PKG_OFFICIAL_REPO=$repo"]
+    let darwin = target.starts_with("darwin_")
+    if !target.is_empty() { env.push("BLOOD_CPU=generic") }
+    if darwin { env.push("MACOSX_DEPLOYMENT_TARGET=14.4") }
+    for (key, value) in std.sys.Env.vars() {
+        let k = if std.os.target() is .Windows { std.text.upper(key) } else { key.clone() }
+        if k == "BLOOD_PKG_OFFICIAL_REPO" || (k == "BLOOD_CPU" && !target.is_empty()) ||
+           (k == "MACOSX_DEPLOYMENT_TARGET" && darwin) { continue }
+        env.push("$key=$value")
+    }
+    cmd.env = .Some(move env)
+    cmd
+}
+
+priv fn prepare(repo: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Failure } {
+    let _ = execute(blood(["pkg", "fetch"], "", repo, ""))?
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "embed-assets")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let output = temp.join("assets.blood")?
+    let _ = execute(blood(["run", "tools/embed-assets/main.blood", "--", "internal/server/assets", output.clone()], "", repo, ""))?
+    std.sys.Fs.rename(output, "assets_generated.blood")?
+}
+
+priv fn valid_version(version: str) -> bool {
+    let i: u64 = 0
+    for part in 0..3 {
+        if part > 0 {
+            if i == version.len() || version.byte(i) != '.' { return false }
+            i += 1
+        }
+        let start = i
+        while i < version.len() && std.text.is_ascii_digit(version.byte(i)) { i += 1 }
+        if i == start { return false }
+    }
+    if i == version.len() { return true }
+    if i + 1 == version.len() || (version.byte(i) != '-' && version.byte(i) != '+') { return false }
+    for c in version[i + 1..version.len()].chars() {
+        if c != '.' && c != '+' && c != '-' && c != '_' && !std.text.is_alphanumeric(c) { return false }
+    }
+    true
+}
+
+priv fn triple(target: str) -> str fails { Failure } {
+    match target {
+        "linux_x86_64" => "x86_64-unknown-linux-musl",
+        "linux_arm64" => "aarch64-unknown-linux-musl",
+        "darwin_x86_64" => "macos-x64",
+        "darwin_arm64" => "macos-arm64",
+        "windows_x86_64" => "windows-x64",
+        "windows_arm64" => "windows-arm64",
+        _ => fail Failure { message: "unknown target $target" },
+    }
+}
+
+priv fn executable(target: str) -> str {
+    if target.starts_with("windows_") { "http-server.exe" } else { "http-server" }
+}
+
+priv fn release_command(target: str, work: str, repo: str) -> std.sys.Command needs { std.sys.Env } fails { Failure } {
+    let args: Vec<str> = ["build", "--target", triple(target)?]
+    // Mach-O x86_64 rejects Blood's trap offsets across separate object files.
+    if target == "darwin_x86_64" {
+        args.push("--lto")
+        args.push("full")
+    }
+    args.push("-o")
+    args.push(executable(target))
+    blood(move args, work, repo, target)
+}
+
+priv fn copy_source(work: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in std.sys.Fs.list(".")? {
+        if file.name.ends_with(".blood") || file.name == "package.lock" {
+            let _ = std.sys.Fs.copy_file(file.name, "$work/${file.name}")?
+        }
+    }
+}
+
+priv fn replace_once(path: str, needle: str, replacement: str) needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.Malformed {} => fail Failure { message: "invalid UTF-8 in $path" },
+        e => fail e,
+    }
+    if source.split(needle).len() != 2 { fail Failure { message: "expected exactly one $needle in $path" } }
+    std.sys.write_text(path, source.replace(needle, replacement))?
+}
+
+priv fn stamp(work: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    replace_once("$work/options.blood", "pub const VERSION: str = \"development\"", "pub const VERSION: str = \"$version\"")?
+}
+
+priv fn archive_tool(repo: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let _ = execute(blood(["pkg", "fetch"], ARCHIVE_DIR, repo, ""))?
+    let root = std.sys.Fs.resolve(".")?
+    let input = std.path.join_in(std.path.host_flavor(), root, args[1])
+    let output = std.path.join_in(std.path.host_flavor(), root, args[2])
+    let _ = execute(blood(["run", "--release", "--", args[0].clone(), input, output, args[3].clone(), root], ARCHIVE_DIR, repo, ""))?
+}
+
+priv fn archive(target: str, version: str, repo: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failure } {
+    std.sys.Fs.make_dir_all("dist")?
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("dist")?, "build")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let work = temp.path()
+    copy_source(work)?
+    stamp(work, version)?
+    let _ = execute(release_command(target, work, repo)?)?
+    let extension = if target.starts_with("windows_") { "zip" } else { "tar.gz" }
+    archive_tool(repo, ["pack", "$work/${executable(target)}", "dist/http-server_$target.$extension", target.clone()])?
+}
+
+priv fn short_drain(output: str, repo: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "drain")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let work = temp.path()
+    copy_source(work)?
+    replace_once("$work/transport.blood", "priv const DRAIN_NS: u64 = 300_000_000_000", "priv const DRAIN_NS: u64 = 350_000_000")?
+    let name = if std.os.target() is .Windows { "http-server.exe" } else { "http-server" }
+    let _ = execute(blood(["build", "-o", name.clone()], work, repo, ""))?
+    let _ = std.sys.Fs.copy_file("$work/$name", output)?
+}
+
+priv fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let action = args.get_cloned(0) ?? ""
+    let steps: Vec<str> = ["prepare", "build", "test", "check", "lint", "ci"]
+    if action == "extract" && args.len() == 4 {
+        let _ = triple(args[3])?
+        let repo = official_repo()?
+        return archive_tool(repo, args)?
+    }
+    if action == "archive" && args.len() == 3 {
+        let _ = triple(args[1])?
+        if !valid_version(args[2]) { fail Failure { message: "expected a release version without the v prefix" } }
+    } else if !(action == "short-drain" && args.len() == 2) && !(steps.contains(action) && args.len() == 1) {
+        fail Failure { message: USAGE }
+    }
+    let repo = official_repo()?
+    prepare(repo)?
+    if action == "archive" { return archive(args[1], args[2], repo)? }
+    if action == "short-drain" { return short_drain(args[1], repo)? }
+    for step in ["test", "check", "lint"] {
+        if action == step || action == "ci" { let _ = execute(blood([step.clone()], "", repo, ""))? }
+    }
+    if action == "build" || action == "ci" { let _ = execute(blood(["build", "-o", "http-server"], "", repo, ""))? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.contains("-h") || args.contains("--help") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 0
+    }
+    try {
+        if args.len() == 1 && args[0] == "repo" {
+            std.sys.Stdio.write_out("${official_repo()?}\n")?
+            return 0
+        }
+        dispatch(args)?
+        0
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        },
+    }
+}

@@ -1,0 +1,160 @@
+namespace distribution
+
+@derive(Show)
+priv struct Invalid { message: str }
+
+priv struct Source {
+    target: str
+    root: str
+}
+
+priv struct Member {
+    name: str
+    bytes: Vec<u8>
+}
+
+priv fn file_names(target: str) -> Vec<str> {
+    let executable = if target.starts_with("windows_") { "http-server.exe" } else { "http-server" }
+    let names = [executable, "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/blood/LICENSE",
+                 "licenses/blood/THIRD-PARTY-NOTICES.md", "licenses/blood/UNICODE-LICENSE.txt"]
+    if target.starts_with("linux_") { names.push("licenses/musl.txt") }
+    names
+}
+
+priv fn pack(binary: str, output: str, source: Source)
+    needs { std.sys.Fs } fails { std.sys.IoError, tar.Error, zip.Error, Invalid } {
+    let names = file_names(source.target)
+    let windows = source.target.starts_with("windows_")
+    let archive = zip.Archive.new()
+    let writer = tar.Writer.new()
+    let out: Vec<u8> = []
+    for name in names {
+        let path = "${source.root}/$name"
+        let data = if name == names[0] { std.sys.Fs.read(binary)? } else { std.sys.Fs.read(path)? }
+        if windows {
+            archive.put(name, data, .Deflated)?
+        } else {
+            let header = tar.Header.file(name, data.len())
+            if name == names[0] {
+                if !(std.os.target() is .Windows) && std.sys.Fs.stat(binary)?.mode & 0o111 == 0 {
+                    fail Invalid { message: "$binary is not executable" }
+                }
+                header.mode = 0o755
+            }
+            writer.write_entry(header, data, mut out)?
+        }
+    }
+    if windows {
+        std.sys.Fs.write(output, archive.to_bytes())?
+    } else {
+        tar.Writer.finish(move writer, mut out)?
+        std.sys.Fs.write(output, std.compress.gzip.compress(out))?
+    }
+}
+
+priv fn read_zip(data: [u8], expected: Vec<str>) -> Vec<Member> fails { zip.Error, Invalid } {
+    let archive = zip.Archive.from_bytes(data)?
+    let members: Vec<Member> = []
+    for entry in archive.entries() {
+        let kind = (entry.external_attrs >> 16) & 0o170000
+        if (kind != 0 && kind != 0o100000) || entry.external_attrs & 16 != 0 {
+            fail Invalid { message: "${entry.path} is not a regular file" }
+        }
+        if !expected.contains(entry.path) { fail Invalid { message: "unexpected archive contents: ${entry.path}" } }
+        members.push(Member { name: entry.path.clone(), bytes: archive.bytes(entry.path, zip.Options.default())? })
+    }
+    members
+}
+
+priv fn read_tar(data: [u8], expected: Vec<str>) -> Vec<Member> fails { tar.Error, std.compress.gzip.Error, Invalid } {
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    reader.push(std.compress.gzip.decompress(data, zip.DEFAULT_MAX_INFLATED_BYTES)?)
+    reader.finish()
+    let members: Vec<Member> = []
+    let seen = Set.new<str>()
+    let name = ""
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        match reader.next()? {
+            .Entry(h) => {
+                name = h.path.clone()
+                if !expected.contains(name) || !seen.insert(name.clone()) {
+                    fail Invalid { message: "unexpected archive contents: $name" }
+                }
+                if h.kind != .Regular { fail Invalid { message: "$name is not a regular file" } }
+                if name == expected[0] && h.mode & 0o111 == 0 { fail Invalid { message: "$name is not executable" } }
+            },
+            .Data { at, len } => bytes.push_bytes(reader.buffer()[at..at + len]),
+            .EntryEnd => {
+                members.push(Member { name: name.clone(), bytes: std.bytes.Bytes.into_vec(move bytes) })
+                bytes = std.bytes.Bytes.new()
+            },
+            .NeedMore | .End => break,
+        }
+    }
+    reader.expect_end()?
+    members
+}
+
+priv fn write_executable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o755)?
+    f.write_all(bytes) catch { e => {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    } }
+    std.sys.AtomicFile.commit(move f)?
+}
+
+priv fn extract(archive: str, dest: str, source: Source)
+    needs { std.sys.Fs } fails { std.sys.IoError, tar.Error, zip.Error, std.compress.gzip.Error, Invalid } {
+    let expected = file_names(source.target)
+    let data = std.sys.Fs.read(archive)?
+    let members = if source.target.starts_with("windows_") { read_zip(data, expected)? } else { read_tar(data, expected)? }
+    if members.len() != expected.len() { fail Invalid { message: "unexpected archive contents" } }
+    for item in members {
+        if item.name != expected[0] && item.bytes != std.sys.Fs.read("${source.root}/${item.name}")? {
+            fail Invalid { message: "contents of ${item.name} differ from the source" }
+        }
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), dest) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir(dest)?
+    std.sys.Fs.make_dir_all("$dest/licenses/blood")?
+    for item in members {
+        let path = "$dest/${item.name}"
+        if item.name == expected[0] { write_executable(path, item.bytes)? }
+        else { std.sys.Fs.write(path, item.bytes)? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if (args.len() != 4 && args.len() != 5) || (args[0] != "pack" && args[0] != "extract") {
+        std.sys.Stdio.eprintln("Usage: pack BINARY OUTPUT TARGET [SOURCE] | extract ARCHIVE DEST TARGET [SOURCE]")
+        return 1
+    }
+    let source = Source { root: args.get_cloned(4) ?? ".", target: args[3].clone() }
+    let targets: Vec<str> = ["linux_x86_64", "linux_arm64", "darwin_x86_64", "darwin_arm64", "windows_x86_64", "windows_arm64"]
+    if !targets.contains(args[3]) {
+        std.sys.Stdio.eprintln("Unknown target ${args[3]}")
+        return 1
+    }
+    try {
+        if args[0] == "pack" { pack(args[1], args[2], source)? }
+        else { extract(args[1], args[2], source)? }
+        0
+    } catch {
+        Invalid { message } => {
+            std.sys.Stdio.eprintln("${args[1]}: $message")
+            1
+        },
+        std.sys.IoError { path, kind, .. } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("Invalid archive: ${args[1]}")
+            1
+        },
+    }
+}

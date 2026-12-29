@@ -1,0 +1,149 @@
+namespace fileserver
+
+pub struct AuthResult {
+    pub allowed: bool = false,
+    pub log: str = "",
+}
+
+priv fn policy_trim(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let ch = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(ch.c) { break }
+        start += ch.len
+    }
+    while start < end {
+        let last = s.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, last).c) { break }
+        end = last
+    }
+    s[start..end].clone()
+}
+
+priv fn basic_matches(c: Config, header: str) -> bool {
+    let pair = std.text.split_once(header, " ") ?? return false
+    if std.text.ascii_lower_str(pair.before) != "basic" { return false }
+    let encoded = pair.after.replace("\r", "").replace("\n", "")
+    if encoded.len() % 4 != 0 { return false }
+    let pos = encoded.find("=") ?? encoded.len()
+    if pos < encoded.len() {
+        let pad = encoded[pos..encoded.len()]
+        if pad != "=" && pad != "==" { return false }
+    }
+    let bytes = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? return false
+    let credentials = std.text.from_utf8(bytes) ?? return false
+    let parts = std.text.split_once(credentials, ":") ?? return false
+    let user_ok = std.crypto.ct_eq(parts.before, c.username)
+    let password_ok = std.crypto.ct_eq(parts.after, c.password)
+    user_ok && password_ok
+}
+
+priv fn jwt_bytes(segment: str, name: str) -> Result<Vec<u8>, str> {
+    let text = segment.replace("\r", "").replace("\n", "")
+    let error = "token is malformed: could not base64 decode $name: illegal base64 data at input byte "
+    let pad = text.find("=") ?? text.len()
+    if pad != text.len() { return .Err("$error$pad") }
+    let bytes = std.enc.base64_decode_vec_with(text, .UrlNoPad, .Lenient) catch {
+        std.Malformed { at } => return .Err("$error$at"),
+    }
+    .Ok(bytes)
+}
+
+priv fn jwt_json(segment: str, name: str) -> Result<std.json.Value, str> {
+    let bytes = jwt_bytes(segment, name)?
+    let error = "token is malformed: could not JSON decode $name"
+    let data = std.json.decode_value_bytes(bytes, std.json.MAX_VALUE_DEPTH) ?? return .Err(error)
+    if data is .Object { .. } { return .Ok(data) }
+    .Err(error)
+}
+
+priv fn jwt_verify(jwt: str, key: str) -> Result<std.json.Value, str> {
+    let parts = jwt.split(".")
+    if parts.len() != 3 { return .Err("token is malformed: token contains an invalid number of segments") }
+    let header = jwt_json(parts[0], "header")?
+    let claims = jwt_json(parts[1], "claim")?
+    let .Str(alg) = header.get("alg") ?? std.json.Value.Null else {
+        return .Err("token is unverifiable: signing method (alg) is unspecified")
+    }
+    let signature = jwt_bytes(parts[2], "signature")?
+    if alg != "HS256" {
+        let known: Vec<str> = ["HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA", "none"]
+        if known.contains(alg) {
+            return .Err("token is unverifiable: error while executing keyfunc: unexpected signing method: $alg")
+        }
+        return .Err("token is unverifiable: signing method (alg) is unavailable")
+    }
+    let input = jwt[0..parts[0].len() + 1 + parts[1].len()]
+    if !std.crypto.hmac_sha256_verify(key, input, signature) {
+        return .Err("token signature is invalid: signature is invalid")
+    }
+    .Ok(claims)
+}
+
+priv fn jwt_time(claims: std.json.Value, key: str) -> Result<Option<f64>, str> {
+    let value = claims.get(key) ?? return .Ok(.None)
+    let error = "invalid type for claim: $key is invalid"
+    let .Number(number) = value else { return .Err(error) }
+    let t = std.num.parse_f64(number.text) ?? return .Err(error)
+    if !t.is_finite() || t >= 9223372036854775808.0 || t < -9223372036854775808.0 { return .Err(error) }
+    .Ok(.Some(t.floor()))
+}
+
+priv fn jwt_warning(path: str, reason: str) -> AuthResult {
+    let quoted = std.text.fmt_quoted(path)
+    AuthResult { log: "[WARNING] >>> error parsing token for URL $quoted: $reason\n" }
+}
+
+priv fn jwt_validation_error(path: str, reason: str) -> AuthResult {
+    AuthResult { log: "[WARNING] >>> JWT token validation failed: $reason for url: $path\n" }
+}
+
+priv fn jwt_validate(claims: std.json.Value, path: str, now: f64, timed: bool) -> AuthResult {
+    let errors: Vec<str> = []
+    let exp = jwt_time(claims, "exp")
+    match exp {
+        .Err(reason) => errors.push(reason.clone()),
+        .Ok(.Some(t)) if now >= t => errors.push("token is expired"),
+        .Ok(_) => (),
+    }
+    match jwt_time(claims, "nbf") {
+        .Err(reason) => errors.push(reason.clone()),
+        .Ok(.Some(t)) if now < t => errors.push("token is not valid yet"),
+        .Ok(_) => (),
+    }
+    if !errors.is_empty() {
+        let reason = std.text.join(errors, ", ")
+        return jwt_warning(path, "token has invalid claims: $reason")
+    }
+    if timed {
+        if exp is .Ok(.None) { return jwt_validation_error(path, "missing 'exp' claim") }
+        match jwt_time(claims, "iat") {
+            .Err(reason) => return AuthResult { log: "[WARNING] >>> JWT token validation failed: invalid 'iat' claim value for url: $path: $reason\n" },
+            .Ok(.None) => return jwt_validation_error(path, "missing 'iat' claim"),
+            .Ok(.Some(t)) if now < t => return jwt_validation_error(path, "token issued in the future"),
+            .Ok(.Some(_)) => (),
+        }
+    }
+    let user = claims.get("sub") ?? std.json.Value.Null
+    if user is .Null { return AuthResult { allowed: true } }
+    let quoted = std.text.fmt_quoted(path)
+    let log = "JWT auth passed for url $quoted: user: $user"
+    let issuer = claims.get("iss") ?? std.json.Value.Null
+    if !(issuer is .Null) { log.push(" (issuer: $issuer)") }
+    log.push("\n")
+    AuthResult { allowed: true, log }
+}
+
+pub fn authenticate(c: Config, header: str, token: str, now: i64, path: str) -> AuthResult {
+    if !c.username.is_empty() && !c.password.is_empty() && !basic_matches(c, header) { return AuthResult {} }
+    if c.jwt_key.is_empty() { return AuthResult { allowed: true } }
+    let jwt = if header.starts_with("Bearer ") { policy_trim(header[7..header.len()]) } else { policy_trim(header) }
+    if jwt.is_empty() { jwt = policy_trim(token) }
+    if jwt.is_empty() { return AuthResult {} }
+    let log_path = path.replace("\r", "%0D").replace("\n", "%0A")
+    match jwt_verify(jwt, c.jwt_key) {
+        .Ok(claims) => jwt_validate(claims, log_path, now.to_f64(), c.ensure_unexpired_jwt),
+        .Err(reason) => jwt_warning(log_path, reason),
+    }
+}

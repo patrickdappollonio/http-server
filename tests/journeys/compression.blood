@@ -1,0 +1,68 @@
+namespace journeys
+
+priv fn wait_for_file(pid: u32, path: str, open: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + (if open { NETWORK } else { 150_000_000 })
+    let directory = "/proc/$pid/fd"
+    loop {
+        let found = for entry in std.sys.Fs.list(directory)? {
+            let target = std.sys.Fs.read_link("$directory/${entry.name}") ?? continue
+            if target == path { break true }
+        } else { false }
+        if found == open { return }
+        let _ = remaining(deadline, "waiting for compression file open=$open")?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn compressing(port: u16, pid: u32, path: str) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Linux } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /zero.txt HTTP/1.1\r\nHost: fixture.test\r\n$GZIP\r\n")?
+    wait_for_file(pid, path, true)?
+    move fd
+}
+
+priv fn compression(binary: str, root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, Linux, std.os.Libc } fails { std.sys.IoError } {
+    let path = "$root/site/zero.txt"
+    resize(path, 128 * 1024 * 1024)?
+    let log = server(binary, root, ["-d", "site", "--gzip"], .Normal) { mut child, port =>
+        let pid = child.pid()
+        {
+            let fd = compressing(port, pid, path)?
+            defer std.sys.Net.close_quiet(move fd)
+            expect(std.bytes.eq(request(port, "GET", "/_/health", "")?.body, "OK"), "health during compression")?
+            next_request(port, "during compression")?
+            let buffer: [u8; 1] = [0]
+            match try Linux.peek(fd.borrow().raw_fd(), mut buffer, MSG_PEEK | MSG_DONTWAIT) {
+                .Err(err) => expect(err.code == std.os.EAGAIN, "peek during compression failed with ${err.code}")?,
+                .Ok(_) => fail std.sys.io(.Invalid, "short responses waited for compression to finish"),
+            }
+            let reply = receive(fd)?
+            let tag = header(reply.headers, "etag") ?? ""
+            expect(!tag.is_empty() && header(reply.headers, "content-encoding") == .Some("gzip") && !reply.body.is_empty(),
+                "missing ETag or compressed response")?
+        }
+        {
+            let fd = compressing(port, pid, path)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "GET /small.txt HTTP/1.1\r\nHost: fixture.test\r\n\r\n")?
+            next_request(port, "with a pipelined request")?
+            let _ = Linux.linger(fd.borrow().raw_fd(), std.os.SOL_SOCKET, SO_LINGER, Linger { enabled: 1, seconds: 0 }, 8) ?? fail std.sys.io(.Invalid, "SO_LINGER")
+        }
+        wait_for_file(pid, path, false)?
+        {
+            let fd = compressing(port, pid, path)?
+            defer std.sys.Net.close_quiet(move fd)
+            next_request(port, "before an incomplete read")?
+            resize(path, 0)?
+            let reply = receive(fd)?
+            expect(reply.status == 500 && std.bytes.find(reply.body, 0, reply.body.len(), root) == reply.body.len(),
+                "expected HTTP 500 without site path after truncation")?
+        }
+        next_request(port, "after an incomplete read")?
+    }?
+    expect(log.contains("prepare response: HTTP 500"), log)?
+    matches(std.text.lower(log), "pending transfer: .*reset.* after 0 bytes")?
+}

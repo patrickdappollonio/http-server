@@ -1,0 +1,103 @@
+namespace parity
+
+priv fn lines(mut out: str, prefix: str, text: Vec<str>, start: u64, end: u64, mut budget: u64) {
+    for i in start..end {
+        if budget == 0 { break }
+        let line = text[i]
+        let limit = line.floor_char_boundary(std.num.min(line.len(), 219))
+        out.push("    $prefix${line[0..limit]}\n")
+        budget -= 1
+    }
+}
+
+priv fn show_diff(mut out: str, before: Vec<u8>, after: Vec<u8>) {
+    let old = std.text.from_utf8_lossy(before).lines()
+    let new = std.text.from_utf8_lossy(after).lines()
+    let first: u64 = 0
+    while first < old.len() && first < new.len() && old[first] == new[first] { first += 1 }
+    let left = old.len()
+    let right = new.len()
+    while left > first && right > first && old[left - 1] == new[right - 1] {
+        left -= 1
+        right -= 1
+    }
+    let start = first - std.num.min(first, 3)
+    let tail = std.num.min(old.len() - left, 3)
+    let budget: u64 = 21
+    out.push("    --- reference\n    +++ candidate\n    @@ -${start + 1},${left + tail - start} +${start + 1},${right + tail - start} @@\n")
+    lines(mut out, " ", old, start, first, mut budget)
+    lines(mut out, "-", old, first, left, mut budget)
+    lines(mut out, "+", new, first, right, mut budget)
+    lines(mut out, " ", old, left, left + tail, mut budget)
+}
+
+priv fn field_names(a: std.json.Value, b: std.json.Value) -> Vec<str> {
+    let names = Vec.new<str>()
+    for obj in [a.clone(), b.clone()] {
+        if obj is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                if !names.contains(keys[i]) { names.push(keys[i].clone()) }
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn describe(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(v) { v.encode() } else { "<missing>" }
+}
+
+priv fn difference(name: str, expected: Results, actual: Results, old: std.json.Value, new: std.json.Value, corrected: bool) -> str {
+    let out = "$name\n"
+    for key in field_names(old, new) {
+        let a = old.get(key) ?? .Null
+        let b = new.get(key) ?? .Null
+        if same(a, b) && old.get_view(key).is_some() == new.get_view(key).is_some() { continue }
+        if key == "headers" && a.is_object() && b.is_object() {
+            for field in field_names(a, b) {
+                if a.get_view(field) != b.get_view(field) {
+                    out.push("  $field: expected ${describe(a, field)}, got ${describe(b, field)}\n")
+                }
+            }
+            continue
+        }
+        out.push("  $key: expected ${describe(old, key)}, got ${describe(new, key)}\n")
+        if !corrected {
+            let .Some(left) = expected.raw.get_view("$name/$key") else { continue }
+            let .Some(right) = actual.raw.get_view("$name/$key") else { continue }
+            if left.len() > 640 || right.len() > 640 { show_diff(mut out, left, right) }
+        }
+    }
+    out
+}
+
+priv fn compare(expected: Results, actual: Results, corrections: Map<str, std.json.Value>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let names = expected.data.keys()
+    for name in actual.data.keys_view() {
+        if !expected.data.contains(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    let failed: u64 = 0
+    for name in names {
+        let .Some(old) = expected.data.get_view(name) else {
+            std.sys.Stdio.write_out("$name: no expectation\n")?
+            failed += 1
+            continue
+        }
+        let .Some(new) = actual.data.get_view(name) else {
+            std.sys.Stdio.write_out("$name: no observation\n")?
+            failed += 1
+            continue
+        }
+        let corrected = corrections.contains(name)
+        if !same(old, new) {
+            std.sys.Stdio.write_out(difference(name, expected, actual, old, new, corrected))?
+            failed += 1
+        } else if corrected {
+            std.sys.Stdio.write_out("$name: matched intentional correction\n")?
+        }
+    }
+    std.sys.Stdio.write_out("${names.len()} checks, $failed mismatches\n")?
+    if failed > 0 { 1 } else { 0 }
+}

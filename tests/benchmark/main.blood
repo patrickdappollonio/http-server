@@ -1,0 +1,728 @@
+namespace benchmark
+
+priv struct Failure { message: str }
+
+priv fn median(sorted: [f64]) -> f64 {
+    (sorted[(sorted.len - 1) / 2] + sorted[sorted.len / 2]) / 2.0
+}
+
+priv fn p95(sorted: [f64]) -> f64 {
+    sorted[sorted.len - 1 - sorted.len / 20]
+}
+
+priv fn check_body(expected: [u8], got: [u8]) fails { Failure } {
+    if !std.bytes.eq(expected, got) {
+        fail Failure { message: "body mismatch (expected ${expected.len} bytes, got ${got.len} bytes)" }
+    }
+}
+
+test "median and nearest-rank p95 for even and odd sample counts" {
+    let values: Vec<f64> = []
+    for i in 1..=20 { values.push(i.to_f64()) }
+    assert median(values) == 10.5
+    assert p95(values) == 19.0
+    values.push(21.0)
+    assert median(values) == 11.0
+    assert p95(values) == 20.0
+}
+
+test "a one-byte difference fails even with matching length" {
+    assert (try check_body("abc", "abd")) is .Err(_)
+}
+
+priv struct Options {
+    samples: u64 = 6,
+    clients: u64 = 1,
+    server_metrics: bool = false,
+    listings_only: bool = false,
+    mixed: bool = false,
+    warmup: u64 = 8,
+    requests: Option<u64> = .None,
+    scratch: Option<str> = .None,
+    paths: Vec<str> = [],
+}
+
+priv const HELP: str = "Usage: benchmark CANDIDATE REFERENCE [--samples N] [--warmup N] [--requests N] [--scratch DIR] [--clients N] [--server-metrics] [--listings-only] [--mixed]\nCompare two http-server executables over loopback. Defaults are 6 samples per server and 8 warmup requests per workload. Each workload starts a fresh server per sample by default. Use --mixed to share one process across workloads per sample. Use --listings-only to compare 64 and 512 entries without static downloads. Use --requests to override timed counts and --scratch to choose a temporary fixture parent. Use --clients for 1 to 16 persistent connections and --server-metrics for Linux server CPU and peak RSS.\n"
+
+priv fn options(args: Vec<str>) -> Options fails { Failure } {
+    let opts = Options {}
+    let i: u64 = 0
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional || !arg.starts_with("-") {
+            opts.paths.push(arg.clone())
+            continue
+        }
+        if arg == "--" { positional = true; continue }
+        if arg == "--server-metrics" { opts.server_metrics = true; continue }
+        if arg == "--listings-only" { opts.listings_only = true; continue }
+        if arg == "--mixed" { opts.mixed = true; continue }
+        let pos = arg.find("=") ?? arg.len()
+        let key = arg[0..pos]
+        let value = if pos < arg.len() { arg[pos + 1..arg.len()].clone() } else {
+            if i == args.len() { fail Failure { message: "missing value for $key" } }
+            i += 1
+            args[i - 1].clone()
+        }
+        if key == "--scratch" { opts.scratch = .Some(value); continue }
+        let n = std.num.parse_u64(value) ?? fail Failure { message: "expected a positive integer for $key" }
+        match key {
+            "--samples" => opts.samples = n,
+            "--clients" => opts.clients = n,
+            "--warmup" => opts.warmup = n,
+            "--requests" => opts.requests = .Some(n),
+            _ => fail Failure { message: "unknown option $key" },
+        }
+    }
+    if opts.paths.len() != 2 { fail Failure { message: "expected candidate and reference paths" } }
+    if opts.samples < 2 || opts.warmup < 1 || (opts.requests ?? 1) < 1 {
+        fail Failure { message: "use at least two samples, one warmup request and one timed request" }
+    }
+    if opts.clients < 1 || opts.clients > 16 || opts.clients > (opts.requests ?? opts.clients) {
+        fail Failure { message: "use 1 to 16 clients and at least one timed request per client" }
+    }
+    opts
+}
+
+priv struct Workload {
+    name: str,
+    target: str,
+    media: str = "application/octet-stream",
+    body: Vec<u8>,
+    requests: u64,
+}
+
+priv fn listing_job(site: str, mixed: bool, count: Option<u64>) -> Workload
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = if mixed { "mixed" } else { "listing" }
+    let entries: u64 = if mixed { 512 } else { 64 }
+    let name = if mixed { "directory-512" } else { "directory-json" }
+    let requests = count ?? (if mixed { 100 } else { 600 })
+    std.sys.Fs.make_dir_all("$site/$directory")?
+    let entry = "benchmark entry\n"
+    let json = "{\"current_path\":\"/$directory/\",\"parent_path\":\"/\",\"files\":["
+    let suffixes = ["notes.txt", "annual report.csv", "資料.md", "photo-archive-2020.jpg"]
+    for i in 0..entries {
+        let filename = if !mixed {
+            if i < 10 { "entry-0$i.txt" } else { "entry-$i.txt" }
+        } else {
+            "${1000 + i}-${suffixes[i % suffixes.len()]}"
+        }
+        let offset = if !mixed { 0 } else { i.to_i64() * 86_401_000_000_000 }
+        let stamp = std.time.Timestamp { ns: 1_577_934_245_000_000_000 + offset }
+        let timestamp = std.time.format_rfc3339(stamp)
+        let path = "$site/$directory/$filename"
+        std.sys.write_text(path, entry)?
+        std.sys.Fs.set_times(path, .At(stamp), .At(stamp))?
+        if i > 0 { json.push(",") }
+        json.push("{\"name\":\"$filename\",\"size\":${entry.len()},\"is_directory\":false,\"mod_time\":\"$timestamp\",\"path\":\"/$directory/$filename\"}")
+    }
+    json.push("]}\n")
+    Workload { name, target: "/$directory/?output=json", media: "application/json", body: std.bytes.of_str(json), requests }
+}
+
+priv fn workloads(root: str, opts: Options) -> Vec<Workload> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = "$root/site"
+    let count = opts.requests
+    let listing = listing_job(site, false, count)?
+    if opts.listings_only {
+        return [move listing, listing_job(site, true, count)?]
+    }
+    let large = Vec.with_capacity<u8>(8 * 1024 * 1024)
+    for i in 0..1024 { large.push((i % 256).to_u8()) }
+    let small = large.clone()
+    for _ in 1..8192 { large.push_bytes(small) }
+    std.sys.Fs.write("$site/small.bin", small)?
+    std.sys.Fs.write("$site/large.bin", large)?
+
+    [
+        Workload { name: "static-small", target: "/small.bin", body: move small, requests: count ?? 2000 },
+        Workload { name: "static-large", target: "/large.bin", body: move large, requests: count ?? 32 },
+        move listing,
+    ]
+}
+
+priv shareable extern service CpuClock {
+    @target(os: "linux")
+    fn clock_getcpuclockid(pid: i32, mut clock: i32) -> i32 = "clock_getcpuclockid"
+    @target(os: "windows")
+    fn process_times(handle: i64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    @target(os: "linux", os: "macos")
+    fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime"
+}
+
+priv fn cpu_time() -> u64 needs { CpuClock } fails { Failure } {
+    if std.os.target() is .Windows {
+        let created: u64 = 0
+        let exited: u64 = 0
+        let kernel: u64 = 0
+        let user: u64 = 0
+        let current_process: i64 = -1
+        if CpuClock.process_times(current_process, mut created, mut exited, mut kernel, mut user) == 0 {
+            fail Failure { message: "cannot read process CPU time" }
+        }
+        return (kernel + user) * 100
+    }
+    let clock: i32 = if std.os.target() is .Linux { 2 } else { 12 }
+    read_clock(clock)?
+}
+
+priv fn read_clock(clock: i32) -> u64 needs { CpuClock } fails { Failure } {
+    if std.os.target() is .Windows {
+        fail Failure { message: "--server-metrics requires Linux" }
+    }
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    if CpuClock.clock_gettime(clock, mut ts) != 0 {
+        fail Failure { message: "cannot read process CPU time" }
+    }
+    ts.sec.to_u64() * 1_000_000_000 + ts.nsec.to_u64()
+}
+
+priv fn receive(group: ClientGroup, fd: std.os.Fd, mut poller: std.sys.Poller, mut buffer: std.bytes.Bytes, limit: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { Failure, std.sys.IoError } {
+    group.check_active()?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(6_000_000_000))? == 0 {
+        fail Failure { message: "response timed out" }
+    }
+    if std.sys.Net.recv_upto(fd, mut buffer, limit)? == 0 {
+        fail Failure { message: "connection closed before response completed" }
+    }
+}
+
+priv fn header(headers: str, name: str) -> Option<str> {
+    let values: Vec<str> = []
+    for line in headers.lines() {
+        let colon = line.find(":") ?? continue
+        if std.text.lower(line[0..colon]) == name { values.push(line[colon + 1..line.len()].trim()) }
+    }
+    if values.is_empty() { .None } else { .Some(std.text.join(values, ", ")) }
+}
+
+priv fn request(group: ClientGroup, fd: std.os.Fd, mut poller: std.sys.Poller, work: Workload, mut rx: std.bytes.Bytes) -> f64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    group.check_active()?
+    rx.clear()
+    let start = std.sys.Clock.now()
+    std.sys.Net.send(fd, "GET ${work.target} HTTP/1.1\r\nHost: fixture.test\r\nAccept-Encoding: identity\r\n\r\n")?
+    while std.bytes.find(rx, 0, rx.len(), "\r\n\r\n") == rx.len() {
+        if rx.len() >= http.MAX_REPLY_HEAD { fail Failure { message: "response headers too large" } }
+        receive(group, fd, mut poller, mut rx, 8192)?
+    }
+    let head = http.parse_reply_head(rx, false) ?? fail Failure { message: "invalid HTTP response" }
+    if head.status != 200 { fail Failure { message: "expected HTTP 200, got HTTP ${head.status}" } }
+    let connection = std.text.lower(header(head.headers, "connection") ?? "")
+    if head.minor != 1 || connection.contains("close") || head.framing is .UntilClose {
+        fail Failure { message: "server did not provide persistent HTTP/1.1" }
+    }
+    let at = head.body_start
+    let limit = work.body.len() + 1
+    let decoded = std.bytes.Bytes.new()
+    if head.framing is .Sized(len) {
+        let end = at + std.num.min(limit, len)
+        if rx.len() > end { fail Failure { message: "extra data after response body" } }
+        while rx.len() < end { receive(group, fd, mut poller, mut rx, end - rx.len())? }
+    } else if head.framing is .Chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let offset = at
+        loop {
+            let used = decoder.feed_bounded(rx.view_of()[offset..rx.len()], mut decoded, limit) ?? fail Failure { message: "invalid or oversized chunked response" }
+            offset += used
+            if decoder.is_done() {
+                if offset != rx.len() { fail Failure { message: "extra data after chunked response" } }
+                break
+            }
+            receive(group, fd, mut poller, mut rx, 65536)?
+        }
+    }
+    let latency = (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
+    let media = header(head.headers, "content-type") ?? "(missing)"
+    if media != work.media { fail Failure { message: "expected Content-Type ${work.media}, got $media" } }
+    let encoding = header(head.headers, "content-encoding") ?? "identity"
+    if encoding != "identity" { fail Failure { message: "expected identity encoding, got $encoding" } }
+    if head.framing is .Chunked { check_body(work.body, decoded)? }
+    else { check_body(work.body, rx.view_of()[at..rx.len()])? }
+    latency
+}
+
+priv struct Results {
+    rates: Vec<f64> = [],
+    cpu: Vec<f64> = [],
+    server_cpu: Vec<f64> = [],
+    latency: Vec<f64> = [],
+}
+
+priv fn peak_rss(status: str) -> u64 fails { Failure } {
+    for line in status.lines() {
+        if line.starts_with("VmHWM:") && line.ends_with(" kB") {
+            return std.num.parse_u64(line[6..line.len() - 3].trim()) ?? fail Failure { message: "invalid VmHWM" }
+        }
+    }
+    fail Failure { message: "missing VmHWM in server status" }
+}
+
+priv fn server_clock(enabled: bool, pid: u64) -> Option<i32> needs { CpuClock } fails { Failure } {
+    if !enabled { return .None }
+    if std.os.target() is .Linux {
+        let clock: i32 = 0
+        if CpuClock.clock_getcpuclockid(pid.to_i32(), mut clock) == 0 { return .Some(clock) }
+        fail Failure { message: "cannot access server process CPU clock" }
+    }
+    fail Failure { message: "--server-metrics requires Linux" }
+}
+
+priv fn request_count(total: u64, clients: u64, index: u64) -> u64 {
+    total / clients + (if index < total % clients { 1 } else { 0 })
+}
+
+priv struct Timing {
+    start: u64, end: u64,
+    cpu_start: u64, cpu_end: u64,
+    server_start: u64, server_end: u64,
+    latency: Vec<f64>,
+}
+
+priv enum ClientError { Cause(str), Cancelled }
+
+priv struct ClientGroup {
+    gate: std.sync.Latch,
+    done: std.sync.Latch,
+    cancelled: Atomic<bool>,
+}
+
+priv fn ClientGroup.new(count: u64) -> ClientGroup {
+    ClientGroup {
+        gate: std.sync.Latch.new(count),
+        done: std.sync.Latch.new(count),
+        cancelled: Atomic.new<bool>(false),
+    }
+}
+
+priv fn ClientGroup.abort(group: ClientGroup, move message: str) -> ClientError {
+    if group.cancelled.swap(true, .Relaxed) { return .Cancelled }
+    group.gate.count_down_by(std.u64.MAX)
+    group.done.count_down_by(std.u64.MAX)
+    .Cause(message)
+}
+
+priv fn ClientGroup.check_active(group: ClientGroup) fails { Failure } {
+    if group.cancelled.load(.Relaxed) { fail Failure { message: "client cancelled" } }
+}
+
+priv fn run_client(port: u16, work: Workload, opts: Options, clock: Option<i32>, group: ClientGroup, index: u64) -> Timing
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock } fails { Failure, std.sys.IoError } {
+    group.check_active()?
+    let fd = std.sys.Net.connect(.localhost(port), .Some(std.os.Timespec { sec: 6, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let rx = std.bytes.Bytes.with_capacity(work.body.len() + 8192)
+    for _ in 0..opts.warmup {
+        let _ = request(group, fd, mut poller, work, mut rx)?
+    }
+    let n = request_count(work.requests, opts.clients, index)
+    let latency: Vec<f64> = []
+    group.gate.count_down()
+    if !group.gate.wait_timeout(std.time.seconds(30)) { fail Failure { message: "client warmup timed out" } }
+    let server_start = if clock is .Some(id) { read_clock(id)? } else { 0 }
+    let cpu_start = cpu_time()?
+    let start = std.sys.Clock.now()
+    for _ in 0..n {
+        latency.push(request(group, fd, mut poller, work, mut rx)?)
+    }
+    let end = std.sys.Clock.now()
+    let cpu_end = cpu_time()?
+    let server_end = if clock is .Some(id) { read_clock(id)? } else { 0 }
+    group.done.count_down()
+    group.done.wait()
+    Timing { start, end, cpu_start, cpu_end, server_start, server_end, latency: move latency }
+}
+
+priv fn measure(port: u16, work: Workload, opts: Options, clock: Option<i32>, mut results: Results)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let group = ClientGroup.new(opts.clients)
+    let timings: Vec<Timing> = []
+    if opts.clients == 1 {
+        timings.push(run_client(port, work, opts, clock, group, 0)?)
+    } else {
+        let error = ""
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Timing, ClientError>>()
+            for i in 0..opts.clients {
+                tasks.push_linear(fork {
+                    run_client(port, work, opts, clock, group, i) catch {
+                        std.sys.IoError { kind, .. } => fail group.abort(kind.message()),
+                        Failure { message } => fail group.abort(message),
+                    }
+                })
+            }
+            tasks.drain_with { move task =>
+                match task.join() {
+                    .Ok(t) => timings.push(move t),
+                    .Err(.Cause(message)) => error = message,
+                    .Err(.Cancelled) => (),
+                }
+            }
+        }
+        if !error.is_empty() { fail Failure { message: error } }
+    }
+    record_sample(move timings, work.requests, clock.is_some(), mut results)?
+}
+
+priv fn record_sample(move timings: Vec<Timing>, requests: u64, server_metrics: bool, mut results: Results) fails { Failure } {
+    let previous = results.latency.len()
+    let t = timings.pop() ?? fail Failure { message: "no client results" }
+    for b in timings {
+        t.start = std.num.min(t.start, b.start)
+        t.end = std.num.max(t.end, b.end)
+        t.cpu_start = std.num.min(t.cpu_start, b.cpu_start)
+        t.cpu_end = std.num.max(t.cpu_end, b.cpu_end)
+        t.server_start = std.num.min(t.server_start, b.server_start)
+        t.server_end = std.num.max(t.server_end, b.server_end)
+        results.latency.append_copy(b.latency)
+    }
+    let elapsed = (t.end - t.start).to_f64()
+    results.rates.push(requests.to_f64() * 1_000_000_000.0 / elapsed)
+    results.cpu.push((t.cpu_end - t.cpu_start).to_f64() / elapsed)
+    if server_metrics {
+        results.server_cpu.push((t.server_end - t.server_start).to_f64() / requests.to_f64() / 1000.0)
+    }
+    results.latency.append_copy(t.latency)
+    if results.latency.len() - previous != requests { fail Failure { message: "incomplete request count" } }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn ready(mut child: std.sys.IoChild, port: u16)
+    needs { std.sys.Net, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 6_000_000_000 {
+        if child.try_wait()? is .Some(status) {
+            fail Failure { message: "server did not listen on the requested port (exit $status)" }
+        }
+        if (try std.sys.Net.connect(.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 }))) is .Ok(fd) {
+            std.sys.Net.close(move fd)?
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    fail Failure { message: "server did not listen within six seconds" }
+}
+
+priv fn stop(mut child: std.sys.IoChild) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    if child.try_wait()? is .Some(status) { fail Failure { message: "server exited during the sample ($status)" } }
+    std.sys.Process.kill(child.pid().to_u64(), 15) catch {
+        std.os.Errno { code } => fail Failure { message: "cannot terminate server (errno $code)" },
+    }
+    if child.wait_within(8_000_000_000)?.is_none() { fail Failure { message: "server did not exit after SIGTERM" } }
+}
+
+priv struct Server {
+    label: str,
+    path: str,
+    results: Vec<Results> = [],
+    peak_kib: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Run { server: u64, start: u64, end: u64 }
+
+priv fn schedule(jobs: Vec<Workload>, opts: Options, index: u64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let width = if opts.mixed { jobs.len() } else { 1 }
+    let start: u64 = 0
+    while start < jobs.len() {
+        for turn in 0..2 {
+            runs.push(Run { server: (index + turn) % 2, start, end: start + width })
+        }
+        start += width
+    }
+    runs
+}
+
+priv fn workload_error(work: Workload, error: str) -> str {
+    "${work.name} (${work.target}) — $error"
+}
+
+priv fn sample(mut server: Server, run: Run, root: str, jobs: Vec<Workload>, opts: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let port = free_port()?
+    let cmd = std.sys.command(server.path)
+    cmd.args = ["-d", "site", "-p", "$port"]
+    cmd.cwd = root.clone()
+    let path = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
+    cmd.env = .Some(["PATH=$path", "TZ=UTC", "LC_ALL=C", "XDG_CACHE_HOME=$root/cache"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    defer child.abort()
+    let result = try {
+        ready(mut child, port)?
+        let pid = child.pid()
+        let clock = server_clock(opts.server_metrics, pid.to_u64())?
+        for i in run.start..run.end {
+            if server.results.len() == i { server.results.push(Results {}) }
+            let work = jobs[i]
+            let error = try {
+                measure(port, work, opts, clock, mut server.results[i])?
+                ""
+            } catch {
+                Failure { message } => message,
+                std.sys.IoError { kind, .. } => kind.message(),
+            }
+            if !error.is_empty() {
+                if opts.mixed { error = workload_error(work, error) }
+                fail Failure { message: error }
+            }
+        }
+        if opts.server_metrics {
+            let status = std.sys.Fs.read_text("/proc/$pid/status") ?? fail Failure { message: "cannot read /proc/$pid/status" }
+            server.peak_kib = std.num.max(server.peak_kib, peak_rss(status)?)
+        }
+        ""
+    } catch {
+        Failure { message } => message,
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if result.is_empty() || child.try_wait()?.is_none() { stop(mut child)? }
+    if !result.is_empty() { fail Failure { message: result } }
+}
+
+priv fn sort(mut values: Vec<f64>) {
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+priv fn fixed(x: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, places)
+}
+
+priv fn report(mut servers: Vec<Server>, jobs: Vec<Workload>, opts: Options) -> str {
+    for server in mut servers {
+        for results in mut server.results {
+            sort(mut results.rates)
+            sort(mut results.cpu)
+            sort(mut results.server_cpu)
+            sort(mut results.latency)
+        }
+    }
+    let out = ""
+    for server in servers { out.push("${server.label} = ${server.path}\n") }
+    let mode = if opts.mixed { "mixed" } else { "isolated" }
+    out.push("Mode = $mode\n")
+    if opts.server_metrics {
+        for server in servers { out.push("${server.label} peak RSS across server processes = ${server.peak_kib} KiB\n") }
+    }
+    if opts.clients > 1 { out.push("${opts.clients} clients, warmup count per client\n") }
+    out.push("${opts.samples} samples per server, ${opts.warmup} warmup requests per workload and sample\n")
+    let counts: Vec<str> = []
+    for work in jobs { counts.push("${work.name} ${work.requests}") }
+    out.push("Timed requests per sample = ")
+    out.push(std.text.join(counts, ", "))
+    out.push("\nWorkload         Server         Bytes      req/s         req/s range     MiB/s    p50 ms    p95 ms  Client CPU")
+    if opts.server_metrics { out.push("  Server CPU us/req") }
+    out.push("\n")
+    for i in 0..jobs.len() {
+        let work = jobs[i]
+        for server in servers {
+            let bytes = work.body.len()
+            let results = server.results[i]
+            let rate = median(results.rates)
+            std.text.push_pad_end(mut out, work.name, 17, std.text.Char(' '))
+            std.text.push_pad_end(mut out, server.label, 11, std.text.Char(' '))
+            std.text.push_pad_start(mut out, "$bytes", 9, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(rate, 1), 11, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(results.rates[0], 1), 9, std.text.Char(' '))
+            out.push("–")
+            std.text.push_pad_end(mut out, fixed(results.rates[opts.samples - 1], 1), 10, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(rate * bytes.to_f64() / 1048576.0, 1), 10, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(median(results.latency), 3), 10, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(p95(results.latency), 3), 10, std.text.Char(' '))
+            std.text.push_pad_start(mut out, fixed(median(results.cpu) * 100.0, 0), 10, std.text.Char(' '))
+            out.push("%")
+            if opts.server_metrics { std.text.push_pad_start(mut out, fixed(median(results.server_cpu), 3), 19, std.text.Char(' ')) }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn benchmark(opts: Options) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let servers: Vec<Server> = [
+        Server { label: "reference", path: std.sys.Fs.resolve(opts.paths[1])? },
+        Server { label: "candidate", path: std.sys.Fs.resolve(opts.paths[0])? },
+    ]
+    let prefix = "http-server-benchmark-"
+    let dir = match opts.scratch {
+        .Some(path) => std.r#test.TempDir.new_in(std.sys.Fs.resolve(path)?, prefix)?,
+        .None => std.r#test.TempDir.with_prefix(prefix)?,
+    }
+    let output = try compare(mut servers, dir.path(), opts)
+    dir.close()?
+    output?
+}
+
+priv fn compare(mut servers: Vec<Server>, root: str, opts: Options) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, CpuClock, std.tasks.Tasks } fails { Failure } {
+    let jobs = workloads(root, opts) catch {
+        std.sys.IoError { kind, path, .. } => fail Failure { message: "$path ${kind.message()}" },
+    }
+    for index in 0..opts.samples {
+        for run in schedule(jobs, opts, index) {
+            let i = run.server
+            let error = try {
+                sample(mut servers[i], run, root, jobs, opts)?
+                ""
+            } catch {
+                Failure { message } => message,
+                std.sys.IoError { kind, path, .. } => "$path ${kind.message()}",
+            }
+            if !error.is_empty() {
+                if !opts.mixed { error = workload_error(jobs[run.start], error) }
+                fail Failure { message: "${servers[i].label} sample ${index + 1} (${servers[i].path}) — $error" }
+            }
+        }
+    }
+    report(mut servers, jobs, opts)
+}
+
+priv fn help_requested(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
+}
+
+test "help flags after the delimiter are executable paths" {
+    for flag in ["-h", "--help"] {
+        assert help_requested([flag.clone()])
+        let args: Vec<str> = ["--", flag.clone(), "reference"]
+        assert !help_requested(args)
+        assert options(args)?.paths == [flag.clone(), "reference"]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, CpuClock, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if help_requested(args) {
+            std.sys.Stdio.write_out(HELP) ?? return 1
+            return 0
+        }
+        let opts = options(args) catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("$HELP$message")
+                return 2
+            },
+        }
+        let output = benchmark(opts) catch {
+            Failure { message } => { std.sys.Stdio.eprintln("Benchmark failed — $message"); return 1 },
+            std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("Benchmark failed — $path ${kind.message()}"); return 1 },
+        }
+        std.sys.Stdio.write_out(output) ?? return 1
+        0
+    }
+}
+
+test "clients share the timed budget without idle connections" {
+    assert options(["a", "b"])?.clients == 1
+    assert !options(["a", "b"])?.server_metrics
+    let opts = options(["a", "b", "--clients=16", "--server-metrics"])?
+    assert opts.clients == 16 && opts.server_metrics
+    for value in ["0", "17"] {
+        assert (try options(["a", "b", "--clients", value.clone()])) is .Err(_)
+    }
+    assert (try options(["a", "b", "--requests=2", "--clients=3"])) is .Err(_)
+    assert request_count(17, 8, 0) == 3
+    for i in 1..8 { assert request_count(17, 8, i) == 2 }
+}
+
+test "peak RSS accepts only a Linux resident high water mark in KiB" {
+    assert peak_rss("VmPeak:\t200 kB\nVmHWM:\t 123 kB\nVmRSS:\t90 kB\n")? == 123
+    for invalid in ["VmRSS: 30 kB", "VmHWM: 123 MB", "VmHWM: -1 kB"] {
+        assert (try peak_rss(invalid)) is .Err(_)
+    }
+}
+
+test "sample spans overlapping clients once and records every latency" {
+    let early = Timing { start: 100, end: 800, cpu_start: 20, cpu_end: 600, server_start: 40, server_end: 700, latency: [0.1, 0.2] }
+    let late = Timing { start: 400, end: 1100, cpu_start: 200, cpu_end: 1520, server_start: 120, server_end: 6040, latency: [0.3] }
+    let results = Results {}
+    record_sample([early, late], 3, true, mut results)?
+    assert results.rates == [3_000_000.0]
+    assert results.cpu == [1.5]
+    assert results.server_cpu == [2.0]
+    sort(mut results.latency)
+    assert results.latency == [0.1, 0.2, 0.3]
+}
+
+test "client failure releases waiters and cancels peers without replacing the cause" {
+    let group = ClientGroup.new(2)
+    assert group.abort("body mismatch") is .Cause(message) && message == "body mismatch"
+    assert group.gate.try_wait() && group.done.try_wait()
+    assert group.abort("connection closed") is .Cancelled
+    provide { std.sys.Host, CpuClock } {
+        let work = Workload { name: "test", target: "/", body: [], requests: 2 }
+        let _ = run_client(0, work, Options { clients: 2 }, .None, group, 1) catch {
+            std.sys.IoError { .. } => fail Failure { message: "cancelled client attempted to connect" },
+            Failure { message } => { assert message == "client cancelled"; return },
+        }
+        assert false
+    }
+}
+
+test "listings only shares the request override across two directory sizes" {
+    provide { std.sys.Host } {
+        let opts = options(["a", "b", "--listings-only", "--requests=1234"])?
+        let dir = std.r#test.TempDir.with_prefix("listing-test-")?
+        defer { dir.close() ?? () }
+        let jobs = workloads(dir.path(), opts)?
+        assert jobs.len() == 2
+        assert jobs[0].target == "/listing/?output=json"
+        assert jobs[1].target == "/mixed/?output=json"
+        for job in jobs { assert job.requests == 1234 }
+        assert std.sys.Fs.list("${dir.path()}/site/listing")?.len() == 64
+        assert std.sys.Fs.list("${dir.path()}/site/mixed")?.len() == 512
+        assert std.sys.Fs.list("${dir.path()}/site")?.len() == 2
+    }
+}
+
+test "each workload gets a server pair per sample unless mixed" {
+    provide { std.sys.Host } {
+        for listings in [false, true] {
+            let args: Vec<str> = ["candidate", "reference"]
+            if listings { args.push("--listings-only") }
+            let isolated = options(args)?
+            args.push("--mixed")
+            let mixed = options(args)?
+            let dir = std.r#test.TempDir.with_prefix("schedule-test-")?
+            defer { dir.close() ?? () }
+            let jobs = workloads(dir.path(), isolated)?
+            let names: Vec<str> = if listings { ["directory-json", "directory-512"] } else { ["static-small", "static-large", "directory-json"] }
+            for index in 0..2 {
+                let runs = schedule(jobs, isolated, index)
+                assert runs.len() == 2 * names.len()
+                for i in 0..runs.len() {
+                    let run = runs[i]
+                    assert run.server == (index + i) % 2
+                    assert run.end == run.start + 1
+                    assert jobs[run.start].name == names[i / 2]
+                }
+                let shared = schedule(jobs, mixed, index)
+                assert shared.len() == 2
+                for i in 0..2 {
+                    assert shared[i].server == (index + i) % 2
+                    assert shared[i].start == 0 && shared[i].end == names.len()
+                }
+            }
+        }
+    }
+}

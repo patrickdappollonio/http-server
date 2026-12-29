@@ -11,10 +11,9 @@
     - [Escaping colons in URLs](#escaping-colons-in-urls)
   - [Inspecting redirections](#inspecting-redirections)
 
-> [!WARNING]
-> Redirections is a beta feature. Future versions of `http-server` may change the way redirections are handled. A given version of `http-server` will never change how redirections work, so if you want stability, consider pinning `http-server` to a specific version. Use it at your own risk.
+Put a file named `_redirections` at the root of the directory selected by `--path` to enable redirect rules. Use `--disable-redirects` to skip the file.
 
-`http-server` implements a basic redirection system that allows you to:
+The rules support the following matches and responses.
 
 * Redirect requests to other locations, either permanently (HTTP status code `301`) or temporarily (HTTP status code `302`).
 * Redirect using a rule system that allows:
@@ -24,18 +23,11 @@
   * Querystring matching, which allows you to match a path with a specific querystring.
   * Querystring conversion matching, which allows you to match a querystring and redirect to a path without querystrings.
 
-The rule system is inspired by the solutions currently available at [Cloudflare](https://developers.cloudflare.com/pages/configuration/redirects/) and [Netlify](https://docs.netlify.com/routing/redirects/) but they don't work necessarily the same way.
+The rule syntax draws on the redirection systems from [Cloudflare](https://developers.cloudflare.com/pages/configuration/redirects/) and [Netlify](https://docs.netlify.com/routing/redirects/).
 
 ## Redirections and path prefix
 
-> [!WARNING]
-> The redirection system will ignore the value set on `--pathprefix` and will always redirect from the root of the server. This is intentional, to ensure that you can still serve content under a subpath, but you can still control the redirections from the root of the server.
-
-Since `http-server` supports masking a path prefix for the folder you're in (for example, if you need to serve a folder in `example.com/blog`, you can start `http-server` with `--pathprefix=/blog` and the contents of the folder will be displayed only when accessing `example.com/blog`), **the redirections system does not take into account the path prefix**.
-
-In other words, redirections work from the serving root of the server, not from the path prefix. This is to ensure that while you can still serve content under a subpath, you can still control the redirections from the root of the server.
-
-By default, `http-server` when invoked with `--pathprefix=/blog` will still listen on the root of the server, but it will produce a redirection from `/` to `/blog` to ensure that the user is redirected to the correct path.
+Rules match request paths from the server root. With `--pathprefix=/blog/`, a rule for `/old` still matches `/old`. In the absence of a matching rule, a request for `/` redirects to `/blog/`.
 
 ## Syntax
 
@@ -52,6 +44,8 @@ Where:
 * `[permanent|temporary]` is the type of redirection. Use `permanent` for a `301` status code or `temporary` for a `302` status code.
 
 Any value in the URL not covered by a match expression will be removed from the URL when redirecting. The same applies for querystring parameters.
+
+The server matches the decoded request path. It resolves a relative destination against the original escaped directory, so a redirect from `/chapter%3Fnotes/old` to `new` leads to `/chapter%3Fnotes/new`. A destination with a URI scheme, such as `mailto:example@example.org`, remains absolute.
 
 ### Exact match
 
@@ -94,6 +88,8 @@ To match a path parameter and redirect to a new location, you can name the given
 > The parameter `:splat` is reserved for splat matching, so you can't use it as a parameter name.
 
 ### Querystring parameter match
+
+With [JWT authentication](authentication.md#jwt-authentication) enabled, the server reserves the query parameter `token`. Redirect rules cannot match, capture or forward any occurrence of that name, including encoded spellings such as `%74oken`. This also applies to `?!`. Clients following a redirect to protected content must supply credentials again.
 
 There are two things you can do with querystring parameters: first, you can redirect a querystring parameter to a path parameter. The following example will redirect `/posts?id=123` to `/articles/123`:
 
@@ -162,13 +158,7 @@ Making a `HTTP GET` request will produce the redirection:
 ```bash
 $ curl -i http://localhost:1234/foo/bar/baz
 HTTP/1.1 302 Found
-Content-Type: text/html; charset=utf-8
-Etag: "427d467004d2337f70dac7618d9549b478dee0f3"
 Location: https://www.patrickdap.com/foo/bar/baz
-Date: Sat, 28 Sep 2024 02:33:32 GMT
-Content-Length: 61
-
-<a href="https://www.patrickdap.com/foo/bar/baz">Found</a>.
 ```
 
 And the `http-server` logs will report the redirection:

@@ -1,0 +1,139 @@
+namespace fileserver
+
+// Scoring models adapted from https://github.com/saintfish/chardet/tree/5e3ef4b5456d
+priv struct CharsetMatch {
+    name: str = ""
+    confidence: u64 = 50
+}
+
+priv fn charset_consider(mut best: CharsetMatch, name: str, score: u64) {
+    if score > best.confidence {
+        best.name = name.clone()
+        best.confidence = score
+    }
+}
+
+priv fn detect_charset(sample: [u8]) -> str {
+    let best = CharsetMatch {}
+    if std.bytes.is_valid_utf8(sample) {
+        if sample.len() >= 16 && sample.len() % 4 == 0 && sample[1] == 0 {
+            let little = sample[0] != 0
+            if charset_ascii_utf32(sample, little) {
+                return if little { "UTF-32LE" } else { "UTF-32BE" }
+            }
+        }
+        if std.bytes.rfind_byte(sample, 0x1b).is_some() && std.bytes.is_ascii(sample) {
+            charset_escapes(sample, mut best)
+            if !best.name.is_empty() { return best.name }
+        }
+        return "utf-8"
+    }
+    if std.bytes.starts_with(sample, b"\xfe\xff") { return "UTF-16BE" }
+    if std.bytes.starts_with(sample, b"\xff\xfe") && !std.bytes.starts_with(sample, b"\xff\xfe\x00\x00") {
+        return "UTF-16LE"
+    }
+    charset_consider(mut best, "UTF-8", charset_utf8_score(sample))
+    charset_consider(mut best, "UTF-32BE", charset_utf32_score(sample, false))
+    charset_consider(mut best, "UTF-32LE", charset_utf32_score(sample, true))
+    if best.confidence == 100 { return best.name }
+    charset_multibyte(sample, mut best)
+    if best.confidence < 100 { charset_single_byte(sample, mut best) }
+    best.name
+}
+
+priv fn charset_unicode_score(bom: bool, valid: u64, invalid: u64) -> u64 {
+    if invalid == 0 && (bom || valid > 3) { return 100 }
+    if invalid == 0 && valid > 0 || bom && valid > invalid * 10 { return 80 }
+    0
+}
+
+priv fn charset_ascii_utf32(sample: [u8], little: bool) -> bool {
+    let reader = std.bytes.Reader.new(sample)
+    while reader.remaining() >= 4 {
+        let word = if little { reader.u32_le() } else { reader.u32_be() }
+        let .Some(c) = word else { return false }
+        if (c < 0x20 || c > 0x7e) && c != 9 && c != 10 && c != 13 { return false }
+    }
+    true
+}
+
+priv fn charset_utf32_score(sample: [u8], little: bool) -> u64 {
+    let reader = std.bytes.Reader.new(sample)
+    let bom = false
+    let valid: u64 = 0
+    let invalid: u64 = 0
+    while reader.remaining() >= 4 {
+        let word = if little { reader.u32_le() } else { reader.u32_be() }
+        let .Some(c) = word else { break }
+        if reader.pos() == 4 { bom = c == 0xfeff }
+        if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { invalid += 1 } else { valid += 1 }
+    }
+    charset_unicode_score(bom, valid, invalid)
+}
+
+// A file sample can end in the middle of a code point.
+priv fn charset_utf8_score(sample: [u8]) -> u64 {
+    let bom = std.bytes.starts_with(sample, b"\xef\xbb\xbf")
+    let valid: u64 = 0
+    let invalid: u64 = 0
+    let i: u64 = 0
+    let end = std.bytes.utf8_safe_prefix_len(sample, sample.len())
+    while i < end {
+        let width = std.bytes.utf8_step(sample, i) ?? 0
+        if width == 0 {
+            if !bom { return 0 }
+            invalid += 1
+            i += 1
+        } else {
+            if width > 1 { valid += 1 }
+            i += width
+        }
+    }
+    charset_unicode_score(bom, valid, invalid)
+}
+
+priv fn charset_contains(table: [u32], code: u32) -> bool {
+    (try table.binary_search_by { item => item.cmp(code) }).is_ok()
+}
+
+priv fn charset_trigram_score(sample: [u8], mapping: [u8; 256], trigrams: [u32]) -> u64 {
+    let key: u32 = 0
+    let count: u64 = 0
+    let hits: u64 = 0
+    for i in 0..=sample.len() {
+        let c = if i == sample.len() { 0x20 } else { mapping[sample[i].to_u64()] }
+        if c == 0 || (c == 0x20 && (key & 0xff) == 0x20) { continue }
+        key = ((key & 0xffff) << 8) | c.to_u32()
+        count += 1
+        if charset_contains(trigrams, key) { hits += 1 }
+    }
+    let rate = hits.to_f32() / count.to_f32()
+    if rate > 0.33 { 98 } else { (rate * 300.0).to_u64() }
+}
+
+priv fn charset_single_byte(sample: [u8], mut best: CharsetMatch) {
+    let c1 = for b in sample {
+        if b >= 0x80 && b <= 0x9f { break true }
+    } else { false }
+    let latin = if c1 { "windows-1252" } else { "ISO-8859-1" }
+    let central = if c1 { "windows-1250" } else { "ISO-8859-2" }
+    for table in LATIN_TRIGRAMS {
+        charset_consider(mut best, latin, charset_trigram_score(sample, MAP_8859_1, table))
+    }
+    for table in CENTRAL_TRIGRAMS {
+        charset_consider(mut best, central, charset_trigram_score(sample, MAP_8859_2, table))
+    }
+    charset_consider(mut best, "ISO-8859-5", charset_trigram_score(sample, MAP_8859_5, TRIGRAMS_8859_5_RU))
+    charset_consider(mut best, "ISO-8859-6", charset_trigram_score(sample, MAP_8859_6, TRIGRAMS_8859_6_AR))
+    charset_consider(mut best, if c1 { "windows-1253" } else { "ISO-8859-7" }, charset_trigram_score(sample, MAP_8859_7, TRIGRAMS_8859_7_EL))
+    charset_consider(mut best, if c1 { "windows-1255" } else { "ISO-8859-8-I" }, charset_trigram_score(sample, MAP_8859_8, TRIGRAMS_8859_8_I_HE))
+    charset_consider(mut best, if c1 { "windows-1255" } else { "ISO-8859-8" }, charset_trigram_score(sample, MAP_8859_8, TRIGRAMS_8859_8_HE))
+    charset_consider(mut best, if c1 { "windows-1254" } else { "ISO-8859-9" }, charset_trigram_score(sample, MAP_8859_9, TRIGRAMS_8859_9_TR))
+    charset_consider(mut best, "windows-1256", charset_trigram_score(sample, MAP_WINDOWS_1256, TRIGRAMS_WINDOWS_1256))
+    charset_consider(mut best, "windows-1251", charset_trigram_score(sample, MAP_WINDOWS_1251, TRIGRAMS_WINDOWS_1251))
+    charset_consider(mut best, "KOI8-R", charset_trigram_score(sample, MAP_KOI8_R, TRIGRAMS_KOI8_R))
+    charset_consider(mut best, "IBM424_rtl", charset_trigram_score(sample, MAP_IBM424_HE, TRIGRAMS_IBM424_HE_RTL))
+    charset_consider(mut best, "IBM424_ltr", charset_trigram_score(sample, MAP_IBM424_HE, TRIGRAMS_IBM424_HE_LTR))
+    charset_consider(mut best, "IBM420_rtl", charset_trigram_score(sample, MAP_IBM420_AR, TRIGRAMS_IBM420_AR_RTL))
+    charset_consider(mut best, "IBM420_ltr", charset_trigram_score(sample, MAP_IBM420_AR, TRIGRAMS_IBM420_AR_LTR))
+}

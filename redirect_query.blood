@@ -1,0 +1,92 @@
+namespace fileserver
+
+priv struct RedirectField {
+    key: str,
+    value: str,
+    valid: bool,
+}
+
+priv fn redirect_query(query: str, reserve_token: bool = false) -> Vec<RedirectField> {
+    let fields: Vec<RedirectField> = []
+    for raw in query.split("&") {
+        if raw.is_empty() { continue }
+        let pair = redirect_split(raw, "=")
+        let valid = !raw.contains(";")
+        let key = ""
+        let value = ""
+        std.url.decode_component(pair.before, mut key) catch {
+            std.Malformed { .. } => {
+                valid = false
+                key = pair.before.clone()
+            },
+        }
+        if reserve_token && key == "token" { continue }
+        std.url.decode_component(pair.after, mut value) catch {
+            std.Malformed { .. } => {
+                valid = false
+                value = pair.after.clone()
+            },
+        }
+        fields.push(RedirectField { key, value, valid })
+    }
+    fields
+}
+
+priv fn redirect_push_field(mut query: str, field: RedirectField) {
+    if !query.is_empty() { query.push("&") }
+    std.url.encode_component(mut query, field.key)
+    query.push("=")
+    std.url.encode_component(mut query, field.value)
+}
+
+priv fn redirect_encode_path(bytes: [u8], fragment: bool) -> str {
+    let out = ""
+    std.enc.push_percent_bytes(mut out, bytes, .Path)
+    if fragment { return out.replace("%3F", "?").replace("'", "%27") }
+    out.replace("!", "%21").replace("'", "%27").replace("(", "%28").replace(")", "%29").replace("*", "%2A")
+}
+
+priv fn redirect_escape(raw: str, fragment: bool) -> Option<str> {
+    let decoded = std.enc.percent_decode_bytes(raw) ?? return .None
+    let allowed = std.bytes.ByteSet.of(r"-._~/:@!$&'()*+,;=[]%")
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && !allowed.contains(b) && !(fragment && b == '?') {
+            return .Some(redirect_encode_path(decoded, fragment))
+        }
+    }
+    .Some(raw.clone())
+}
+
+priv fn redirect_merge(rule: Rule, target: str, fields: Vec<RedirectField>) -> str {
+    let used: Set<str> = Set.new()
+    for key in rule.query.keys_view() { let _ = used.insert(key.replace("\0", ":")) }
+    for part in rule.segments {
+        if part.starts_with(":") { let _ = used.insert(part[1..part.len()].clone()) }
+    }
+    let anchor = redirect_split(target, "#")
+    let parts = redirect_split(anchor.before, "?")
+    let base = redirect_escape(parts.before, false)
+    let fragment = redirect_escape(anchor.after, true)
+    let valid = base.is_some() && fragment.is_some()
+    let output = if valid { base ?? "" } else { redirect_encode_path(target, false) }
+    let query = ""
+    if valid {
+        for field in redirect_query(parts.after) {
+            let _ = used.insert(field.key.clone())
+            redirect_push_field(mut query, field)
+        }
+    }
+    for field in fields {
+        if !used.contains(field.key) { redirect_push_field(mut query, field) }
+    }
+    if !query.is_empty() || (valid && anchor.before.ends_with("?") && parts.after.is_empty()) {
+        output.push("?")
+        output.push(query.replace("%20", "+"))
+    }
+    if valid && !anchor.after.is_empty() {
+        output.push("#")
+        output.push(fragment ?? "")
+    }
+    output
+}

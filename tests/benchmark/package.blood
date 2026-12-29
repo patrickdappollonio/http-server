@@ -1,0 +1,14 @@
+Package {
+    name: "benchmark"
+    entry: "benchmark.main"
+    toolchain: "0.0.23"
+    ffi: .Some { value: Ffi { symbols: ["clock_gettime", "clock_getcpuclockid", "GetProcessTimes"] } }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
