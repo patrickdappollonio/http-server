@@ -337,12 +337,13 @@ func TestCompressedAnswersHaveTheirOwnETag(t *testing.T) {
 		"large.txt": text,
 		"tiny.txt":  "hello",
 		"image.png": strings.Repeat("\x89PNG", 2000),
+		"icon.svg":  "<svg>" + strings.Repeat(" ", 2000) + "</svg>",
 	})})
 
 	for _, coding := range []string{"gzip", "zstd"} {
 		accept := "Accept-Encoding: " + coding
 
-		for _, target := range []string{"/small.txt", "/large.txt", "/", "/_/assets/style.css"} {
+		for _, target := range []string{"/small.txt", "/large.txt", "/icon.svg", "/", "/_/assets/style.css"} {
 			plain, compressed := get(t, addr, target), get(t, addr, target, accept)
 			if got := compressed.header.Get("Content-Encoding"); got != coding {
 				t.Errorf("GET %s with %q has Content-Encoding %q, want %q", target, accept, got, coding)
@@ -361,11 +362,19 @@ func TestCompressedAnswersHaveTheirOwnETag(t *testing.T) {
 			}
 		}
 
+		plainPNG, askedPNG := get(t, addr, "/image.png"), get(t, addr, "/image.png", accept)
+		if got := askedPNG.header.Get("Content-Encoding"); got != "" {
+			t.Errorf("GET /image.png with %q has Content-Encoding %q, want none", accept, got)
+		}
+		if got, want := askedPNG.header.Get("ETag"), plainPNG.header.Get("ETag"); got != want {
+			t.Errorf("GET /image.png with %q has ETag %q, want %q", accept, got, want)
+		}
+
 		for _, target := range []string{"/tiny.txt", "/image.png"} {
 			wantRevalidation(t, addr, target, accept)
 		}
 
-		for _, target := range []string{"/small.txt", "/large.txt", "/tiny.txt", "/image.png", "/", "/_/assets/style.css", "/missing"} {
+		for _, target := range []string{"/small.txt", "/large.txt", "/tiny.txt", "/image.png", "/icon.svg", "/", "/_/assets/style.css", "/missing"} {
 			wantHeadLikeGet(t, addr, target, accept)
 		}
 
