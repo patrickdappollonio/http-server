@@ -2949,3 +2949,51 @@ func TestCustomNotFoundPageInServedProcRoot(t *testing.T) {
 		}
 	})
 }
+
+func TestWalkBoundaryDir(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"file.txt": "not a directory"})
+
+	tests := []struct {
+		name             string
+		segments         []string
+		replacedOnNotDir bool
+		wantErr          error
+	}{
+		{
+			name:             "non-directory intermediate segment returns errReplaced when replacedOnNotDir is false",
+			segments:         []string{"file.txt", "child"},
+			replacedOnNotDir: false,
+			wantErr:          errReplaced,
+		},
+		{
+			name:             "non-directory leaf segment returns ENOTDIR when replacedOnNotDir is false",
+			segments:         []string{"file.txt"},
+			replacedOnNotDir: false,
+			wantErr:          syscall.ENOTDIR,
+		},
+		{
+			name:             "non-directory leaf segment returns errReplaced when replacedOnNotDir is true",
+			segments:         []string{"file.txt"},
+			replacedOnNotDir: true,
+			wantErr:          errReplaced,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := walkBoundaryDir(dir, tt.segments, tt.replacedOnNotDir)
+			if got != nil {
+				got.Close()
+				t.Errorf("walkBoundaryDir(%q, %v, %t) returned non-nil file", dir, tt.segments, tt.replacedOnNotDir)
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("walkBoundaryDir(%q, %v, %t) error = %v, want %v", dir, tt.segments, tt.replacedOnNotDir, err, tt.wantErr)
+			}
+		})
+	}
+}
