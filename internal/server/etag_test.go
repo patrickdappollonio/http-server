@@ -1084,8 +1084,8 @@ func TestSteadyContentCheckOmitsFileName(t *testing.T) {
 		t.Errorf("steadyContent.check() error = %v, want %v", err, os.ErrClosed)
 	}
 	wantPrefix := "failed to stat file: "
-	if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) || strings.Contains(err.Error(), strconv.Quote(f.Name())) {
-		t.Errorf("steadyContent.check() error = %q, want prefix %q without quoted file name %q", err, wantPrefix, f.Name())
+	if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) || strings.Contains(err.Error(), f.Name()) || strings.Contains(err.Error(), strconv.Quote(f.Name())) {
+		t.Errorf("steadyContent.check() error = %q, want prefix %q without file name %q", err, wantPrefix, f.Name())
 	}
 }
 
