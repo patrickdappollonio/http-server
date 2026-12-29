@@ -68,9 +68,11 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 					return
 				}
 
-				cause := tokens.HideIn(err.Error())
+				var cause string
 				if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
 					cause = tokens.HideIn(urlErr.Err.Error())
+				} else {
+					cause = tokens.HideIn(err.Error())
 				}
 
 				if logger != nil {
