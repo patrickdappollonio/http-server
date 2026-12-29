@@ -1901,27 +1901,148 @@ func TestListingSkipsVanishedEntries(t *testing.T) {
 	}
 }
 
-func TestLeavesRootCachesEscapeError(t *testing.T) {
-	root, err := os.OpenRoot(t.TempDir())
+func TestLeavesRootHandlesNilAndClosedRoot(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	link(t, "../outside.txt", served, "escape.txt")
+
+	openRoot, err := os.OpenRoot(served)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer openRoot.Close()
 
-	_, escapeErr := root.Lstat(string(filepath.Separator))
+	_, escapeErr := openRoot.Open("escape.txt")
 	if escapeErr == nil {
-		t.Fatal("root.Lstat(separator) succeeded, want escape error")
+		t.Fatal("openRoot.Open(escape.txt) succeeded, want escape error")
 	}
 
-	if !leavesRoot(root, escapeErr) {
-		t.Fatalf("leavesRoot(root, %v) = false, want true", escapeErr)
+	closedRoot, err := os.OpenRoot(served)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !leavesRoot(nil, escapeErr) {
-		t.Errorf("leavesRoot(nil, %v) = false, want true using cached sentinel", escapeErr)
+	if err := closedRoot.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if leavesRoot(nil, fs.ErrNotExist) {
-		t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
-	}
+
+	t.Run("nil root does not panic or poison cache", func(t *testing.T) {
+		if leavesRoot(nil, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
+		}
+	})
+
+	t.Run("closed root does not poison cache", func(t *testing.T) {
+		if leavesRoot(closedRoot, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(closedRoot, ErrNotExist) = true, want false")
+		}
+		if !leavesRoot(openRoot, escapeErr) {
+			t.Errorf("leavesRoot(openRoot, %v) = false, want true", escapeErr)
+		}
+		if leavesRoot(openRoot, fs.ErrClosed) {
+			t.Errorf("leavesRoot(openRoot, ErrClosed) = true, want false")
+		}
+	})
+
+	t.Run("cached sentinel handles nil root without probing", func(t *testing.T) {
+		if !leavesRoot(nil, escapeErr) {
+			t.Errorf("leavesRoot(nil, %v) = false, want true", escapeErr)
+		}
+		if leavesRoot(nil, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
+		}
+	})
+}
+
+func TestUseInRootAndOpenFolderRejectEscapingSymlinks(t *testing.T) {
+	t.Parallel()
+
+	served := newSite(t, map[string]string{
+		"page.txt":      "page",
+		"sub/inner.txt": "inner",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"private/note.txt": outsideContent})
+	link(t, "../outside.txt", served, "escape.txt")
+	link(t, "../../outside.txt", served, "sub/escape.txt")
+	link(t, "../private", served, "escape-dir")
+	link(t, "sub", served, "inside-dir")
+
+	t.Run("useInRoot", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name     string
+			inside   string
+			wantBody string
+			wantErr  error
+		}{
+			{name: "top-level escaping symlink returns errOutside", inside: "escape.txt", wantErr: errOutside},
+			{name: "nested escaping symlink returns errReplaced", inside: filepath.Join("sub", "escape.txt"), wantErr: errReplaced},
+			{name: "escaping intermediate folder returns errReplaced", inside: filepath.Join("escape-dir", "note.txt"), wantErr: errReplaced},
+			{name: "regular file inside subfolder succeeds", inside: filepath.Join("sub", "inner.txt"), wantBody: "inner"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				root, err := os.OpenRoot(served)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := useInRoot(root, tt.inside, func(folder *os.Root, base string) (string, error) {
+					f, openErr := folder.Open(base)
+					if openErr != nil {
+						return "", openErr
+					}
+					defer f.Close()
+					data, readErr := io.ReadAll(f)
+					return string(data), readErr
+				})
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("useInRoot(%q) error = %v, want %v", tt.inside, err, tt.wantErr)
+				}
+				if tt.wantErr == nil && got != tt.wantBody {
+					t.Errorf("useInRoot(%q) = %q, want %q", tt.inside, got, tt.wantBody)
+				}
+			})
+		}
+	})
+
+	t.Run("openFolder", func(t *testing.T) {
+		t.Parallel()
+
+		root, err := os.OpenRoot(served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { root.Close() })
+
+		tests := []struct {
+			name    string
+			dir     string
+			wantErr error
+		}{
+			{name: "escaping folder symlink returns errReplaced", dir: "escape-dir", wantErr: errReplaced},
+			{name: "in-root folder symlink returns errReplaced", dir: "inside-dir", wantErr: errReplaced},
+			{name: "real subfolder opens", dir: "sub"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				opened, err := openFolder(root, tt.dir)
+				if opened != nil {
+					defer opened.Close()
+				}
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("openFolder(%q) error = %v, want %v", tt.dir, err, tt.wantErr)
+				}
+				if tt.wantErr == nil && opened == nil {
+					t.Errorf("openFolder(%q) = nil, want non-nil *os.Root", tt.dir)
+				}
+			})
+		}
+	})
 }
 
 func TestStatPublicWithUsesProvidedPrivateFiles(t *testing.T) {
