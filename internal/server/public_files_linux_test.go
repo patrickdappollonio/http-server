@@ -2733,3 +2733,109 @@ func TestMissingPermissionWithoutProcIsAnErrorAndNamedInTheLog(t *testing.T) {
 		})
 	}
 }
+
+func TestReadLoadedFileRejectsPipeWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "settings.yaml")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("unable to create a pipe: %v", err)
+	}
+
+	writeFiles(t, dir, map[string]string{"real.yaml": "title: linked\n"})
+	link(t, "real.yaml", dir, "linked.yaml")
+	data, loaded, err := ReadLoadedFile(filepath.Join(dir, "linked.yaml"))
+	if err != nil {
+		t.Fatalf("ReadLoadedFile(symlink) returned unexpected error: %v", err)
+	}
+	t.Cleanup(func() { loaded.file.Close() })
+	if string(data) != "title: linked\n" {
+		t.Errorf("ReadLoadedFile(symlink) = %q, want %q", data, "title: linked\n")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, f, openErr := ReadLoadedFile(fifo)
+		if f != nil && f.file != nil {
+			f.file.Close()
+		}
+		done <- openErr
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errIrregular) {
+			t.Errorf("ReadLoadedFile(fifo) error = %v, want errIrregular", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		fd, openErr := syscall.Open(fifo, syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if openErr == nil {
+			syscall.Close(fd)
+		}
+		<-done
+		t.Fatal("ReadLoadedFile(fifo) blocked on a named pipe")
+	}
+}
+
+func TestOpenPrivatePathSettingsSwapRejectsPipeWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "settings.yaml")
+	fifo := filepath.Join(dir, "pipe.yaml")
+	writeFiles(t, dir, map[string]string{
+		"settings.yaml": "title: settings\n",
+		"real.yaml":     "title: linked\n",
+	})
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("unable to create a pipe: %v", err)
+	}
+	link(t, "real.yaml", dir, "linked.yaml")
+
+	linked, err := openPrivatePath(privatePath{location: filepath.Join(dir, "linked.yaml")}, nil)
+	if err != nil || linked == nil {
+		t.Fatalf("openPrivatePath(symlink) = (%v, %v), want loaded file", linked, err)
+	}
+	linked.file.Close()
+
+	stopExchange := keepExchanging(t, regular, fifo)
+	defer stopExchange()
+
+	finished := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		for range 500 {
+			loaded, openErr := openPrivatePath(privatePath{location: regular}, nil)
+			if loaded != nil {
+				regularMode := loaded.info.Mode().IsRegular()
+				if loaded.file != nil {
+					loaded.file.Close()
+				}
+				if !regularMode {
+					errCh <- fmt.Errorf("openPrivatePath returned non-regular mode %v", loaded.info.Mode())
+					return
+				}
+			}
+			if openErr != nil && !errors.Is(openErr, errIrregular) && !errors.Is(openErr, errReplaced) && !errors.Is(openErr, os.ErrNotExist) {
+				errCh <- fmt.Errorf("openPrivatePath returned unexpected error: %w", openErr)
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-finished:
+		select {
+		case runErr := <-errCh:
+			t.Fatal(runErr)
+		default:
+		}
+	case <-time.After(1 * time.Second):
+		stopExchange()
+		for _, candidate := range []string{regular, fifo} {
+			if fd, openErr := syscall.Open(candidate, syscall.O_WRONLY|syscall.O_NONBLOCK, 0); openErr == nil {
+				syscall.Close(fd)
+			}
+		}
+		<-finished
+		t.Fatal("openPrivatePath blocked when settings file was swapped for a named pipe")
+	}
+}
