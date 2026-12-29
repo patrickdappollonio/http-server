@@ -52,16 +52,16 @@ func useInBoundary[T any](boundary, inside string, fn func(folder dirHandle, bas
 
 	segments := strings.Split(inside, string(filepath.Separator))
 	last := len(segments) - 1
-	dirFD, err := walkBoundaryDir(boundary, segments[:last])
+	dir, err := walkBoundaryDir(boundary, segments[:last])
 	if errors.Is(err, syscall.ENOTDIR) {
 		return zero, errReplaced
 	}
 	if err != nil {
 		return zero, err
 	}
-	defer func() { _ = syscall.Close(dirFD) }()
+	defer dir.Close()
 
-	result, err := fn(boundaryDir{fd: dirFD}, segments[last])
+	result, err := fn(boundaryDir{fd: int(dir.Fd())}, segments[last])
 	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 		return zero, errReplaced
 	}
@@ -79,14 +79,13 @@ func useInsideBoundary[T any](boundary, served, inside string, fn func(folder *o
 }
 
 func openRootInBoundary(boundary, served string) (*os.Root, error) {
-	dirFD, err := openBoundaryDir(boundary, served)
+	held, err := openBoundaryDir(boundary, served)
 	if errors.Is(err, syscall.ENOTDIR) {
 		return nil, errReplaced
 	}
 	if err != nil {
 		return nil, withPath(err, served)
 	}
-	held := os.NewFile(uintptr(dirFD), served)
 	defer held.Close()
 
 	folder, err := os.OpenRoot(pathOf(held) + asFolder)
@@ -100,11 +99,10 @@ func openRootInBoundary(boundary, served string) (*os.Root, error) {
 }
 
 func openServedFolder(boundary, served string) (*os.File, error) {
-	dirFD, err := openBoundaryDir(boundary, served)
+	held, err := openBoundaryDir(boundary, served)
 	if err != nil {
 		return nil, withPath(err, served)
 	}
-	held := os.NewFile(uintptr(dirFD), served)
 	defer held.Close()
 
 	folder, err := os.Open(pathOf(held))
@@ -114,10 +112,10 @@ func openServedFolder(boundary, served string) (*os.File, error) {
 	return folder, nil
 }
 
-func openBoundaryDir(boundary, served string) (int, error) {
+func openBoundaryDir(boundary, served string) (*os.File, error) {
 	rel, err := filepath.Rel(boundary, served)
 	if err != nil || !filepath.IsLocal(rel) {
-		return -1, errOtherRoot
+		return nil, errOtherRoot
 	}
 	rel = filepath.Clean(rel)
 	if rel == "." {
@@ -126,36 +124,45 @@ func openBoundaryDir(boundary, served string) (int, error) {
 	return walkBoundaryDir(boundary, strings.Split(rel, string(filepath.Separator)))
 }
 
-func walkBoundaryDir(boundary string, segments []string) (int, error) {
-	// boundary is a /proc root link, so O_NOFOLLOW applies only to walked segments.
+func walkBoundaryDir(boundary string, segments []string) (*os.File, error) {
+	// boundary is a /proc mount-namespace link, so O_NOFOLLOW applies only to walked segments.
 	dirFD, err := openPath(boundary, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC)
 	if err != nil {
-		return -1, &fs.PathError{Op: "open", Path: boundary, Err: err}
+		return nil, &fs.PathError{Op: "open", Path: boundary, Err: err}
 	}
+	dir := os.NewFile(uintptr(dirFD), boundary)
 
 	for i, segment := range segments {
 		if segment == "" || segment == "." {
 			continue
 		}
-		nextFD, err := openat(dirFD, segment, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		path := filepath.Join(segments[:i+1]...)
+		nextFD, err := openat(int(dir.Fd()), segment, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err != nil {
-			// On Linux, O_PATH|O_DIRECTORY|O_NOFOLLOW returns ENOTDIR for symlinks too.
-			replaced := errors.Is(err, syscall.ELOOP) || (errors.Is(err, syscall.ENOTDIR) && (i < len(segments)-1 || isSymlinkAt(dirFD, segment)))
-			_ = syscall.Close(dirFD)
-			if replaced {
-				return -1, errReplaced
-			}
-			return -1, &fs.PathError{Op: "open", Path: filepath.Join(segments[:i+1]...), Err: err}
+			dir.Close()
+			return nil, &fs.PathError{Op: "open", Path: path, Err: err}
 		}
-		_ = syscall.Close(dirFD)
-		dirFD = nextFD
-	}
-	return dirFD, nil
-}
 
-func isSymlinkAt(dirFD int, name string) bool {
-	info, err := boundaryDir{fd: dirFD}.Lstat(name)
-	return err == nil && info.Mode()&fs.ModeSymlink != 0
+		next := os.NewFile(uintptr(nextFD), path)
+		info, err := next.Stat()
+		if err != nil {
+			next.Close()
+			dir.Close()
+			return nil, err //nolint:wrapcheck // the error already names the path
+		}
+		if info.IsDir() {
+			dir.Close()
+			dir = next
+			continue
+		}
+		next.Close()
+		dir.Close()
+		if info.Mode()&fs.ModeSymlink != 0 || i < len(segments)-1 {
+			return nil, errReplaced
+		}
+		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	return dir, nil
 }
 
 func openPath(name string, flags int) (int, error) {
