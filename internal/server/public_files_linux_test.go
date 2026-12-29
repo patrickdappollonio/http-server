@@ -909,6 +909,92 @@ func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing
 	}
 }
 
+// Loading a custom 404 page outside the served folder under another process's
+// root must work at startup and reload even when that root or an ancestor
+// folder above the page is execute-only.
+func TestCustomNotFoundPageUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing.T) {
+	tests := []struct {
+		name     string
+		relSite  string
+		relPage  string
+		lockPath func(container string) string
+	}{
+		{
+			name:    "execute-only ancestor above custom 404 page",
+			relSite: "/restricted/site",
+			relPage: "/restricted/pages/404.html",
+			lockPath: func(container string) string {
+				return filepath.Join(container, "restricted")
+			},
+		},
+		{
+			name:    "execute-only container root",
+			relSite: "/site",
+			relPage: "/pages/404.html",
+			lockPath: func(container string) string {
+				return container
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			container := t.TempDir()
+			siteDir := filepath.Join(container, filepath.FromSlash(tt.relSite))
+			pageFile := filepath.Join(container, filepath.FromSlash(tt.relPage))
+			writeFiles(t, siteDir, map[string]string{"page.txt": "page"})
+			writeFiles(t, filepath.Dir(pageFile), map[string]string{filepath.Base(pageFile): "first page"})
+
+			pid, _ := otherRoot(t, container)
+			locked := tt.lockPath(container)
+			if err := os.Chmod(locked, 0o111); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(locked, 0o755) })
+			if f, err := os.Open(locked); err == nil {
+				f.Close()
+				t.Skip("this user can read a folder without read permission")
+			}
+
+			servedPath := fmt.Sprintf("/proc/%d/root%s", pid, tt.relSite)
+			customPage := fmt.Sprintf("/proc/%d/root%s", pid, tt.relPage)
+			var logged serverLog
+			load := func(s *Server) error {
+				s.Path, s.CustomNotFoundPage = servedPath, customPage
+				s.Port, s.ETagMaxSize, s.LogOutput = 5000, "5M", &logged
+				return s.Validate()
+			}
+
+			first, site := &Server{}, &reloadable{}
+			if err := load(first); err != nil {
+				t.Fatalf("startup load(%q) = %v, want nil", customPage, err)
+			}
+			if err := site.use(first); err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(site)
+			t.Cleanup(ts.Close)
+			addr := ts.Listener.Addr().String()
+
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
+				t.Errorf("GET /missing after startup = %d %q, want 404 %q", got.status, got.body, "first page")
+			}
+
+			if err := os.WriteFile(pageFile, []byte("second page"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			earlier := len(logged.String())
+			site.reload(load, nil)
+			if text := logged.String()[earlier:]; !strings.Contains(text, "Reload applied") {
+				t.Errorf("reload logged %q, want Reload applied", text)
+			}
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "second page" {
+				t.Errorf("GET /missing after reload = %d %q, want 404 %q", got.status, got.body, "second page")
+			}
+		})
+	}
+}
+
 // Rejected reloads and private-file checks must never follow an out-of-root
 // _redirections link inside another process's root onto host files or leak
 // open file descriptors across repeated rejected reloads.
