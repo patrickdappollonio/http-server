@@ -1924,13 +1924,22 @@ func TestLeavesRootHandlesNilAndClosedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	resetCache := func(t *testing.T) {
+		t.Helper()
+		prev := rootEscapeErr.Swap(nil)
+		t.Cleanup(func() { rootEscapeErr.Store(prev) })
+	}
+	resetCache(t)
+
 	t.Run("nil root does not panic or poison cache", func(t *testing.T) {
+		resetCache(t)
 		if leavesRoot(nil, fs.ErrNotExist) {
 			t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
 		}
 	})
 
 	t.Run("closed root does not poison cache", func(t *testing.T) {
+		resetCache(t)
 		if leavesRoot(closedRoot, fs.ErrNotExist) {
 			t.Errorf("leavesRoot(closedRoot, ErrNotExist) = true, want false")
 		}
@@ -1943,6 +1952,10 @@ func TestLeavesRootHandlesNilAndClosedRoot(t *testing.T) {
 	})
 
 	t.Run("cached sentinel handles nil root without probing", func(t *testing.T) {
+		resetCache(t)
+		if !leavesRoot(openRoot, escapeErr) {
+			t.Fatalf("leavesRoot(openRoot, %v) = false, want true", escapeErr)
+		}
 		if !leavesRoot(nil, escapeErr) {
 			t.Errorf("leavesRoot(nil, %v) = false, want true", escapeErr)
 		}
