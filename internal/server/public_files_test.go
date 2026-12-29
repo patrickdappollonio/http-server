@@ -738,6 +738,25 @@ func TestCustomNotFoundPage(t *testing.T) {
 			hardLink(t, served, "app.yaml", "404.html")
 			return filepath.Join(served, "404.html")
 		},
+		"a settings-named link with trailing dot": func(t *testing.T, served string) string {
+			link(t, "page.txt", served, ".http-server-link")
+			return filepath.Join(served, ".http-server-link") + string(filepath.Separator) + "."
+		},
+		"a settings-named link with trailing slashes and dots": func(t *testing.T, served string) string {
+			link(t, "page.txt", served, ".http-server-link")
+			sep := string(filepath.Separator)
+			return filepath.Join(served, ".http-server-link") + sep + "." + sep + "." + sep
+		},
+		"a _redirects link with trailing dot": func(t *testing.T, served string) string {
+			parent := filepath.Dir(served)
+			link(t, "pages/404.html", parent, "_redirects")
+			return filepath.Join(parent, "_redirects") + string(filepath.Separator) + "."
+		},
+		"a _redirections link with trailing dot": func(t *testing.T, served string) string {
+			parent := filepath.Dir(served)
+			link(t, "pages/404.html", parent, "_redirections")
+			return filepath.Join(parent, "_redirections") + string(filepath.Separator) + "."
+		},
 	}
 
 	const (
@@ -747,14 +766,18 @@ func TestCustomNotFoundPage(t *testing.T) {
 	)
 
 	reasons := map[string]string{
-		"a folder":                    folder,
-		"the settings file":           own,
-		"a settings name":             hidden,
-		"another rules name":          hidden,
-		"the rules file":              own,
-		"the rules name":              own,
-		"a link to a settings name":   hidden,
-		"a copy of the settings file": own,
+		"a folder":                                folder,
+		"the settings file":                       own,
+		"a settings name":                         hidden,
+		"another rules name":                      hidden,
+		"the rules file":                          own,
+		"the rules name":                          own,
+		"a link to a settings name":               hidden,
+		"a copy of the settings file":             own,
+		"a settings-named link with trailing dot": hidden,
+		"a settings-named link with trailing slashes and dots": hidden,
+		"a _redirects link with trailing dot":                  hidden,
+		"a _redirections link with trailing dot":               hidden,
 	}
 
 	for name, choose := range wrong {
@@ -791,6 +814,55 @@ func TestCustomNotFoundPage(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("reload refuses hidden-named links with trailing dots", func(t *testing.T) {
+		served, first := newFiles(t)
+		parent := filepath.Dir(served)
+		first.CustomNotFoundPage = filepath.Join(parent, "pages", "404.html")
+		var logged serverLog
+		first.LogOutput = &logged
+		if err := first.Validate(); err != nil {
+			t.Fatalf("startup Validate() = %v, want nil", err)
+		}
+		site := &reloadable{}
+		if err := site.use(first); err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(site)
+		t.Cleanup(ts.Close)
+		addr := ts.Listener.Addr().String()
+
+		link(t, "page.txt", served, ".http-server-link")
+		link(t, "pages/404.html", parent, "_redirects")
+		link(t, "pages/404.html", parent, "_redirections")
+		sep := string(filepath.Separator)
+
+		for _, page := range []string{
+			filepath.Join(served, ".http-server-link") + sep + ".",
+			filepath.Join(served, ".http-server-link") + sep + "." + sep + "." + sep,
+			filepath.Join(parent, "_redirects") + sep + ".",
+			filepath.Join(parent, "_redirections") + sep + ".",
+		} {
+			earlier := len(logged.String())
+			site.reload(func(next *Server) error {
+				next.Path = served
+				next.ConfigFilePrefix = ".http-server"
+				next.SettingsFile = filepath.Join(served, "app.yaml")
+				next.CustomNotFoundPage = page
+				next.Port = 5000
+				next.ETagMaxSize = "5M"
+				next.LogOutput = &logged
+				return next.Validate()
+			}, nil)
+			text := logged.String()[earlier:]
+			if !strings.Contains(text, "Reload not applied") || !strings.Contains(text, hidden) {
+				t.Errorf("reload with %q logged %q, want rejection with %q", page, text, hidden)
+			}
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing after rejected reload with %q = %d %q, want 404 with %q", page, got.status, got.body, "custom page")
+			}
+		}
+	})
 }
 
 // Someone who can write to the served folder keeps exchanging a folder in it
