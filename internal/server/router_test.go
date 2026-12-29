@@ -1923,3 +1923,104 @@ func TestContentTypeCharset(t *testing.T) {
 		}
 	})
 }
+
+func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
+	t.Parallel()
+
+	atLimit := strings.Repeat("a=1&", 9999) + "a=1"
+	aboveLimit := strings.Repeat("a=1&", 10005) + "secret=val"
+	belowLimit := strings.Repeat("a=1&", 9998) + "a=1"
+
+	tests := []struct {
+		name            string
+		method          string
+		target          string
+		wantStatus      int
+		wantBody        string
+		wantLogContains string
+		wantLogAbsent   string
+	}{
+		{
+			name:            "GET at 10000 query parameters returns 400 before redirects and auth and omits query from log",
+			method:          http.MethodGet,
+			target:          "/old?" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantLogContains: `GET "/old" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "a=1",
+		},
+		{
+			name:            "GET above 10000 query parameters returns 400 before auth and omits query from log",
+			method:          http.MethodGet,
+			target:          "/a.txt?" + aboveLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantLogContains: `GET "/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "secret=val",
+		},
+		{
+			name:            "HEAD at 10000 query parameters returns 400 and omits query from log",
+			method:          http.MethodHead,
+			target:          "/a.txt?" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantLogContains: `HEAD "/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "a=1",
+		},
+		{
+			name:            "GET with 9999 query parameters reaches normal handling and logs query",
+			method:          http.MethodGet,
+			target:          "/a.txt?" + belowLimit,
+			wantStatus:      http.StatusUnauthorized,
+			wantLogContains: `GET "/a.txt?a=1`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+				t.Fatalf("failed to write test file: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old?! /new temporary\n"), 0o600); err != nil {
+				t.Fatalf("failed to write redirections: %v", err)
+			}
+
+			var out bytes.Buffer
+			s := &Server{
+				Path:          dir,
+				PathPrefix:    "/",
+				LogOutput:     &out,
+				ETagDisabled:  true,
+				GzipEnabled:   true,
+				JWTSigningKey: logEscapeKey,
+			}
+			if err := s.LoadRedirectionsIfEnabled(); err != nil {
+				t.Fatalf("LoadRedirectionsIfEnabled() error = %v", err)
+			}
+
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+
+			s.router().ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("%s %s status = %d, want %d (body: %q)", tt.method, req.URL.Path, rec.Code, tt.wantStatus, rec.Body.String())
+			}
+			if tt.wantBody != "" && rec.Body.String() != tt.wantBody {
+				t.Errorf("%s %s body = %q, want %q", tt.method, req.URL.Path, rec.Body.String(), tt.wantBody)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("%s %s X-Content-Type-Options = %q, want %q", tt.method, req.URL.Path, got, "nosniff")
+			}
+			if !strings.Contains(out.String(), tt.wantLogContains) {
+				t.Errorf("%s %s log = %.200q, want it to contain %q", tt.method, req.URL.Path, out.String(), tt.wantLogContains)
+			}
+			if tt.wantLogAbsent != "" && strings.Contains(out.String(), tt.wantLogAbsent) {
+				t.Errorf("%s %s log leaked %q", tt.method, req.URL.Path, tt.wantLogAbsent)
+			}
+		})
+	}
+}

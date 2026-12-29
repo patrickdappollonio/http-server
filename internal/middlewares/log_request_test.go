@@ -73,6 +73,10 @@ func TestLogRequestLine(t *testing.T) {
 		{name: "token in the path hidden with the spaces its first part starts with", target: inPath(`  {"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden with the tab and line breaks its first part starts with", target: inPath("\t\r\n" + `{"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden without the letters before the space its first part starts with", target: inPath(`ab {"alg":"HS256"}`), want: `GET "/a?token=YWIgREDACTED" -- 200`},
+		{name: "query string at parameter limit omits query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 9999) + "a=1", want: `GET "/docs/a.txt" -- 200`},
+		{name: "query string above parameter limit omits query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 10005) + "token=secret", want: `GET "/docs/a.txt" -- 200`},
+		{name: "query string just below parameter limit logs query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 9998) + "a=1", want: `GET "/docs/a.txt?` + strings.Repeat("a=1&", 9998) + `a=1" -- 200`},
+		{name: "token in path still hidden when query string reaches parameter limit", target: "/" + token(`{"alg":"HS256"}`) + "/a?" + strings.Repeat("a=1&", 9999) + "token=" + token(`{"alg":"HS256"}`), want: `GET "/REDACTED/a" -- 200`},
 	}
 
 	for _, tt := range tests {
