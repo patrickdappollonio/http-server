@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/patrickdappollonio/http-server/internal/common"
@@ -22,22 +23,16 @@ import (
 
 const warnPrefix = "[WARNING] >>> "
 
-// _valid is a global validator instance
-var _valid *validator.Validate
-
-// getValidator returns a global validator instance or
-// initializes it if it's not set
-func getValidator() *validator.Validate {
-	if _valid == nil {
-		// Create a custom validator
-		_valid = validator.New()
-		// Add custom validation rules
-		_valid.RegisterValidation("ispathprefix", validateIsPathPrefix)
-		_valid.RegisterValidation("httpstatus", validateIsHTTPStatus)
-	}
-
-	return _valid
-}
+var getValidator = sync.OnceValue(func() *validator.Validate {
+	v := validator.New()
+	v.RegisterTagNameFunc(func(fld reflect.StructField) string {
+		return fld.Tag.Get("flagName")
+	})
+	// Custom tag registration only fails on an empty tag or nil function.
+	_ = v.RegisterValidation("ispathprefix", validateIsPathPrefix)
+	_ = v.RegisterValidation("httpstatus", validateIsHTTPStatus)
+	return v
+})
 
 // ErrTokenDatesWithoutLogin is the startup error for a server told to check the
 // dates of tokens that has no JWT key and no other login.
@@ -46,11 +41,6 @@ var ErrTokenDatesWithoutLogin = errors.New("the \"ensure-unexpired-jwt\" setting
 // Validate checks the configuration using struct tags and validate
 // if the fields are valid per those rules
 func (s *Server) Validate() error {
-	// Read tag names from struct fields
-	getValidator().RegisterTagNameFunc(func(fld reflect.StructField) string {
-		return fld.Tag.Get("flagName")
-	})
-
 	// A login needs both halves, and starting with only one would leave
 	// the site open or silently ignore what was configured. The messages
 	// don't include the values, as both are secrets.
