@@ -576,7 +576,10 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 		defer releaseRoot()
 
 		pageLinks := linkTargets{}
-		location, boundary, _, releasePage, err := evalSettingWith(pageLinks, page, servedLinks, pinOptions{pinLocal: true, borrowed: rootPins, skipKept: true})
+		if rootPins == nil {
+			rootPins = noBorrowedPins
+		}
+		location, boundary, _, releasePage, err := evalSettingWith(pageLinks, page, servedLinks, pinOptions{pinLocal: true, borrowed: rootPins})
 		if err != nil {
 			releasePage()
 			return nil, err
@@ -1177,11 +1180,12 @@ func (p *procPins) Clear() {
 	})
 }
 
+var noBorrowedPins = map[string]*pinnedLink{}
+
 type pinOptions struct {
 	pinLocal bool
 	persist  bool
 	borrowed map[string]*pinnedLink
-	skipKept bool
 }
 
 type pinLookup struct {
@@ -1250,7 +1254,7 @@ func (l *pinLookup) usedPins() map[string]*pinnedLink {
 }
 
 func (l *pinLookup) finish(err error) {
-	if err != nil || !l.persist {
+	if err != nil || !l.persist || l.borrowed != nil {
 		return
 	}
 	if l.snap == nil && len(l.owned) == 0 {
@@ -1380,13 +1384,16 @@ func evalSetting(location string, pinNew bool) (string, string, func(), error) {
 
 func evalSettingWith(links linkTargets, location string, shared linkTargets, opts pinOptions) (string, string, map[string]*pinnedLink, func(), error) {
 	var snap *procSnapshot
-	if !opts.skipKept {
+	persist := opts.persist
+	if opts.borrowed != nil {
+		persist = false
+	} else {
 		snap = keptLinks.borrow(location)
 	}
 	lookup := &pinLookup{
 		key:      location,
 		pinLocal: opts.pinLocal,
-		persist:  opts.persist,
+		persist:  persist,
 		snap:     snap,
 		borrowed: opts.borrowed,
 	}
