@@ -841,6 +841,18 @@ func resolveRulesFile(servedPath string) (fileTarget, func(), error) {
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
+func statPrivateFileAt(folder dirHandle, name string) (os.FileInfo, error) {
+	info, err := lstatDirHandle(folder, name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, errReplaced
+	}
+	return info, nil
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
 func statPrivatePath(target privatePath) (os.FileInfo, error) {
 	if !target.rulesDir {
 		return os.Stat(target.location) //nolint:wrapcheck // caller ignores errors
@@ -851,17 +863,40 @@ func statPrivatePath(target privatePath) (os.FileInfo, error) {
 			return nil, err
 		}
 		defer release()
-		return useTarget(resolved, func(folder dirHandle, name string) (os.FileInfo, error) {
-			info, err := folder.Lstat(name)
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return nil, errReplaced
-			}
-			return info, nil
-		})
+		return useTarget(resolved, statPrivateFileAt)
 	})
+}
+
+func openPrivateFileAt(folder dirHandle, name string, hasFile func(os.FileInfo) bool) (*LoadedFile, error) {
+	found, err := lstatDirHandle(folder, name)
+	if err != nil {
+		return nil, err
+	}
+	if found.Mode()&fs.ModeSymlink != 0 {
+		return nil, errReplaced
+	}
+	if !IsContentFile(found) {
+		return nil, errIrregular
+	}
+	if hasFile(found) {
+		return nil, nil
+	}
+	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
+	if err != nil {
+		return nil, err //nolint:wrapcheck // caller ignores errors
+	}
+	opened, err := f.Stat()
+	if err == nil && !IsContentFile(opened) {
+		err = errIrregular
+	}
+	if err == nil && !os.SameFile(found, opened) {
+		err = errReplaced
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return newLoadedFile(f)
 }
 
 func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error) {
@@ -889,35 +924,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 		defer release()
 
 		return useTarget(resolved, func(folder dirHandle, name string) (*LoadedFile, error) {
-			found, err := folder.Lstat(name)
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			if found.Mode()&fs.ModeSymlink != 0 {
-				return nil, errReplaced
-			}
-			if !IsContentFile(found) {
-				return nil, errIrregular
-			}
-			if hasFile(found) {
-				return nil, nil
-			}
-			f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			opened, err := f.Stat()
-			if err == nil && !IsContentFile(opened) {
-				err = errIrregular
-			}
-			if err == nil && !os.SameFile(found, opened) {
-				err = errReplaced
-			}
-			if err != nil {
-				f.Close()
-				return nil, err
-			}
-			return newLoadedFile(f)
+			return openPrivateFileAt(folder, name, hasFile)
 		})
 	})
 }
