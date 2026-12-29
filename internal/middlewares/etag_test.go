@@ -76,3 +76,35 @@ func TestEtag_OverLimitNoHeader(t *testing.T) {
 		t.Errorf("unexpected ETag header %q", etag)
 	}
 }
+
+func TestMatchesEtag(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		known string
+		etag  string
+		want  bool
+	}{
+		{name: "exact strong match", known: `"v1"`, etag: `"v1"`, want: true},
+		{name: "weak header matches strong etag", known: `W/"v1"`, etag: `"v1"`, want: true},
+		{name: "strong header matches weak etag", known: `"v1"`, etag: `W/"v1"`, want: true},
+		{name: "weak header matches weak etag", known: `W/"v1"`, etag: `W/"v1"`, want: true},
+		{name: "comma-separated list matches weak etag", known: `"v0", W/"v1" , "v2"`, etag: `W/"v1"`, want: true},
+		{name: "wildcard matches strong etag", known: `*`, etag: `"v1"`, want: true},
+		{name: "wildcard matches weak etag", known: `*`, etag: `W/"v1"`, want: true},
+		{name: "non-matching list", known: `"v0", "v2"`, etag: `"v1"`, want: false},
+		{name: "empty header", known: ``, etag: `"v1"`, want: false},
+		{name: "empty etag does not match empty header", known: ``, etag: ``, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := MatchesEtag(tt.known, tt.etag); got != tt.want {
+				t.Errorf("MatchesEtag(%q, %q) = %t, want %t", tt.known, tt.etag, got, tt.want)
+			}
+		})
+	}
+}

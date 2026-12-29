@@ -3,6 +3,7 @@ package middlewares
 import (
 	"bytes"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -422,5 +423,109 @@ func TestHasTooManyQueryParams(t *testing.T) {
 		_ = HasTooManyQueryParams(large)
 	}); allocs != 0 {
 		t.Errorf("HasTooManyQueryParams(len=%d) allocated %.0f times per run, want 0", len(large), allocs)
+	}
+}
+
+func TestLogRequestHeadLogsZeroBytes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		method            string
+		path              string
+		handler           http.Handler
+		wantStatus        int
+		wantContentLength string
+		wantContentType   string
+		wantBody          string
+		wantLog           string
+	}{
+		{
+			name:   "HEAD without Gzip logs 0 bytes and preserves inferred Content-Length",
+			method: http.MethodHead,
+			path:   "/doc",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("hello world"))
+			}),
+			wantStatus:        http.StatusOK,
+			wantContentLength: "11",
+			wantContentType:   "text/plain; charset=utf-8",
+			wantBody:          "",
+			wantLog:           `HEAD "/doc" (200; 0 bytes)`,
+		},
+		{
+			name:   "HEAD rejected by middleware before Gzip logs 0 bytes",
+			method: http.MethodHead,
+			path:   "/secret",
+			handler: DisableAccessToFile("/", func(seg string) bool { return seg == "secret" }, http.StatusNotFound)(
+				Gzip(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte("should not reach"))
+				})),
+			),
+			wantStatus:        http.StatusNotFound,
+			wantContentLength: "14",
+			wantContentType:   "text/plain; charset=utf-8",
+			wantBody:          "",
+			wantLog:           `HEAD "/secret" (404; 0 bytes)`,
+		},
+		{
+			name:   "GET without Gzip logs written bytes",
+			method: http.MethodGet,
+			path:   "/doc",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("hello world"))
+			}),
+			wantStatus:        http.StatusOK,
+			wantContentLength: "11",
+			wantContentType:   "text/plain; charset=utf-8",
+			wantBody:          "hello world",
+			wantLog:           `GET "/doc" (200; 11 bytes)`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out bytes.Buffer
+			done := make(chan struct{})
+			logged := LogRequest(&out, `{http_method} "{url}" ({status_code}; {bytes_written} bytes)`)(tt.handler)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				logged.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), tt.method, srv.URL+tt.path, nil)
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext: %v", err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", tt.method, tt.path, err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("%s %s read body: %v", tt.method, tt.path, err)
+			}
+			<-done
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if got := resp.Header.Get("Content-Length"); got != tt.wantContentLength {
+				t.Errorf("Content-Length = %q, want %q", got, tt.wantContentLength)
+			}
+			if got := resp.Header.Get("Content-Type"); got != tt.wantContentType {
+				t.Errorf("Content-Type = %q, want %q", got, tt.wantContentType)
+			}
+			if string(body) != tt.wantBody {
+				t.Errorf("body = %q, want %q", string(body), tt.wantBody)
+			}
+			if got := strings.TrimSpace(out.String()); got != tt.wantLog {
+				t.Errorf("log = %q, want %q", got, tt.wantLog)
+			}
+		})
 	}
 }

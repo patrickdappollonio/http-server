@@ -2,6 +2,7 @@ package middlewares
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -38,6 +39,12 @@ func TestGzipContentTypeFilter(t *testing.T) {
 		{name: "json", contentType: "application/json; charset=utf-8", wantCompress: true},
 		{name: "xml", contentType: "application/xml; charset=utf-8", wantCompress: true},
 		{name: "javascript", contentType: "text/javascript; charset=utf-8", wantCompress: true},
+		{name: "plain text with zip filename parameter", contentType: "text/plain; filename=archive.zip", wantCompress: true},
+		{name: "malformed parameter", contentType: "text/plain; badparam", wantCompress: false},
+		{name: "unterminated quoted parameter", contentType: `text/plain; charset="utf-8`, wantCompress: false},
+		{name: "missing type before semicolon", contentType: "; charset=utf-8", wantCompress: false},
+		{name: "extra slash in media type", contentType: "text/plain/extra", wantCompress: false},
+		{name: "duplicate conflicting parameter", contentType: "text/plain; a=1; a=2", wantCompress: false},
 	}
 
 	for _, tt := range tests {
@@ -248,6 +255,51 @@ func TestGzipNotModifiedETag(t *testing.T) {
 			wantETag:       `"v1-gzip"`,
 		},
 		{
+			name:           "304 rewrites weak handler ETag matching weak gzip If-None-Match",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `W/"v1-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `W/"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `W/"v1-gzip"`,
+		},
+		{
+			name:           "304 rewrites weak handler ETag matching strong gzip If-None-Match",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"v1-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `W/"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `W/"v1-gzip"`,
+		},
+		{
+			name:           "304 rewrites weak handler ETag matching weak zstd If-None-Match",
+			acceptEncoding: "zstd",
+			ifNoneMatch:    `W/"v1-zstd"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `W/"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `W/"v1-zstd"`,
+		},
+		{
+			name:           "304 rewrites weak handler ETag matching strong zstd If-None-Match",
+			acceptEncoding: "zstd",
+			ifNoneMatch:    `"v1-zstd"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `W/"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `W/"v1-zstd"`,
+		},
+		{
+			name:           "304 keeps weak handler ETag for wildcard gzip",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `*, "other-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `W/"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `W/"v1"`,
+		},
+		{
 			name:           "304 keeps plain ETag when only another compressed ETag matches",
 			acceptEncoding: "gzip",
 			ifNoneMatch:    `"other-gzip", "v1"`,
@@ -317,5 +369,235 @@ func TestGzipNotModifiedETag(t *testing.T) {
 				t.Errorf("ETag = %q, want %q", got, tt.wantETag)
 			}
 		})
+	}
+}
+
+func TestShouldCompress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		contentType string
+		want        bool
+	}{
+		{name: "empty content type", contentType: "", want: false},
+		{name: "malformed parameter", contentType: "text/plain; badparam", want: false},
+		{name: "unterminated quote", contentType: `text/plain; charset="utf-8`, want: false},
+		{name: "missing type", contentType: "; charset=utf-8", want: false},
+		{name: "extra slash", contentType: "text/plain/extra", want: false},
+		{name: "duplicate conflicting parameter", contentType: "text/plain; a=1; a=2", want: false},
+		{name: "uppercase png with params", contentType: "IMAGE/PNG; charset=utf-8", want: false},
+		{name: "zip archive", contentType: "application/zip", want: false},
+		{name: "plain text with zip parameter", contentType: "text/plain; filename=archive.zip", want: true},
+		{name: "html with charset", contentType: "text/html; charset=utf-8", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := shouldCompress(tt.contentType); got != tt.want {
+				t.Errorf("shouldCompress(%q) = %t, want %t", tt.contentType, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGzipHeadGetParity(t *testing.T) {
+	t.Parallel()
+
+	smallText := []byte("hello world!")
+	smallHTML := []byte("<html><body>ok</body></html>")
+	largeHTML := []byte("<html><body>" + strings.Repeat("<p>compressible-content-block</p>", 120) + "</body></html>")
+	largePNG := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("pngdata"), 400)...)
+
+	tests := []struct {
+		name            string
+		handler         http.HandlerFunc
+		headOmitsZeroCL bool
+		wantStatus      int
+	}{
+		{
+			name: "Content-Length set without Content-Type on small body",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(smallText)))
+				w.Header().Set("ETag", `"small"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(smallText)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "Content-Length set without Content-Type on large compressible HTML",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(largeHTML)))
+				w.Header().Set("ETag", `"html"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(largeHTML)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "Content-Length set without Content-Type on large incompressible PNG",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(largePNG)))
+				w.Header().Set("ETag", `"png"`)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(largePNG)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "Content-Length >= minSize with no body written on HEAD",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Content-Length", strconv.Itoa(len(largeHTML)))
+				w.Header().Set("ETag", `"file"`)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(largeHTML)
+				}
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "Content-Length >= minSize incompressible with no body written on HEAD",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("Content-Length", strconv.Itoa(len(largePNG)))
+				w.Header().Set("ETag", `"img"`)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(largePNG)
+				}
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "small body without Content-Length or Content-Type",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("ETag", `"inferred"`)
+				_, _ = w.Write(smallHTML)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "204 No Content",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("ETag", `"no-content"`)
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name: "204 No Content with Content-Length header",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Content-Length", "4096")
+				w.Header().Set("ETag", `"no-content-cl"`)
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name: "304 Not Modified with Content-Length header",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Content-Length", "4096")
+				w.Header().Set("ETag", `"cached"`)
+				w.WriteHeader(http.StatusNotModified)
+			},
+			wantStatus: http.StatusNotModified,
+		},
+		{
+			name: "empty 200 handler with explicit zero Content-Length",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", "0")
+				w.WriteHeader(http.StatusOK)
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:            "empty 200 handler without WriteHeader or Content-Length",
+			handler:         func(http.ResponseWriter, *http.Request) {},
+			headOmitsZeroCL: true,
+			wantStatus:      http.StatusOK,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, coding := range []string{"", "gzip", "zstd"} {
+			name := tt.name
+			if coding != "" {
+				name += " " + coding
+			} else {
+				name += " plain"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				srv := httptest.NewServer(Gzip(tt.handler))
+				t.Cleanup(srv.Close)
+
+				transport := srv.Client().Transport.(*http.Transport).Clone()
+				transport.DisableCompression = true
+				client := &http.Client{Transport: transport}
+
+				do := func(method string) (*http.Response, []byte) {
+					t.Helper()
+					req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+"/item", nil)
+					if err != nil {
+						t.Fatalf("http.NewRequestWithContext(%s): %v", method, err)
+					}
+					if coding != "" {
+						req.Header.Set("Accept-Encoding", coding)
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Fatalf("%s /item: %v", method, err)
+					}
+					body, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						t.Fatalf("%s /item read body: %v", method, err)
+					}
+					return resp, body
+				}
+
+				getResp, _ := do(http.MethodGet)
+				headResp, headBody := do(http.MethodHead)
+
+				if getResp.StatusCode != tt.wantStatus {
+					t.Fatalf("GET status = %d, want %d", getResp.StatusCode, tt.wantStatus)
+				}
+				if headResp.StatusCode != getResp.StatusCode {
+					t.Errorf("HEAD status = %d, want %d (GET)", headResp.StatusCode, getResp.StatusCode)
+				}
+				if len(headBody) != 0 {
+					t.Errorf("HEAD body length = %d, want 0", len(headBody))
+				}
+
+				for _, header := range []string{"Content-Type", "Content-Encoding", "ETag"} {
+					if got, want := headResp.Header.Get(header), getResp.Header.Get(header); got != want {
+						t.Errorf("HEAD %s = %q, want %q (GET)", header, got, want)
+					}
+				}
+
+				switch {
+				case getResp.Header.Get("Content-Encoding") != "":
+					if got := headResp.Header.Get("Content-Length"); got != "" {
+						t.Errorf("HEAD Content-Length on compressed response = %q, want empty", got)
+					}
+				case tt.headOmitsZeroCL:
+					if got := headResp.Header.Get("Content-Length"); got != "" {
+						t.Errorf("HEAD Content-Length on empty 200 without Content-Length = %q, want empty", got)
+					}
+				default:
+					if got, want := headResp.Header.Get("Content-Length"), getResp.Header.Get("Content-Length"); got != want {
+						t.Errorf("HEAD Content-Length = %q, want %q (GET)", got, want)
+					}
+				}
+			})
+		}
 	}
 }

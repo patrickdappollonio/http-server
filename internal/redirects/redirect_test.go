@@ -20,6 +20,7 @@ func TestRedirectionEngine(t *testing.T) {
 		rules                string
 		visitedPath          string
 		keepTokenOnSite      bool
+		nilLogger            bool
 		expectHittingHandler bool
 		expectStatusCode     int
 		expectLocation       string
@@ -683,6 +684,14 @@ func TestRedirectionEngine(t *testing.T) {
 			expectLocation:   "/new?copy=" + signedToken + "&token=" + signedToken,
 			expectLog:        `REDIR "/old?copy=REDACTED&token=REDACTED` + tooManyParams + `" -> "/new?copy=REDACTED&token=REDACTED" (status: 302)` + "\n",
 		},
+		{
+			name:             "matching redirect with nil logger",
+			rules:            "/old /new temporary",
+			visitedPath:      "/old",
+			nilLogger:        true,
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/new",
+		},
 	}
 
 	for _, tt := range tests {
@@ -707,7 +716,9 @@ func TestRedirectionEngine(t *testing.T) {
 
 			var logOut bytes.Buffer
 			var logger io.Writer = os.Stderr
-			if tt.expectLog != "" {
+			if tt.nilLogger {
+				logger = nil
+			} else if tt.expectLog != "" {
 				logger = &logOut
 			}
 
