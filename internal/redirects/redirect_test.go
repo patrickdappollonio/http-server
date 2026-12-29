@@ -1,9 +1,12 @@
 package redirects
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -692,6 +695,116 @@ func TestRedirectionEngine(t *testing.T) {
 
 			if loc := rec.Header().Get("Location"); loc != tt.expectLocation {
 				t.Fatalf("expected location %q, got %q", tt.expectLocation, loc)
+			}
+		})
+	}
+}
+
+func TestMiddlewareRedirectionErrorHidesDetailsAndLogsEscapedWarning(t *testing.T) {
+	t.Parallel()
+
+	const (
+		signedToken = "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJlLXNlY3JldA"
+		signature   = "c2lnbmF0dXJlLXNlY3JldA"
+		wantBody    = "internal error handling redirection -- see application logs for more information"
+	)
+
+	tests := []struct {
+		name      string
+		setupReq  func(*http.Request)
+		wantInLog []string
+	}{
+		{
+			name: "malformed query with control characters and token parameter",
+			setupReq: func(req *http.Request) {
+				req.URL.RawQuery = "a=\nFORGED&token=" + signedToken
+			},
+			wantInLog: []string{
+				`"/old?a=\nFORGED&token=REDACTED"`,
+				"invalid control character in URL",
+			},
+		},
+		{
+			name: "malformed query with invisible unicode and authorization token in path",
+			setupReq: func(req *http.Request) {
+				req.URL.Path = "/" + signedToken + "/old"
+				req.URL.RawQuery = "x=\x00\u202e\u3164"
+				req.Header.Set("Authorization", "Bearer "+signedToken)
+			},
+			wantInLog: []string{
+				`"/REDACTED/old?x=\x00\u202e\u3164"`,
+				"invalid control character in URL",
+			},
+		},
+		{
+			name: "malformed opaque request URI with token parameter",
+			setupReq: func(req *http.Request) {
+				req.URL = &url.URL{
+					Opaque:   "relative-uri",
+					RawQuery: "token=" + signedToken,
+				}
+			},
+			wantInLog: []string{
+				`"relative-uri?token=REDACTED"`,
+				"invalid URI for request",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			redirector, err := New("/old /new temporary")
+			if err != nil {
+				t.Fatalf("New() error = %v, want nil", err)
+			}
+
+			var out bytes.Buffer
+			nextCalled := false
+			handler := redirector.Middleware(&out)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nextCalled = true
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/old", nil)
+			tt.setupReq(req)
+			rec := httptest.NewRecorder()
+
+			handler.ServeHTTP(rec, req)
+
+			if nextCalled {
+				t.Error("Middleware() invoked next handler on internal redirection error, want it skipped")
+			}
+			if rec.Code != http.StatusInternalServerError {
+				t.Errorf("Middleware() status = %d, want %d", rec.Code, http.StatusInternalServerError)
+			}
+			if got := strings.TrimSpace(rec.Body.String()); got != wantBody {
+				t.Errorf("Middleware() body = %q, want %q", got, wantBody)
+			}
+			for _, forbidden := range []string{signedToken, signature, "invalid request URI", "FORGED"} {
+				if strings.Contains(rec.Body.String(), forbidden) {
+					t.Errorf("Middleware() body %q leaked %q", rec.Body.String(), forbidden)
+				}
+			}
+
+			logged := out.String()
+			lines := strings.Split(strings.TrimSuffix(logged, "\n"), "\n")
+			if logged == "" || len(lines) != 1 {
+				t.Fatalf("Middleware() logged %d lines (%q), want 1 warning line", len(lines), logged)
+			}
+			if !strings.HasPrefix(lines[0], "[WARNING] >>> ") {
+				t.Errorf("Middleware() log line = %q, want prefix %q", lines[0], "[WARNING] >>> ")
+			}
+			for _, want := range tt.wantInLog {
+				if !strings.Contains(lines[0], want) {
+					t.Errorf("Middleware() log line = %q, want it to contain %q", lines[0], want)
+				}
+			}
+			for _, forbidden := range []string{signedToken, signature, "invalid request URI"} {
+				if strings.Contains(lines[0], forbidden) {
+					t.Errorf("Middleware() log line %q must not contain %q", lines[0], forbidden)
+				}
 			}
 		})
 	}
