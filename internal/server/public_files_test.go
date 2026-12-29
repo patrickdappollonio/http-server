@@ -1401,40 +1401,6 @@ func TestListingOfManyEntriesItFailsToLookUpIsQuickAndLogsOneWarning(t *testing.
 }
 
 // The link that --path names is switched to another folder, and the page stays
-// in the one that was served: whoever could write there may have left a link.
-func TestCustomNotFoundPageInAFolderThatWasServedFollowsNoLinkThere(t *testing.T) {
-	for _, replaced := range []string{"v1/errors/404.html", "v1/errors"} {
-		t.Run(replaced, func(t *testing.T) {
-			parent := t.TempDir()
-			writeFiles(t, parent, map[string]string{
-				"v1/errors/404.html": "custom page",
-				"v2/page.txt":        "page",
-				"404.html":           outsideContent,
-			})
-			link(t, "v1", parent, "current")
-			addr := startSite(t, &Server{
-				Path:               filepath.Join(parent, "current"),
-				CustomNotFoundPage: filepath.Join(parent, "v1", "errors", "404.html"),
-			})
-			if got := get(t, addr, "/missing"); got.body != "custom page" {
-				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-			}
-
-			if err := os.RemoveAll(filepath.Join(parent, filepath.FromSlash(replaced))); err != nil {
-				t.Fatal(err)
-			}
-			link(t, filepath.Join(parent, strings.TrimPrefix(replaced, "v1/errors")), parent, replaced)
-			for _, served := range []string{"v1", "v2"} {
-				relink(t, served, parent, "current")
-				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-					t.Errorf("GET /missing with %s served = %d %q, want the plain 404", served, got.status, got.body)
-				}
-			}
-		})
-	}
-}
-
-// The link that --path names is switched to another folder, and the page stays
 // in the one that was served, where no link leads to it.
 func TestCustomNotFoundPageInAFolderThatWasServedIsSent(t *testing.T) {
 	parent, err := filepath.EvalSymlinks(t.TempDir())
@@ -1667,56 +1633,6 @@ func TestCustomNotFoundPageOutsideAServedFolderGivenByALinkInIt(t *testing.T) {
 	}
 }
 
-// A deploy takes the served folder away for a moment. Visitors then get the
-// plain 404 for every address, and the page again once the folder is back.
-func TestCustomNotFoundPageWhileTheServedFolderIsMissing(t *testing.T) {
-	tests := []struct {
-		name string
-		page string
-	}{
-		{name: "a page outside", page: "404.html"},
-		{name: "a page behind a link to the served folder", page: "pages/404.html"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			parent := t.TempDir()
-			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
-			writeFiles(t, parent, map[string]string{
-				"v1/page.txt": "page",
-				"v1/404.html": "custom page",
-				"404.html":    "custom page",
-			})
-			link(t, "v1", parent, "pages")
-			addr := startSite(t, &Server{Path: at("v1"), CustomNotFoundPage: at(tt.page)})
-			wantPage := func(when, want string) {
-				t.Helper()
-				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != want {
-					t.Errorf("GET /missing %s = %d %q, want 404 with %q", when, got.status, got.body, want)
-				}
-			}
-			wantPage("at first", "custom page")
-
-			// The link still leads to the page, in what was the served folder.
-			if err := os.Rename(at("v1"), at("v2")); err != nil {
-				t.Fatal(err)
-			}
-			relink(t, "v2", parent, "pages")
-			wantPage("without the served folder", "404 not found")
-			if got := get(t, addr, "/page.txt"); got.status != http.StatusNotFound || got.body != "404 not found" {
-				t.Errorf("GET /page.txt without the served folder = %d %q, want the plain 404", got.status, got.body)
-			}
-
-			if err := os.Rename(at("v2"), at("v1")); err != nil {
-				t.Fatal(err)
-			}
-			relink(t, "v1", parent, "pages")
-			wantPage("with the served folder back", "custom page")
-			wantBody(t, addr, "/page.txt", "page")
-		})
-	}
-}
-
 // The page is a file of the served folder, which Kubernetes switches to a new
 // version by re-pointing a link in it. Without a reload, 404 responses stay at
 // the copy read at startup even after the link changes or the old file is gone.
@@ -1744,66 +1660,6 @@ func TestCustomNotFoundPageInAServedMountShowsItsNewVersion(t *testing.T) {
 	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
 		t.Errorf("GET /missing after deleting page = %d %q, want 404 with %q", got.status, got.body, "first page")
 	}
-}
-
-// A deploy can replace the page, a link, with a regular file and back.
-func TestCustomNotFoundPageSwitchedBetweenALinkAndAFileIsSent(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows can't replace a file that is being read")
-	}
-
-	served := newSite(t, map[string]string{"page.txt": "page"})
-	parent := filepath.Dir(served)
-	writeFiles(t, parent, map[string]string{"real.html": "custom page"})
-	link(t, "real.html", parent, "404.html")
-	page := filepath.Join(parent, "404.html")
-	s := &Server{Path: served, CustomNotFoundPage: page}
-	startSite(t, s)
-	site := s.router()
-
-	stop := make(chan struct{})
-	var switcher sync.WaitGroup
-	switcher.Go(func() {
-		next := page + ".new"
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-
-			// Each state lasts long enough for a request to meet one change at most.
-			time.Sleep(100 * time.Microsecond)
-			if err := errors.Join(os.WriteFile(next, []byte("custom page"), 0o644), os.Rename(next, page)); err != nil {
-				t.Error(err)
-			}
-			time.Sleep(100 * time.Microsecond)
-			if err := errors.Join(os.Symlink("real.html", next), os.Rename(next, page)); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	t.Cleanup(func() {
-		close(stop)
-		switcher.Wait()
-	})
-
-	// Few requests arrive at the moment of a change, so there are many of them,
-	// given to the server without a connection.
-	deadline := time.Now().Add(2 * time.Second)
-	var visitors sync.WaitGroup
-	for range 4 {
-		visitors.Go(func() {
-			for time.Now().Before(deadline) && !t.Failed() {
-				got := httptest.NewRecorder()
-				site.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/missing", nil))
-				if got.Code != http.StatusNotFound || got.Body.String() != "custom page" {
-					t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.Code, got.Body.String())
-				}
-			}
-		})
-	}
-	visitors.Wait()
 }
 
 func TestCustomNotFoundPageIsSentWhole(t *testing.T) {

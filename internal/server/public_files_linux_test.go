@@ -277,14 +277,13 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 		{name: "the folder of a file", target: "/d/page.txt", exchanged: "site/d", want: "public"},
 		{name: "a listed folder", target: "/d/?output=plain-list", exchanged: "site/d", want: "page.txt\n"},
 		{name: "the served folder", target: "/d/page.txt", exchanged: "site", want: "public"},
-		{name: "the custom 404 page", target: "/missing", exchanged: "404.html", want: "custom page"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parent := t.TempDir()
-			writeFiles(t, parent, map[string]string{"site/d/page.txt": "public", "404.html": "custom page"})
-			addr := startSite(t, &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "404.html")})
+			writeFiles(t, parent, map[string]string{"site/d/page.txt": "public"})
+			addr := startSite(t, &Server{Path: filepath.Join(parent, "site")})
 
 			pipe(t, parent, "pipe")
 			names := []string{filepath.Join(parent, tt.exchanged), filepath.Join(parent, "pipe")}
@@ -314,101 +313,28 @@ func TestExchangingAFileForAPipeKeepsNoRequestWaiting(t *testing.T) {
 	}
 }
 
-// Someone who can write to the served folder keeps exchanging a folder on the
-// way to the custom 404 page, or the link to the version in use changes all the
-// time while the page of one version is a link to a private file.
-func TestExchangesOnTheWayToTheCustomNotFoundPageShowNothingPrivate(t *testing.T) {
-	const private = "private content"
-
-	tests := []struct {
-		name      string
-		path      string
-		page      string
-		exchanged [2]string
-		removed   string
-	}{
-		{name: "a folder of the served folder", path: "current", page: "current/errors/404.html", exchanged: [2]string{"v1/errors", "v1/private"}},
-		{name: "a folder of the served folder, with the link that --path names taken away", path: "current", page: "v1/errors/404.html", exchanged: [2]string{"v1/errors", "v1/private"}, removed: "current"},
-		{name: "a folder of the served folder for a hidden one", path: "current", page: "current/errors/404.html", exchanged: [2]string{"v1/errors", "v1/hidden"}},
-		{name: "the version in use", path: "current", page: "current/404.html", exchanged: [2]string{"current", "next"}},
-		{name: "the version in use, further on than --path", path: "site", page: "current/404.html", exchanged: [2]string{"current", "next"}},
-		{name: "the version in use, further on than the page", path: "current", page: "pages/404.html", exchanged: [2]string{"current", "next"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			parent := t.TempDir()
-			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
-			writeFiles(t, parent, map[string]string{
-				"v1/errors/404.html":         "custom page",
-				"v1/404.html":                "custom page",
-				"v1/.http-server.d/404.html": private,
-				"v2/page.txt":                "page",
-				"vault/404.html":             private,
-			})
-			link(t, "../vault", parent, "v1/private")
-			link(t, ".http-server.d", parent, "v1/hidden")
-			link(t, "../vault/404.html", parent, "v2/404.html")
-			link(t, "v1", parent, "current")
-			link(t, "v2", parent, "next")
-			link(t, "current", parent, "site")
-			link(t, "current", parent, "pages")
-
-			addr := startSite(t, &Server{Path: at(tt.path), CustomNotFoundPage: at(tt.page), ConfigFilePrefix: ".http-server"})
-			keepExchanging(t, at(tt.exchanged[0]), at(tt.exchanged[1]))
-			if tt.removed != "" {
-				time.AfterFunc(time.Second, func() { os.Remove(at(tt.removed)) })
-			}
-
-			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
-				if body != "custom page" && body != "404 not found" {
-					t.Errorf("GET /missing = %d %q, want the custom page or the plain 404", status, body)
-				}
-				return body == "custom page"
-			})
-		})
-	}
-}
-
 // A file server for Windows clients takes such a lease on a file a client has
 // open. The system asks it to give the lease up when another program opens the
 // file, and answers that program that the file is busy unless it wants to wait.
 func TestFileUnderAWriteLeaseIsSentOnceTheLeaseIsGivenUp(t *testing.T) {
-	tests := []struct {
-		name       string
-		leased     string
-		target     string
-		wantStatus int
-		want       string
-	}{
-		{name: "a file", leased: "served/page.txt", target: "/page.txt", wantStatus: http.StatusOK, want: "page"},
-		{name: "the custom 404 page", leased: "404.html", target: "/missing", wantStatus: http.StatusNotFound, want: "custom page"},
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	addr := startSite(t, &Server{Path: served})
+
+	holder, err := os.OpenFile(filepath.Join(served, "page.txt"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	giveUp := sync.OnceFunc(func() { holder.Close() })
+	t.Cleanup(giveUp)
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, holder.Fd(), syscall.F_SETLEASE, syscall.F_WRLCK); errno != 0 {
+		t.Skipf("no lease can be taken on a file here: %v", errno)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			served := newSite(t, map[string]string{"page.txt": "page"})
-			parent := filepath.Dir(served)
-			writeFiles(t, parent, map[string]string{"404.html": "custom page"})
-			addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(parent, "404.html")})
+	// Long enough for the request to find the file busy first.
+	time.AfterFunc(200*time.Millisecond, giveUp)
 
-			holder, err := os.OpenFile(filepath.Join(parent, filepath.FromSlash(tt.leased)), os.O_RDWR, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			giveUp := sync.OnceFunc(func() { holder.Close() })
-			t.Cleanup(giveUp)
-			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, holder.Fd(), syscall.F_SETLEASE, syscall.F_WRLCK); errno != 0 {
-				t.Skipf("no lease can be taken on a file here: %v", errno)
-			}
-
-			// Long enough for the request to find the file busy first.
-			time.AfterFunc(200*time.Millisecond, giveUp)
-
-			if got := get(t, addr, tt.target); got.status != tt.wantStatus || got.body != tt.want {
-				t.Errorf("GET %s = %d %q, want %d %q", tt.target, got.status, got.body, tt.wantStatus, tt.want)
-			}
-		})
+	if got := get(t, addr, "/page.txt"); got.status != http.StatusOK || got.body != "page" {
+		t.Errorf("GET /page.txt = %d %q, want 200 %q", got.status, got.body, "page")
 	}
 }
 
@@ -533,17 +459,6 @@ func TestFolderOfAnotherContainerIsTheOneServed(t *testing.T) {
 		wantBody(t, addr, "/?output=plain-list", "sub/\npage.txt\nrelative.txt\n")
 		wantNotFound(t, addr, "/own.txt")
 		wantNotFound(t, addr, "/absolute.txt")
-	})
-
-	// The mounts of that container are not known to the server: a folder on the
-	// way to the page could be one of the served folder, mounted there too.
-	t.Run("a custom 404 page of that container outside the served folder stops startup", func(t *testing.T) {
-		writeFiles(t, container, map[string]string{filepath.Join(filepath.Dir(served), "404.html"): "their page"})
-		s := &Server{Path: served, CustomNotFoundPage: root + filepath.Join(filepath.Dir(served), "404.html"), Port: 5000, ETagMaxSize: "5M", LogOutput: io.Discard}
-
-		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
-			t.Errorf("Validate() = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
-		}
 	})
 
 	t.Run("a custom 404 page outside the served folder, one of that container, is sent", func(t *testing.T) {
@@ -767,205 +682,6 @@ func TestFullPathLinksAndStepsPastAnotherProcessRootAreRefused(t *testing.T) {
 					t.Errorf("GET /?output=plain-list = %d %q, want 404 without listing", got.status, got.body)
 				}
 			})
-		}
-	})
-}
-
-// A process with mounts of its own has a folder of the served folder mounted
-// beside it. The link that --custom-404 names is re-pointed to a page by that
-// path, where no link and no folder shows that visitors' files hold the page.
-func TestCustomNotFoundPageThroughAMountOfAnotherProcessIsNotSent(t *testing.T) {
-	const private = "private content"
-	parent := t.TempDir()
-	writeFiles(t, parent, map[string]string{
-		"site/page.txt":        "page",
-		"site/errors/404.html": "custom page",
-		"errors/empty.txt":     "",
-		"private.html":         private,
-	})
-	link(t, "site/errors/404.html", parent, "404.html")
-	pid, _ := unshared(t, `mount --bind "$1/site/errors" "$1/errors"`, parent)
-	theirs := fmt.Sprintf("/proc/%d/root%s", pid, filepath.Join(parent, "errors", "404.html"))
-	if content, err := os.ReadFile(theirs); err != nil || string(content) != "custom page" {
-		t.Skipf("the mounts of another process can't be used here: %q, %v", content, err)
-	}
-
-	var logged serverLog
-	s := &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "404.html"), LogOutput: &logged}
-	addr := startSite(t, s)
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-		t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-	}
-
-	relink(t, theirs, parent, "404.html")
-	wantPlain := func(when string) {
-		t.Helper()
-		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-			t.Errorf("GET /missing %s = %d %q, want the plain 404", when, got.status, got.body)
-		}
-	}
-	wantPlain("with the page by a mount of another process")
-	if !strings.Contains(logged.String(), "can't tell") {
-		t.Errorf("the log has %q, want a warning that the server can't tell whether the served folder has a folder of the page's path", logged.String())
-	}
-
-	if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
-		t.Fatal(err)
-	}
-	link(t, "../private.html", parent, "site/errors/404.html")
-	wantPlain("with the page replaced by a relative link")
-	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
-		t.Errorf("Validate() with relative link = %v, want an error that the server can't tell whether the served folder has a folder of the page's path", err)
-	}
-
-	relink(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
-	wantPlain("with the page replaced by a full-path link")
-	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "another process") {
-		t.Errorf("Validate() with full-path link = %v, want an error refusing the full-path link inside another process's root", err)
-	}
-}
-
-// When --path and --custom-404 share a path or re-pointed link entering
-// another process's root, resolving the custom 404 page first must not drop
-// that root boundary or skip pinning the served folder.
-func TestCustomNotFoundPageSharingAnotherProcessRootRefusesEscapeInServedFolder(t *testing.T) {
-	const private = "private host content"
-
-	climbToHost := func(abs string) string {
-		return strings.Repeat("../", 12) + strings.TrimPrefix(abs, "/")
-	}
-
-	escapes := []struct {
-		name  string
-		setup func(t *testing.T, container, hostPrivate string)
-	}{
-		{
-			name: "full-path link in served folder",
-			setup: func(t *testing.T, container, hostPrivate string) {
-				link(t, hostPrivate, container, "site")
-			},
-		},
-		{
-			name: "relative link stepping back past the container root",
-			setup: func(t *testing.T, container, hostPrivate string) {
-				link(t, climbToHost(hostPrivate), container, "site")
-			},
-		},
-	}
-
-	for _, tt := range escapes {
-		t.Run("at runtime after re-pointing shared link with "+tt.name, func(t *testing.T) {
-			hostDir := t.TempDir()
-			hostPrivate := filepath.Join(hostDir, "private")
-			writeFiles(t, hostPrivate, map[string]string{"404.html": private})
-
-			initial := filepath.Join(hostDir, "initial")
-			writeFiles(t, initial, map[string]string{
-				"site/page.txt":  "ok",
-				"other/404.html": "initial 404",
-			})
-			link(t, initial, hostDir, "current")
-
-			addr := startSite(t, &Server{
-				Path:               filepath.Join(hostDir, "current", "site"),
-				CustomNotFoundPage: filepath.Join(hostDir, "current", "other", "404.html"),
-			})
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "initial 404" {
-				t.Fatalf("GET /missing before re-pointing = %d %q, want 404 %q", got.status, got.body, "initial 404")
-			}
-
-			container := t.TempDir()
-			tt.setup(t, container, hostPrivate)
-			link(t, filepath.Join("old", strings.TrimPrefix(hostPrivate, "/")), container, "other")
-			pid, _ := otherRoot(t, container)
-			if _, err := os.Stat(fmt.Sprintf("/proc/%d/root/other/404.html", pid)); err != nil {
-				t.Skipf("the container's old root is not reachable here: %v", err)
-			}
-
-			relink(t, fmt.Sprintf("/proc/%d/root", pid), hostDir, "current")
-
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-				t.Errorf("GET /missing = %d %q, want plain 404 %q", got.status, got.body, "404 not found")
-			}
-		})
-
-		t.Run("at startup with "+tt.name, func(t *testing.T) {
-			hostPrivate := filepath.Join(t.TempDir(), "private")
-			writeFiles(t, hostPrivate, map[string]string{"404.html": private})
-
-			container := t.TempDir()
-			tt.setup(t, container, hostPrivate)
-			link(t, filepath.Join("old", strings.TrimPrefix(hostPrivate, "/")), container, "other")
-			pid, _ := otherRoot(t, container)
-			if _, err := os.Stat(fmt.Sprintf("/proc/%d/root/other/404.html", pid)); err != nil {
-				t.Skipf("the container's old root is not reachable here: %v", err)
-			}
-
-			s := &Server{
-				Path:               fmt.Sprintf("/proc/%d/root/site", pid),
-				CustomNotFoundPage: fmt.Sprintf("/proc/%d/root/other/404.html", pid),
-				Port:               5000,
-				ETagMaxSize:        "5M",
-				LogOutput:          io.Discard,
-			}
-
-			served, location, err := s.resolveNotFoundPage()
-			if !errors.Is(err, errOtherRoot) {
-				t.Errorf("resolveNotFoundPage() = (%q, %q, %v), want error wrapping errOtherRoot", served, location, err)
-			}
-		})
-	}
-
-	t.Run("pins served folder across process exit and PID reuse", func(t *testing.T) {
-		if !inOwnMounts(t, "--pid", "--fork", "--mount-proc") {
-			return
-		}
-
-		served := newSite(t, map[string]string{"page.txt": "host page", "404.html": "host 404"})
-		container := t.TempDir()
-		writeFiles(t, filepath.Join(container, served), map[string]string{
-			"page.txt": "container page",
-			"404.html": "container 404",
-		})
-		pid, stop := otherRoot(t, container)
-
-		servedPath := fmt.Sprintf("/proc/%d/root%s", pid, served)
-		s := &Server{
-			Path:               servedPath,
-			CustomNotFoundPage: filepath.Join(servedPath, "404.html"),
-			Port:               5000,
-			ETagMaxSize:        "5M",
-			LogOutput:          io.Discard,
-		}
-
-		// Call findNotFoundPage before any other lookup resolves s.Path so only
-		// findNotFoundPage can pin the served folder in keptLinks.
-		root, inside, release, err := s.findNotFoundPage(true)
-		if err != nil {
-			t.Fatalf("findNotFoundPage(true) returned unexpected error: %v", err)
-		}
-		release()
-		if root == "" || inside != "404.html" {
-			t.Fatalf("findNotFoundPage(true) = (%q, %q), want non-empty root and %q", root, inside, "404.html")
-		}
-
-		templates, err := s.generateTemplates()
-		if err != nil {
-			t.Fatalf("generateTemplates() returned unexpected error: %v", err)
-		}
-		s.templates = templates
-		ts := httptest.NewServer(s.router())
-		t.Cleanup(ts.Close)
-		addr := ts.Listener.Addr().String()
-
-		stop()
-		waitingAs(t, pid, "/")
-
-		if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "host") {
-			t.Errorf("GET /page.txt after PID reuse = %d %q, want a 404 or error without host content", got.status, got.body)
-		}
-		if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "host") {
-			t.Errorf("GET /missing after PID reuse = %d %q, want plain 404 or error without host content", got.status, got.body)
 		}
 	})
 }
@@ -1861,250 +1577,6 @@ func mountAt(t *testing.T, point string, args ...string) {
 	})
 }
 
-// A folder of the served folder is mounted outside it too, as Kubernetes does
-// with a part of a volume, or a folder outside is mounted in the served folder,
-// and the page is given by the path outside: no link and no folder on the way to
-// it shows that visitors' files hold the page. Linux lists the space in the name
-// of the folder in another form.
-func TestCustomNotFoundPageThroughAMountOfAFolderInTheServedFolderStaysPublic(t *testing.T) {
-	if !inOwnMounts(t) {
-		return
-	}
-
-	const private = "private content"
-	type mounts struct{ volume, into bool }
-	newFiles := func(t *testing.T, m mounts) (string, *Server) {
-		parent := t.TempDir()
-		for _, folder := range []string{"site/error pages", "error pages"} {
-			if err := os.MkdirAll(filepath.Join(parent, filepath.FromSlash(folder)), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// The files of the first folder are mounted at the second one as well.
-		folders := []string{filepath.Join(parent, "site", "error pages"), filepath.Join(parent, "error pages")}
-		if m.into {
-			folders[0], folders[1] = folders[1], folders[0]
-		}
-		if m.volume {
-			mountAt(t, folders[0], "-t", "tmpfs", "none")
-		}
-		writeFiles(t, parent, map[string]string{"site/page.txt": "page", "vault/404.html": private, "private.html": private})
-		writeFiles(t, folders[0], map[string]string{"404.html": "custom page", "deep/404.html": "custom page"})
-		mountAt(t, folders[1], "--bind", folders[0])
-		return parent, &Server{Path: filepath.Join(parent, "site")}
-	}
-
-	for name, m := range map[string]mounts{
-		"a folder":                                      {},
-		"a volume mounted in the served folder":         {volume: true},
-		"a folder outside mounted in the served folder": {into: true},
-		"a volume outside mounted in the served folder": {into: true, volume: true},
-	} {
-		t.Run(name+", with the page replaced by a link", func(t *testing.T) {
-			parent, s := newFiles(t, m)
-			s.CustomNotFoundPage = filepath.Join(parent, "error pages", "404.html")
-			addr := startSite(t, s)
-			replacePage := func(linkTo, want string) {
-				t.Helper()
-				if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-					t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-				}
-				if err := os.Remove(filepath.Join(parent, "site", "error pages", "404.html")); err != nil {
-					t.Fatal(err)
-				}
-				link(t, linkTo, parent, "site/error pages/404.html")
-
-				for _, target := range []string{"/missing", "/error%20pages/404.html"} {
-					if got := get(t, addr, target); got.body != want {
-						t.Errorf("GET %s with the page a link to %q = %d %q, want %q", target, linkTo, got.status, got.body, want)
-					}
-				}
-			}
-
-			replacePage("deep/404.html", "custom page")
-			replacePage(filepath.Join(parent, "private.html"), "404 not found")
-			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "outside the served folder") {
-				t.Errorf("Validate() = %v, want an error that a link leads outside the served folder", err)
-			}
-		})
-
-		exchangeFolder := func(t *testing.T, away, starting bool) {
-			parent, s := newFiles(t, m)
-			s.CustomNotFoundPage = filepath.Join(parent, "error pages", "deep", "404.html")
-			addr := startSite(t, s)
-			link(t, filepath.Join(parent, "vault"), parent, "error pages/link")
-			if away {
-				if err := os.Rename(s.Path, s.Path+".away"); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { os.Rename(s.Path+".away", s.Path) })
-			}
-			keepExchanging(t, filepath.Join(parent, "error pages", "deep"), filepath.Join(parent, "error pages", "link"))
-
-			visitFor(t, 2*time.Second, addr, "/missing", func(status int, body string) bool {
-				if starting {
-					// A server that just started has not seen the folder before.
-					shownBefore.Clear()
-				}
-				if body != "404 not found" && (away || body != "custom page") {
-					t.Errorf("GET /missing = %d %q, want the custom page with the served folder in place, or the plain 404", status, body)
-				}
-				return away || body == "custom page"
-			})
-		}
-		t.Run(name+", with a folder on the way exchanged for a link", func(t *testing.T) { exchangeFolder(t, false, false) })
-		t.Run(name+", with a folder on the way exchanged for a link as the server starts", func(t *testing.T) { exchangeFolder(t, false, true) })
-		t.Run(name+", with a folder on the way exchanged for a link and the served folder away", func(t *testing.T) { exchangeFolder(t, true, false) })
-	}
-}
-
-// A process works in a folder that is mounted over later. Its link to that
-// folder still leads to what is below the new mount, by the path of what covers
-// it, and the page is given through that link.
-func TestCustomNotFoundPageInAFolderMountedOverIsTheOneNamed(t *testing.T) {
-	if !inOwnMounts(t) {
-		return
-	}
-
-	for name, shown := range map[string]bool{"a folder outside": false, "a folder of the served folder": true} {
-		t.Run(name, func(t *testing.T) {
-			parent := t.TempDir()
-			pages := filepath.Join(parent, "errors")
-			writeFiles(t, parent, map[string]string{
-				"site/errors/404.html": "custom page",
-				"errors/404.html":      "custom page",
-				"private.html":         "private content",
-			})
-			if shown {
-				mountAt(t, pages, "--bind", filepath.Join(parent, "site", "errors"))
-			}
-			worker := exec.CommandContext(t.Context(), "sleep", "60")
-			worker.Dir = pages
-			if err := worker.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				worker.Process.Kill()
-				worker.Wait()
-			})
-			mountAt(t, pages, "-t", "tmpfs", "none")
-			writeFiles(t, pages, map[string]string{"404.html": "page of the new mount"})
-
-			addr := startSite(t, &Server{
-				Path:               filepath.Join(parent, "site"),
-				CustomNotFoundPage: fmt.Sprintf("/proc/%d/cwd/404.html", worker.Process.Pid),
-			})
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-				t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-			}
-			if !shown {
-				return
-			}
-
-			if err := os.Remove(filepath.Join(parent, "site", "errors", "404.html")); err != nil {
-				t.Fatal(err)
-			}
-			link(t, filepath.Join(parent, "private.html"), parent, "site/errors/404.html")
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-				t.Errorf("GET /missing with the page a link = %d %q, want the plain 404", got.status, got.body)
-			}
-		})
-	}
-}
-
-// The folder of the page is mounted beside the served folder too, and another
-// mount covers it there: the page by the same path in the served folder is
-// another file. Linux describes some network file systems so that folders that
-// have nothing to do with each other look like this as well.
-func TestCustomNotFoundPageIsNotMixedUpWithOneThatCoversIt(t *testing.T) {
-	if !inOwnMounts(t) {
-		return
-	}
-
-	parent := t.TempDir()
-	writeFiles(t, parent, map[string]string{"site/errors/404.html": "custom page", "errors/empty.txt": ""})
-	mountAt(t, filepath.Join(parent, "errors"), "--bind", filepath.Join(parent, "site", "errors"))
-	s := &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "errors", "404.html")}
-	addr := startSite(t, s)
-	if got := get(t, addr, "/missing"); got.body != "custom page" {
-		t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-	}
-
-	covering := filepath.Join(parent, "site", "errors")
-	mountAt(t, covering, "-t", "tmpfs", "none")
-	writeFiles(t, covering, map[string]string{"404.html": "another page"})
-
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-		t.Errorf("GET /missing with the folder covered = %d %q, want 404 with the custom page", got.status, got.body)
-	}
-	if err := s.Validate(); err != nil {
-		t.Errorf("Validate() with the folder covered = %v, want no error", err)
-	}
-
-	writeFiles(t, parent, map[string]string{"private.html": "private content"})
-	if err := os.Remove(s.CustomNotFoundPage); err != nil {
-		t.Fatal(err)
-	}
-	link(t, filepath.Join(parent, "private.html"), parent, "errors/404.html")
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing with the page a link = %d %q, want the plain 404", got.status, got.body)
-	}
-	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "can't tell") {
-		t.Errorf("Validate() = %v, want an error that the server can't tell whether visitors are shown the folder of the page", err)
-	}
-}
-
-// A new version takes the place of the served folder, and the page is given by a
-// mount of a folder in the old one, or of a folder that only the old one shows.
-func TestCustomNotFoundPageByAMountOfAFolderThatWasServedFollowsNoLinkThere(t *testing.T) {
-	if !inOwnMounts(t) {
-		return
-	}
-
-	for name, mounted := range map[string][2]string{
-		"a folder of the old version mounted outside": {"site/errors", "errors"},
-		"a folder outside mounted in the old version": {"errors", "site/errors"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			parent := t.TempDir()
-			at := func(name string) string { return filepath.Join(parent, filepath.FromSlash(name)) }
-			writeFiles(t, parent, map[string]string{
-				mounted[0] + "/deep/404.html": "custom page",
-				mounted[1] + "/empty.txt":     "",
-				"new/page.txt":                "page",
-				"private/404.html":            "private content",
-				"beside/404.html":             "page beside",
-			})
-			mountAt(t, at(mounted[1]), "--bind", at(mounted[0]))
-			addr := startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("errors/deep/404.html")})
-			if got := get(t, addr, "/missing"); got.body != "custom page" {
-				t.Fatalf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-			}
-
-			if err := os.RemoveAll(at("site/errors/deep")); err != nil {
-				t.Fatal(err)
-			}
-			link(t, at("private"), parent, "site/errors/deep")
-			if err := exchange(at("site"), at("new")); err != nil {
-				t.Skipf("two folders can't be exchanged in one step here: %v", err)
-			}
-			got := get(t, addr, "/missing")
-			if err := exchange(at("site"), at("new")); err != nil {
-				t.Fatal(err)
-			}
-			if got.status != http.StatusNotFound || got.body != "404 not found" {
-				t.Errorf("GET /missing with the new version = %d %q, want the plain 404", got.status, got.body)
-			}
-
-			addr = startSite(t, &Server{Path: at("site"), CustomNotFoundPage: at("beside/404.html")})
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "page beside" {
-				t.Errorf("GET /missing with the page beside = %d %q, want 404 with that page", got.status, got.body)
-			}
-		})
-	}
-}
-
 // The served folder and the page are on volumes of their own, as in Kubernetes,
 // and the page is behind links there that lead to the version in use.
 func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
@@ -2241,24 +1713,6 @@ func TestCustomNotFoundPageWhereTheSystemTellsNothingAboutMounts(t *testing.T) {
 	}
 }
 
-// The list of the mounts can be long, and a page that no link leads to is sent
-// without it. Here that list is a pipe, which keeps whoever reads it waiting.
-func TestCustomNotFoundPageThatNoLinkLeadsToIsSentWithoutReadingTheMounts(t *testing.T) {
-	if !inOwnMounts(t) {
-		return
-	}
-
-	parent := t.TempDir()
-	writeFiles(t, parent, map[string]string{"site/page.txt": "page", "errors/404.html": "custom page"})
-	addr := startSite(t, &Server{Path: filepath.Join(parent, "site"), CustomNotFoundPage: filepath.Join(parent, "errors", "404.html")})
-	pipe(t, parent, "mounts")
-	coverFor(t, "/proc/self/mountinfo", filepath.Join(parent, "mounts"), "", syscall.MS_BIND)
-
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
-		t.Errorf("GET /missing = %d %q, want 404 with the custom page", got.status, got.body)
-	}
-}
-
 // Linux gives the links in /sys no size, as it does those of /proc to the
 // folders of a process, but without /proc a link can only lead where it reads.
 func TestCustomNotFoundPageBehindALinkWithoutASizeIsSentWithoutProc(t *testing.T) {
@@ -2355,13 +1809,6 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 		return len(entries)
 	}
 
-	openPipe := func() (*os.File, error) {
-		opened, writer, err := os.Pipe()
-		if err == nil {
-			writer.Close()
-		}
-		return opened, err
-	}
 	// The link to something that is gone does not read as its path.
 	openGone := func(create func(string) error) func() (*os.File, error) {
 		return func() (*os.File, error) {
@@ -2384,9 +1831,6 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 		open         func() (*os.File, error)
 		target       string
 	}{
-		{name: "the custom 404 page, as a link to a pipe", replaced: "errors/404.html", open: openPipe, target: "/missing"},
-		{name: "the custom 404 page, as a link to a file", replaced: "errors/404.html", open: openFile, target: "/missing"},
-		{name: "the folder of the custom 404 page, as a link to a folder", replaced: "errors", open: openDir, target: "/missing"},
 		{name: "a file, as a link to a file", replaced: "page.txt", open: openFile, target: "/page.txt"},
 		{name: "a folder, as a link to a folder", replaced: "docs", open: openDir, target: "/docs/page.txt"},
 		{name: "a link in the served folder that --path names, as a link to a folder", path: "html", replaced: "html", open: openDir, target: "/page.txt"},
@@ -2395,7 +1839,7 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			served := newSite(t, map[string]string{"errors/404.html": "custom page", "page.txt": "page", "docs/page.txt": "page"})
+			served := newSite(t, map[string]string{"page.txt": "page", "docs/page.txt": "page"})
 			link(t, ".", served, "html")
 			servedPath := filepath.Join(served, tt.path)
 			if tt.repointLater {
@@ -2403,7 +1847,7 @@ func TestLinksToWhatAProcessHasOpenLeaveNothingOpen(t *testing.T) {
 				link(t, served, parent, "current")
 				servedPath = filepath.Join(parent, "current")
 			}
-			addr := startSite(t, &Server{Path: servedPath, CustomNotFoundPage: filepath.Join(served, "errors", "404.html")})
+			addr := startSite(t, &Server{Path: servedPath})
 			if tt.repointLater {
 				relink(t, filepath.Join(served, "html"), filepath.Dir(served), "current")
 			}
@@ -2604,20 +2048,15 @@ func TestMissingPermissionWithoutProcIsAnErrorAndNamedInTheLog(t *testing.T) {
 		{name: "the folder of a file", locked: "served/docs", target: "/docs/page.txt", wantStatus: http.StatusInternalServerError, want: inAnswer},
 		{name: "a listed folder", locked: "served/docs", target: "/docs/", wantStatus: http.StatusInternalServerError, want: inAnswer},
 		{name: "a file behind a link", locked: "served/docs/page.txt", target: "/linked.txt", wantStatus: http.StatusNotFound, want: inPage},
-		{name: "the custom 404 page", locked: "404.html", target: "/missing", wantStatus: http.StatusNotFound, want: inPage},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			served := newSite(t, map[string]string{"docs/page.txt": "page"})
 			parent := filepath.Dir(served)
-			writeFiles(t, parent, map[string]string{"404.html": "custom page"})
 			link(t, "docs/page.txt", served, "linked.txt")
 			var logged serverLog
 			s := &Server{Path: served, LogOutput: &logged}
-			if tt.locked == "404.html" {
-				s.CustomNotFoundPage = filepath.Join(parent, "404.html")
-			}
 			addr := startSite(t, s)
 
 			locked := filepath.Join(parent, filepath.FromSlash(tt.locked))

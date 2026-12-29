@@ -49,11 +49,7 @@ var (
 	errFolder    = fmt.Errorf("%w: it is a folder", errNotPublic)
 	errIrregular = fmt.Errorf("%w: it is not a regular file or a folder", errNotPublic)
 	errReplaced  = fmt.Errorf("%w: it was replaced during the request", errNotPublic)
-	errUnsure    = fmt.Errorf("%w: the server can't tell whether the served folder shows a folder on the way to it", errNotPublic)
 )
-
-// errServedFolder is returned for a served folder that can't be looked up.
-var errServedFolder = errors.New("unable to find the served folder")
 
 // errNoMounts is returned where the system tells nothing about mounts.
 var errNoMounts = errors.New("no information about mounts")
@@ -556,344 +552,6 @@ func pathInFolder(root string, rootInfo os.FileInfo, folder string) (string, boo
 			return "", false
 		}
 	}
-}
-
-// resolveNotFoundPage returns where the custom 404 page leads to: the served
-// folder and a path inside it, or no folder and the path of a file outside. It
-// fails with errNotPublic if the page can't be shown to visitors.
-func (s *Server) resolveNotFoundPage() (string, string, error) {
-	served, location, release, err := s.findNotFoundPage(true)
-	release()
-	return served, location, err
-}
-
-// findNotFoundPage is resolveNotFoundPage. Without byMounts, it doesn't look at
-// the mounts for a page that no link leads to: startup did, for shownBefore.
-func (s *Server) findNotFoundPage(byMounts bool) (string, string, func(), error) {
-	served, err := fullPath(s.Path)
-	if err != nil {
-		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
-	}
-	page, err := filepath.Abs(s.CustomNotFoundPage)
-	if err != nil {
-		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.CustomNotFoundPage, err)
-	}
-
-	links := linkTargets{}
-	location, _, releasePage, err := evalSetting(links, page, byMounts)
-	if err != nil {
-		releasePage()
-		return "", "", noopRelease, err
-	}
-
-	if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
-		releasePage()
-		return "", "", noopRelease, errPrivate
-	}
-	if err := s.checkPublicFile(os.Lstat(location)); err != nil {
-		releasePage()
-		return "", "", noopRelease, err
-	}
-
-	// The copy keeps the links that lead to the served folder alone out of
-	// those on the way to the page.
-	root, _, releaseRoot, err := evalSetting(maps.Clone(links), served, true)
-	release := func() {
-		releaseRoot()
-		releasePage()
-	}
-	var folder os.FileInfo
-	if err == nil {
-		folder, err = os.Stat(root)
-	}
-	if err != nil {
-		release()
-		return "", "", noopRelease, fmt.Errorf("%w: %w", errServedFolder, err)
-	}
-
-	// A page that visitors could ask for is opened the way their files are. Any
-	// other is the operator's choice, unless visitors' files hold a link on the way.
-	linked := location != page
-	shown := shownFolders{root: root, info: folder, onlyPaths: !linked && !byMounts}
-	at, isInside, unsure := shown.pathOf(filepath.Dir(location))
-	inside := filepath.Join(at, filepath.Base(location))
-	if isInside && !s.hasFiltered(inside) {
-		return root, inside, release, nil
-	}
-	for link, entry := range links {
-		if entry.target == "" {
-			continue
-		}
-		switch _, held, err := shown.pathOf(filepath.Dir(link)); {
-		case held && isInside:
-			release()
-			return "", "", noopRelease, errPrivate
-		case held:
-			release()
-			return "", "", noopRelease, errOutside
-		case err != nil:
-			unsure = err
-		}
-	}
-
-	if linked && unsure != nil {
-		release()
-		return "", "", noopRelease, unsure
-	}
-	if isInside {
-		return root, inside, release, nil
-	}
-	return "", location, release, nil
-}
-
-// shownFolders tells which folders visitors are shown: those in the served
-// folder at root, which info describes. On Linux that includes the folders of
-// every mount below root, which can have other paths by other mounts.
-type shownFolders struct {
-	root string
-	info os.FileInfo
-
-	// Don't look at the mounts, or there is nothing to learn about them.
-	onlyPaths bool
-
-	// Read when a folder is not below root by its path.
-	mounts map[string]mounted
-	parts  []shownPart
-}
-
-// shownPart is a folder on a device, and its path inside the served folder.
-type shownPart struct {
-	onDevice
-	inside string
-}
-
-// shownBefore has the paths, on the way to a custom 404 page, of folders that
-// visitors were shown whole. Links there are visitors' files also once another
-// folder is served.
-var shownBefore sync.Map
-
-// pathOf returns the path inside the served folder of folder, a path free of
-// links, if visitors are shown it. It fails with errUnsure if it can't tell, or
-// if they were shown it before.
-func (f *shownFolders) pathOf(folder string) (string, bool, error) {
-	inside, start, err := f.find(folder)
-	if err != nil {
-		return "", false, err
-	}
-	if start != "" {
-		shownBefore.Store(start, nil)
-		return inside, true, nil
-	}
-
-	for above := folder; ; above = filepath.Dir(above) {
-		if _, ok := shownBefore.Load(above); ok {
-			return "", false, errUnsure
-		}
-		if above == filepath.Dir(above) {
-			return "", false, nil
-		}
-	}
-}
-
-// find is pathOf for the folder served now. It also returns the first folder on
-// the way that visitors are shown, or an empty path if they are not shown folder.
-func (f *shownFolders) find(folder string) (string, string, error) {
-	if inside, start := f.pathInRoot(folder); start != "" || f.onlyPaths || runtime.GOOS != "linux" {
-		return inside, start, nil
-	}
-	if f.mounts == nil {
-		err := f.readParts()
-		if errors.Is(err, errNoMounts) {
-			f.onlyPaths = true
-			return "", "", nil
-		}
-		if err != nil {
-			return "", "", err
-		}
-	}
-
-	for above := folder; ; above = filepath.Dir(above) {
-		inside, top, ok, err := f.pathByMounts(above)
-		if err != nil || ok && above == folder {
-			return inside, top, err
-		}
-		if ok {
-			// Someone who can write there can change what is mounted at folder.
-			return "", "", errUnsure
-		}
-
-		// Visitors who are shown a folder are shown all below it on its mount.
-		above = top
-		if above == filepath.Dir(above) {
-			return "", "", nil
-		}
-	}
-}
-
-// pathInRoot is find by the folders above folder: one of them is root, maybe by
-// another path, as where letter case makes no difference.
-func (f *shownFolders) pathInRoot(folder string) (string, string) {
-	for above := folder; ; above = filepath.Dir(above) {
-		found := above == f.root
-		if !found {
-			named, err := os.Lstat(above)
-			found = err == nil && os.SameFile(named, f.info)
-		}
-		if found {
-			if inside, err := filepath.Rel(above, folder); err == nil {
-				return inside, above
-			}
-		}
-		if above == filepath.Dir(above) {
-			return "", ""
-		}
-	}
-}
-
-// readParts looks up the mounts, and what they show of the served folder.
-func (f *shownFolders) readParts() error {
-	mounts, err := readMounts()
-	if err != nil {
-		return fmt.Errorf("%w: %w", errUnsure, err)
-	}
-	served, _, err := findOnDevice(mounts, f.root)
-	if err != nil {
-		return err
-	}
-
-	f.mounts, f.parts = mounts, []shownPart{{onDevice: served}}
-	for _, mount := range mounts {
-		if inside, ok := localPath(f.root, mount.point); ok {
-			f.parts = append(f.parts, shownPart{onDevice: mount.onDevice, inside: inside})
-		}
-	}
-	return nil
-}
-
-// pathByMounts is find for folder alone, whatever is above it, by the mount it is
-// on. If visitors are not shown folder, it returns the top of that mount instead.
-func (f *shownFolders) pathByMounts(folder string) (string, string, bool, error) {
-	found, top, err := findOnDevice(f.mounts, folder)
-	if err != nil {
-		return "", "", false, err
-	}
-
-	for _, part := range f.parts {
-		below, ok := localPath(part.folder, found.folder)
-		if !ok || part.device != found.device {
-			continue
-		}
-		inside := filepath.Join(part.inside, below)
-		if !isSameFile(folder, filepath.Join(f.root, inside)) {
-			// A mount covers it, or the system tells no paths on a device, as for NFS.
-			err = errUnsure
-			continue
-		}
-
-		start := folder
-		for ; below != "." && start != top; below = filepath.Dir(below) {
-			start = filepath.Dir(start)
-		}
-		return inside, start, true, nil
-	}
-	return "", top, false, err
-}
-
-// localPath returns the path that location has inside folder, "." for folder
-// itself, if it is there.
-func localPath(folder, location string) (string, bool) {
-	inside, err := filepath.Rel(folder, location)
-	return inside, err == nil && filepath.IsLocal(inside)
-}
-
-// onDevice is a folder by the device that has its files and its path on that
-// device, which are the same through every mount.
-type onDevice struct{ device, folder string }
-
-// mounted is a line of /proc/self/mountinfo: the folder that is mounted, and
-// the path where it is.
-type mounted struct {
-	onDevice
-	point string
-}
-
-// unescapeMount restores a space in a path of a mount, and what else would end
-// it, which Linux writes as an octal code.
-var unescapeMount = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-
-// readMounts returns the mounts of this process by their number.
-func readMounts() (map[string]mounted, error) {
-	text, err := os.ReadFile("/proc/self/mountinfo")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errNoMounts
-	}
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the error already names the path
-	}
-
-	mounts := map[string]mounted{}
-	for line := range strings.Lines(string(text)) {
-		if fields := strings.Fields(line); len(fields) > 4 {
-			mounts[fields[0]] = mounted{onDevice{device: fields[2], folder: unescapeMount.Replace(fields[3])}, unescapeMount.Replace(fields[4])}
-		}
-	}
-	return mounts, nil
-}
-
-// findOnDevice looks up the folder at location, and the top of those above it
-// that are on its mount. It fails with errUnsure for a folder that no mount of
-// this process has, as in the folders of another process.
-func findOnDevice(mounts map[string]mounted, location string) (onDevice, string, error) {
-	number, opened, err := mountOf(location)
-	if err != nil {
-		return onDevice{}, "", err
-	}
-	mount, known := mounts[number]
-	below, ok := localPath(mount.point, opened)
-	if !known || !ok {
-		return onDevice{}, "", errUnsure
-	}
-
-	// A link that came in between leads elsewhere than location goes.
-	top := location
-	if opened == location {
-		top = mount.point
-	}
-	return onDevice{device: mount.device, folder: filepath.Join(mount.folder, below)}, top, nil
-}
-
-// openNotFoundPage opens the custom 404 page. Any failure gets another look: a
-// link that changes during the first one can make it fail in several ways.
-func (s *Server) openNotFoundPage() (*os.File, error) {
-	always := func(error) bool { return true }
-	return lookAgain(always, func() (*os.File, error) {
-		served, location, release, err := s.findNotFoundPage(false)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-
-		if served != "" {
-			return useInside(served, location, s.openFileIn)
-		}
-		f, err := s.openChecked(os.Lstat, func(name string) (*os.File, error) {
-			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
-		}, location)
-		if page, _ := filepath.Abs(s.CustomNotFoundPage); err == nil && location == page && !isAt(f, location) {
-			f.Close()
-			return nil, errReplaced
-		}
-		return f, withPath(err, location)
-	})
-}
-
-// isAt returns false if the system has f by another path than location, a path
-// free of links: something on the way was a link when f was opened. Letter case
-// can differ, and a file that was replaced has a note after its path.
-func isAt(f *os.File, location string) bool {
-	const deleted = " (deleted)"
-	opened, err := os.Readlink(pathOf(f))
-	return err != nil || strings.EqualFold(strings.TrimSuffix(opened, deleted), strings.TrimSuffix(location, deleted))
 }
 
 // isRegular returns true for files with stored content, unlike pipes and
@@ -1451,11 +1109,11 @@ func readsAsElsewhere(folder, link, text string) bool {
 		text = folder + string(filepath.Separator) + text
 	}
 
-	here, _, err := mountOf(text)
+	here, err := mountOf(text)
 	if err != nil {
 		return true
 	}
-	there, _, err := mountOf(link)
+	there, err := mountOf(link)
 	return err != nil || there != here || !isSameFile(link, text)
 }
 
@@ -1470,28 +1128,24 @@ func pathOf(f *os.File) string {
 }
 
 // mountOf returns the number of the mount that location is on, which differs
-// for a process with other mounts, and the path Linux has for what it opened.
-func mountOf(location string) (string, string, error) {
+// for a process with other mounts.
+func mountOf(location string) (string, error) {
 	f, err := os.OpenFile(location, oPath, 0) //nolint:gosec // only refers to what is there; files are opened through os.Root
 	if err != nil {
-		return "", "", err //nolint:wrapcheck // the error already names the path
+		return "", err //nolint:wrapcheck // the error already names the path
 	}
 	defer f.Close()
 
-	opened, err := os.Readlink(pathOf(f))
-	if err != nil {
-		return "", "", err //nolint:wrapcheck // the error already names the path
-	}
 	about, err := os.ReadFile("/proc/self/fdinfo/" + filepath.Base(pathOf(f)))
 	if err != nil {
-		return "", "", err //nolint:wrapcheck // the error already names the path
+		return "", err //nolint:wrapcheck // the error already names the path
 	}
 	for line := range strings.Lines(string(about)) {
 		if number, ok := strings.CutPrefix(line, "mnt_id:"); ok {
-			return strings.TrimSpace(number), opened, nil
+			return strings.TrimSpace(number), nil
 		}
 	}
-	return "", "", errNoMounts
+	return "", errNoMounts
 }
 
 type linkEntry struct {

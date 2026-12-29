@@ -193,10 +193,6 @@ func (s *Server) notFoundPageProblem(err error) string {
 		return err.Error()
 	}
 
-	if errors.Is(err, errUnsure) {
-		return "the server can't tell from the mounts it knows, those in /proc/self/mountinfo, whether visitors' files include a folder on the way to it: use a file in the served folder, or keep /proc/<pid>/root and folders mounted over each other out of its path and the path of the served folder"
-	}
-
 	if !errors.Is(err, errNotPublic) {
 		// The cause repeats the path
 		if MayHoldSecret(s.CustomNotFoundPage) {
