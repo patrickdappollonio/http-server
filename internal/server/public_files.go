@@ -593,50 +593,9 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			return nil, withPath(err, location)
 		}
 
-		folder, err := statIn(rootBoundary, root)
+		f, err := s.openCustomNotFound(root, rootBoundary, location, boundary, pageLinks)
 		if err != nil {
-			return nil, withPath(err, root)
-		}
-
-		at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
-		inside := filepath.Join(at, filepath.Base(location))
-		if !isInside || s.hasFiltered(inside) {
-			for link, entry := range pageLinks {
-				if entry.target == "" {
-					continue
-				}
-				if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
-					if isInside {
-						return nil, errPrivate
-					}
-					return nil, errOutside
-				}
-			}
-		}
-
-		var f *os.File
-		switch {
-		case isInside && rootBoundary != "":
-			target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
-			if targetErr != nil {
-				return nil, targetErr
-			}
-			f, err = useTarget(target, s.openFileAt)
-		case boundary != "":
-			target, targetErr := boundaryTarget(boundary, location)
-			if targetErr != nil {
-				return nil, targetErr
-			}
-			f, err = useTarget(target, s.openFileAt)
-		case isInside:
-			f, err = useInside(root, inside, s.openFileIn)
-		default:
-			f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
-				return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
-			}, location)
-		}
-		if err != nil {
-			return nil, withPath(err, location)
+			return nil, err
 		}
 		defer f.Close()
 
@@ -662,6 +621,55 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			etag:        etag,
 		}, nil
 	})
+}
+
+func (s *Server) openCustomNotFound(root, rootBoundary, location, boundary string, pageLinks linkTargets) (*os.File, error) {
+	folder, err := statIn(rootBoundary, root)
+	if err != nil {
+		return nil, withPath(err, root)
+	}
+
+	at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
+	inside := filepath.Join(at, filepath.Base(location))
+	if !isInside || s.hasFiltered(inside) {
+		for link, entry := range pageLinks {
+			if entry.target == "" {
+				continue
+			}
+			if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
+				if isInside {
+					return nil, errPrivate
+				}
+				return nil, errOutside
+			}
+		}
+	}
+
+	var f *os.File
+	switch {
+	case isInside && rootBoundary != "":
+		target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		f, err = useTarget(target, s.openFileAt)
+	case boundary != "":
+		target, targetErr := boundaryTarget(boundary, location)
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		f, err = useTarget(target, s.openFileAt)
+	case isInside:
+		f, err = useInside(root, inside, s.openFileIn)
+	default:
+		f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
+			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
+		}, location)
+	}
+	if err != nil {
+		return nil, withPath(err, location)
+	}
+	return f, nil
 }
 
 // pathInFolder returns the relative path of folder inside root (or false if not inside),
