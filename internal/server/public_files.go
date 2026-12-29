@@ -240,10 +240,13 @@ func useInRoot[T any](folder *os.Root, inside string, fn func(folder *os.Root, b
 	}
 
 	result, err := fn(folder, segments[last])
-	if last == 0 && leavesRoot(folder, err) {
-		return zero, errOutside
+	if leavesRoot(folder, err) {
+		if last == 0 {
+			return zero, errOutside
+		}
+		return zero, errReplaced
 	}
-	if metLink(folder, err) {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 		return zero, errReplaced
 	}
 	return result, withPath(err, inside)
@@ -303,16 +306,26 @@ func metLink(folder *os.Root, err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || leavesRoot(folder, err)
 }
 
+var (
+	rootEscapeOnce sync.Once
+	rootEscapeErr  error
+)
+
 // leavesRoot returns true if err is what root answers for a path leading out
-// of it. The os package keeps that error to itself, so root is asked for it.
+// of it. The os package keeps that error to itself, so root is asked once.
 func leavesRoot(root *os.Root, err error) bool {
 	if err == nil {
 		return false
 	}
 
-	var refusal *fs.PathError
-	_, absolute := root.Lstat(string(filepath.Separator))
-	return errors.As(absolute, &refusal) && errors.Is(err, refusal.Err)
+	rootEscapeOnce.Do(func() {
+		var refusal *fs.PathError
+		_, absolute := root.Lstat(string(filepath.Separator))
+		if errors.As(absolute, &refusal) {
+			rootEscapeErr = refusal.Err
+		}
+	})
+	return rootEscapeErr != nil && errors.Is(err, rootEscapeErr)
 }
 
 // statPublic describes the file or folder that name leads to.
