@@ -337,6 +337,16 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	})
 }
 
+// statPublicWith is statPublic using a precomputed snapshot of private files.
+//
+//nolint:ireturn // os.FileInfo is what stat calls return
+func (s *Server) statPublicWith(name string, privateFiles []os.FileInfo) (os.FileInfo, error) {
+	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
+		info, err := folder.Lstat(base)
+		return checkPublicWith(info, err, privateFiles)
+	})
+}
+
 // openPublic opens the file that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
 	return usePublic(s, name, s.openFileIn)
@@ -504,12 +514,21 @@ func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 	return err
 }
 
-// checkPublic takes the result of a stat call and returns errNotPublic if it
-// describes the settings file, the rules file, or neither a file nor a folder.
-// Links are resolved before, so one it describes took the place of something.
+// checkPublic validates a stat result against the current private files.
 //
 //nolint:ireturn // passes on the os.FileInfo of a stat call
 func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
+	if err != nil {
+		return nil, err
+	}
+	return checkPublicWith(info, err, s.privateFiles())
+}
+
+// checkPublicWith rejects irregular files, files in the given private snapshot,
+// and symlinks (already resolved earlier, so one seen here replaced the target).
+//
+//nolint:ireturn // passes on the os.FileInfo of a stat call
+func checkPublicWith(info os.FileInfo, err error, privateFiles []os.FileInfo) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +538,7 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if !info.IsDir() && !IsContentFile(info) {
 		return nil, errIrregular
 	}
-	if isAnyOf(info, s.privateFiles()) {
+	if isAnyOf(info, privateFiles) {
 		return nil, errPrivate
 	}
 	return info, nil

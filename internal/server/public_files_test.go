@@ -1923,3 +1923,64 @@ func TestLeavesRootCachesEscapeError(t *testing.T) {
 		t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
 	}
 }
+
+func TestStatPublicWithUsesProvidedPrivateFiles(t *testing.T) {
+	t.Parallel()
+
+	served := newSite(t, map[string]string{"page.txt": "page", "secret.yaml": "# keep private", "other.txt": "other"})
+	link(t, "page.txt", served, "link-public.txt")
+	link(t, "secret.yaml", served, "link-secret.txt")
+	link(t, "other.txt", served, "link-other.txt")
+	link(t, "../outside.txt", served, "link-outside.txt")
+
+	s := &Server{Path: served, SettingsFile: filepath.Join(served, "secret.yaml")}
+	otherInfo, err := os.Stat(filepath.Join(served, "other.txt"))
+	if err != nil {
+		t.Fatalf("os.Stat(other.txt) error = %v", err)
+	}
+	snapshot := []os.FileInfo{otherInfo}
+
+	tests := []struct {
+		name, target string
+		privateFiles []os.FileInfo
+		wantErr      error
+	}{
+		{name: "public symlink allowed", target: "link-public.txt", privateFiles: snapshot},
+		{name: "snapshot private file rejected", target: "link-other.txt", privateFiles: snapshot, wantErr: errPrivate},
+		{name: "omitted settings file not re-queried", target: "link-secret.txt", privateFiles: snapshot},
+		{name: "outside symlink rejected", target: "link-outside.txt", privateFiles: snapshot, wantErr: errOutside},
+		{name: "server snapshot rejects settings", target: "link-secret.txt", privateFiles: s.privateFiles(), wantErr: errPrivate},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			info, err := s.statPublicWith(tt.target, tt.privateFiles)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("statPublicWith(%q) error = %v, want %v", tt.target, err, tt.wantErr)
+			}
+			if tt.wantErr == nil && info == nil {
+				t.Errorf("statPublicWith(%q) info = nil, want non-nil", tt.target)
+			}
+		})
+	}
+}
+
+func TestListingSymlinksSkipsPrivateAndOutsideTargets(t *testing.T) {
+	t.Parallel()
+
+	served := newSite(t, map[string]string{
+		"page.txt": "page", "second.txt": "second",
+		"config/app.yaml": "# keep private", "config/rules.txt": "# keep private", ".http-server.yaml": "# hidden config",
+	})
+	link(t, "config/rules.txt", served, "_redirections")
+	link(t, "../page.txt", served, "links/public-one.txt")
+	link(t, "../second.txt", served, "links/public-two.txt")
+	link(t, "../config/app.yaml", served, "links/to-settings.txt")
+	link(t, "../config/rules.txt", served, "links/to-rules.txt")
+	link(t, "../_redirections", served, "links/to-redirections.txt")
+	link(t, "../.http-server.yaml", served, "links/to-hidden.txt")
+	link(t, "../../outside.txt", served, "links/to-outside.txt")
+
+	addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server", SettingsFile: filepath.Join(served, "config", "app.yaml")})
+	wantBody(t, addr, "/links/?output=plain-list", "public-one.txt\npublic-two.txt\n")
+}

@@ -397,7 +397,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		// List anything other than plain files and folders only if visitors
 		// can open it, which leaves out links leading outside
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
-			if _, err := s.statPublic(filepath.Join(name, fi.Name())); err != nil {
+			if _, err := s.statPublicWith(filepath.Join(name, fi.Name()), privateFiles); err != nil {
 				if !isUnlisted(err) {
 					if failures == 0 {
 						firstFailed, firstFailure = fi.Name(), err
