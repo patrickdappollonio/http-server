@@ -1015,3 +1015,112 @@ func TestServeFileLogsNonChangeReadError(t *testing.T) {
 		t.Errorf("serveFile logged %q, want warning with %q and %q", got, location, "file already closed")
 	}
 }
+
+type mockReadSeeker struct {
+	readFn func(p []byte) (int, error)
+	seekFn func(offset int64, whence int) (int64, error)
+}
+
+func (m *mockReadSeeker) Read(p []byte) (int, error) {
+	if m.readFn == nil {
+		return 0, errors.New("mockReadSeeker.Read: readFn not implemented")
+	}
+	return m.readFn(p)
+}
+
+func (m *mockReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if m.seekFn == nil {
+		return 0, errors.New("mockReadSeeker.Seek: seekFn not implemented")
+	}
+	return m.seekFn(offset, whence)
+}
+
+func TestFingerprintReturnsNonChangeErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr error
+		wantMsg string
+	}{
+		{name: "read failure", content: "hello world", wantErr: os.ErrClosed, wantMsg: "read file"},
+		{name: "stat failure", content: "", wantErr: os.ErrClosed, wantMsg: "stat file"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file.txt")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatalf("WriteFile(%q) error = %v", path, err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatalf("Open(%q) error = %v", path, err)
+			}
+			info, err := f.Stat()
+			if err != nil {
+				f.Close()
+				t.Fatalf("Stat(%q) error = %v", path, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("Close(%q) error = %v", path, err)
+			}
+
+			gotReader, gotETag, gotErr := fingerprint(f, info)
+			if gotReader != f || gotETag != "" {
+				t.Errorf("fingerprint() = (%v, %q), want original file and empty ETag", gotReader, gotETag)
+			}
+			if !errors.Is(gotErr, tt.wantErr) || !strings.Contains(gotErr.Error(), tt.wantMsg) {
+				t.Errorf("fingerprint() error = %v, want %v containing %q", gotErr, tt.wantErr, tt.wantMsg)
+			}
+		})
+	}
+}
+
+func TestWatchedContentRecordsFirstNonChangeError(t *testing.T) {
+	firstErr := errors.New("disk read failed")
+	secondErr := errors.New("later failure")
+	seekErr := errors.New("seek failed")
+
+	tests := []struct {
+		name        string
+		reads       []error
+		seekErr     error
+		wantChanged bool
+		wantErr     error
+	}{
+		{name: "seek error after EOF", reads: []error{io.EOF}, seekErr: seekErr, wantErr: seekErr},
+		{name: "keeps first non-change error", reads: []error{firstErr, secondErr}, wantErr: firstErr},
+		{name: "records errFileChanged separately", reads: []error{errFileChanged}, wantChanged: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			i := 0
+			mock := &mockReadSeeker{
+				readFn: func([]byte) (int, error) {
+					err := tt.reads[i]
+					i++
+					return 0, err
+				},
+				seekFn: func(int64, int) (int64, error) {
+					return 0, tt.seekErr
+				},
+			}
+			c := &watchedContent{ReadSeeker: mock, size: 10}
+			for range tt.reads {
+				_, _ = c.Read(make([]byte, 4))
+			}
+
+			if got := c.changed.Load(); got != tt.wantChanged {
+				t.Errorf("watchedContent.changed = %v, want %v", got, tt.wantChanged)
+			}
+			var gotErr error
+			if p := c.readErr.Load(); p != nil {
+				gotErr = *p
+			}
+			if !errors.Is(gotErr, tt.wantErr) {
+				t.Errorf("watchedContent.readErr = %v, want %v", gotErr, tt.wantErr)
+			}
+		})
+	}
+}
