@@ -879,7 +879,7 @@ func openPrivateFileAt(folder dirHandle, name string, hasFile func(os.FileInfo) 
 		return nil, errIrregular
 	}
 	if hasFile(found) {
-		return nil, nil
+		return nil, nil //nolint:nilnil // file is already in seen
 	}
 	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	if err != nil {
