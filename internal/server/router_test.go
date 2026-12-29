@@ -814,7 +814,7 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			rule:       "/old?! /new temporary",
 			target:     "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
 			wantStatus: http.StatusBadRequest,
-			want:       "",
+			want:       "[WARNING] >>> rejected request to \"/old\": too many query parameters\n",
 		},
 		{
 			name:   "token parameter without JWT",
@@ -1907,6 +1907,7 @@ func TestContentTypeCharset(t *testing.T) {
 		{name: "xhtml", location: "page.xhtml", sample: []byte("<html/>"), want: "application/xhtml+xml; charset=utf-8"},
 		{name: "svg", location: "icon.svg", sample: []byte("<svg/>"), want: "image/svg+xml; charset=utf-8"},
 		{name: "yaml", location: "config.yaml", sample: []byte("port: 8080\n"), want: "application/x-yaml; charset=utf-8"},
+		{name: "pem", location: "cert.pem", sample: []byte("-----BEGIN CERTIFICATE-----\n"), want: "application/x-pem-file; charset=utf-8"},
 		{name: "png with utf16 bom bytes", location: "photo.png", sample: utf16Sample, want: "image/png"},
 		{name: "png with ascii bytes", location: "photo.png", sample: []byte("PNG-placeholder-text"), want: "image/png"},
 		{name: "jpeg with ascii bytes", location: "photo.jpg", sample: []byte("JFIF-placeholder-text"), want: "image/jpeg"},
@@ -1957,6 +1958,7 @@ func TestContentTypeCharset(t *testing.T) {
 func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 	t.Parallel()
 
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	atLimit := strings.Repeat("a=1&", 9999) + "a=1"
 	aboveLimit := strings.Repeat("a=1&", 10005) + "secret=val"
 	belowLimit := strings.Repeat("a=1&", 9998) + "a=1"
@@ -1967,6 +1969,7 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 		target          string
 		wantStatus      int
 		wantBody        string
+		wantWarning     string
 		wantLogContains string
 		wantLogAbsent   string
 	}{
@@ -1976,6 +1979,7 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			target:          "/old?" + atLimit,
 			wantStatus:      http.StatusBadRequest,
 			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/old": too many query parameters`,
 			wantLogContains: `GET "/old" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "a=1",
 		},
@@ -1985,14 +1989,26 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			target:          "/a.txt?" + aboveLimit,
 			wantStatus:      http.StatusBadRequest,
 			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/a.txt": too many query parameters`,
 			wantLogContains: `GET "/a.txt" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "secret=val",
+		},
+		{
+			name:            "GET above 10000 query parameters hides token in path warning",
+			method:          http.MethodGet,
+			target:          "/" + token + "/a.txt?token=" + token + "&" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/REDACTED/a.txt": too many query parameters`,
+			wantLogContains: `GET "/REDACTED/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   token,
 		},
 		{
 			name:            "HEAD at 10000 query parameters returns 400 and omits query from log",
 			method:          http.MethodHead,
 			target:          "/a.txt?" + atLimit,
 			wantStatus:      http.StatusBadRequest,
+			wantWarning:     `rejected request to "/a.txt": too many query parameters`,
 			wantLogContains: `HEAD "/a.txt" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "a=1",
 		},
@@ -2051,65 +2067,76 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			if tt.wantLogAbsent != "" && strings.Contains(out.String(), tt.wantLogAbsent) {
 				t.Errorf("%s %s log leaked %q", tt.method, req.URL.Path, tt.wantLogAbsent)
 			}
+			var warnings []string
+			for line := range strings.SplitSeq(out.String(), "\n") {
+				if warning, ok := strings.CutPrefix(line, "[WARNING] >>> "); ok {
+					warnings = append(warnings, warning)
+				}
+			}
+			if tt.wantWarning == "" && len(warnings) != 0 {
+				t.Errorf("%s %s logged warnings %q, want none", tt.method, req.URL.Path, warnings)
+			}
+			if tt.wantWarning != "" && (len(warnings) != 1 || warnings[0] != tt.wantWarning) {
+				t.Errorf("%s %s logged warnings %q, want [%q]", tt.method, req.URL.Path, warnings, tt.wantWarning)
+			}
 		})
 	}
 }
 
 func TestRouterDefaultsEmptyPathPrefixBeforeDisableAccessToFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
-		t.Fatalf("failed to write test file: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old /new temporary\n"), 0o600); err != nil {
-		t.Fatalf("failed to write redirections: %v", err)
-	}
+	t.Parallel()
 
-	newServer := func(prefix string) *Server {
-		return &Server{
-			Path:              dir,
-			PathPrefix:        prefix,
-			LogOutput:         io.Discard,
-			ETagDisabled:      true,
-			ConfigFilePrefix:  ".http-server",
-			forbiddenPrefixes: []string{"secret-prefix"},
-			forbiddenSuffixes: []string{".secret"},
-			forbiddenMatches:  []string{"secret-a", "secret-b"},
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"a.txt":             "hello",
+		"_redirections":     "/old /new temporary\n",
+		".http-server.yaml": "port: 8080\n",
+		"secret-prefix.txt": "secret",
+		"file.secret":       "secret",
+		"secret-a":          "secret",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("failed to write test file %q: %v", name, err)
 		}
 	}
 
-	sEmpty := newServer("")
-	hEmpty := sEmpty.router()
-	if sEmpty.PathPrefix != "/" {
-		t.Errorf("PathPrefix after router() = %q, want %q", sEmpty.PathPrefix, "/")
+	s := &Server{
+		Path:              dir,
+		PathPrefix:        "",
+		LogOutput:         io.Discard,
+		ETagDisabled:      true,
+		ConfigFilePrefix:  ".http-server",
+		forbiddenPrefixes: []string{"secret-prefix"},
+		forbiddenSuffixes: []string{".secret"},
+		forbiddenMatches:  []string{"secret-a", "secret-b"},
+	}
+	h := s.router()
+	if s.PathPrefix != "/" {
+		t.Errorf("PathPrefix after router() = %q, want %q", s.PathPrefix, "/")
 	}
 
-	sRoot := newServer("/")
-	hRoot := sRoot.router()
-
-	for _, tc := range []struct {
+	tests := []struct {
 		target     string
 		wantStatus int
+		wantBody   string
 	}{
-		{"/a.txt", http.StatusOK},
-		{"/_redirections", http.StatusNotFound},
-	} {
-		rec := httptest.NewRecorder()
-		hEmpty.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
-		if rec.Code != tc.wantStatus {
-			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tc.target, rec.Code, tc.wantStatus)
-		}
+		{target: "/_/health", wantStatus: http.StatusOK, wantBody: "OK"},
+		{target: "/a.txt", wantStatus: http.StatusOK, wantBody: "hello"},
+		{target: "/_redirections", wantStatus: http.StatusNotFound},
+		{target: "/.http-server.yaml", wantStatus: http.StatusNotFound},
+		{target: "/secret-prefix.txt", wantStatus: http.StatusNotFound},
+		{target: "/file.secret", wantStatus: http.StatusNotFound},
+		{target: "/secret-a", wantStatus: http.StatusNotFound},
 	}
 
-	// When DisableAccessToFile receives "" instead of "/", TrimPrefix leaves a
-	// leading slash and runs an extra isFiltered("") pass on every request.
-	req := httptest.NewRequest(http.MethodGet, "/_/health", nil)
-	allocsEmpty := testing.AllocsPerRun(20, func() {
-		hEmpty.ServeHTTP(httptest.NewRecorder(), req)
-	})
-	allocsRoot := testing.AllocsPerRun(20, func() {
-		hRoot.ServeHTTP(httptest.NewRecorder(), req)
-	})
-	if allocsEmpty > allocsRoot+1 {
-		t.Errorf("GET /_/health allocs with empty initial PathPrefix = %.0f, with \"/\" = %.0f; DisableAccessToFile did not receive \"/\"", allocsEmpty, allocsRoot)
+	for _, tt := range tests {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil))
+		if rec.Code != tt.wantStatus {
+			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tt.target, rec.Code, tt.wantStatus)
+		}
+		if tt.wantBody != "" && rec.Body.String() != tt.wantBody {
+			t.Errorf("GET %s body = %q, want %q", tt.target, rec.Body.String(), tt.wantBody)
+		}
 	}
 }

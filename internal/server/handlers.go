@@ -276,6 +276,23 @@ func (t *trackingWriter) Write(p []byte) (int, error) {
 	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(statusCode int) {
+	if statusCode < 100 || statusCode >= 200 {
+		w.started = true
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *trackingResponseWriter) Write(p []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
 // sizedHash is a hash that counts what is written to it.
 type sizedHash struct {
 	hash.Hash
@@ -332,10 +349,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		}
 	}
 
-	// Check if directory listing is disabled, if so,
-	// return here with a 404 error
 	if s.DisableDirectoryList {
-		httpErrorf(http.StatusNotFound, w, "404 not found")
+		s.serveNotFound(w, r)
 		return
 	}
 
@@ -379,7 +394,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		firstFailure error
 	)
 	for _, f := range list {
-		fi, err := dir.Lstat(f.Name())
+		fi, err := f.Info()
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -428,8 +443,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 			Logger:      s.LogOutput,
 		}
 
-		// Render the directory listing
-		if err := renderer.Render(outputFormat, config, w, files); err != nil {
+		tw := &trackingResponseWriter{ResponseWriter: w}
+		if err := renderer.Render(outputFormat, config, tw, files); err != nil {
 			if errors.Is(err, renderer.UnsupportedFormatError{}) {
 				s.printRequestWarningf(r, "unsupported output format: %s", err)
 				httpErrorf(http.StatusBadRequest, w, "unsupported output format: %q (supported formats: %s)",
@@ -438,7 +453,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 			}
 
 			s.printRequestWarningf(r, "error rendering directory listing: %s", err)
-			httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
+			if !tw.started {
+				httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
+			}
 			return
 		}
 		return
@@ -497,7 +514,7 @@ func detectContentType(location string, sample []byte) string {
 	}
 
 	charset := ""
-	if len(sample) > 0 && isTextContentType(contentType) && !strings.Contains(contentType, "charset=") {
+	if len(sample) > 0 && ctype.IsText(contentType) && !strings.Contains(contentType, "charset=") {
 		if utf8.Valid(sample) {
 			charset = "utf-8"
 		} else {
@@ -513,41 +530,6 @@ func detectContentType(location string, sample []byte) string {
 	}
 
 	return contentType
-}
-
-func isTextContentType(contentType string) bool {
-	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
-	mediaType = strings.TrimSpace(mediaType)
-	if strings.HasPrefix(mediaType, "text/") {
-		return true
-	}
-	if strings.HasSuffix(mediaType, "+xml") || strings.HasSuffix(mediaType, "+json") {
-		return true
-	}
-	switch mediaType {
-	case "application/json",
-		"application/json5",
-		"application/xml",
-		"application/xml-dtd",
-		"application/javascript",
-		"application/x-javascript",
-		"application/ecmascript",
-		"application/yaml",
-		"application/x-yaml",
-		"application/toml",
-		"application/sql",
-		"application/x-sh",
-		"application/x-shellscript",
-		"application/x-perl",
-		"application/x-ruby",
-		"application/dart",
-		"application/x-tex",
-		"application/x-bibtex",
-		"application/x-subrip":
-		return true
-	default:
-		return false
-	}
 }
 
 // serveFile serves a file with ETag, Last-Modified, and range support.

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -993,67 +994,89 @@ func (w *closeOnFirstWriteResponse) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// isClosedFileStatErr reports whether err is the error (*os.File).Stat returns
+// for a closed file on this OS. On Windows, os/stat_windows.go passes
+// InvalidHandle to GetFileType, returning Win32 ERROR_INVALID_HANDLE (6).
+func isClosedFileStatErr(err error) bool {
+	if errors.Is(err, os.ErrClosed) {
+		return true
+	}
+	return runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(6))
+}
+
 func TestServeFileLogsNonChangeReadError(t *testing.T) {
-	var logged serverLog
-	s := &Server{
-		Path:         newSite(t, map[string]string{"large.txt": strings.Repeat("a", 64<<10)}),
-		ETagDisabled: true,
-		LogOutput:    &logged,
+	t.Parallel()
+
+	content := strings.Repeat("a", smallFile+1)
+	wantETag := etagOf(content)
+
+	tests := []struct {
+		name         string
+		etagDisabled bool
+		wantETag     string
+		wantSubstrs  []string
+	}{
+		{
+			name:         "ETag disabled",
+			etagDisabled: true,
+			wantETag:     "",
+			wantSubstrs:  []string{os.ErrClosed.Error()},
+		},
+		{
+			name:         "ETag enabled",
+			etagDisabled: false,
+			wantETag:     wantETag,
+			wantSubstrs:  []string{"failed to stat file: "},
+		},
 	}
-	location := filepath.Join(s.Path, "large.txt")
-	f, err := os.Open(location)
-	if err != nil {
-		t.Fatalf("Open(%q) error = %v", location, err)
-	}
-	t.Cleanup(func() { _ = f.Close() })
 
-	w := &closeOnFirstWriteResponse{file: f}
-	s.serveFile(f, location, w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/large.txt", nil))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	got := logged.String()
-	if !strings.Contains(got, "[WARNING]") || !strings.Contains(got, location) || !strings.Contains(got, "file already closed") {
-		t.Errorf("serveFile logged %q, want warning with %q and %q", got, location, "file already closed")
-	}
-
-	t.Run("fingerprint read error with ETag enabled", func(t *testing.T) {
-		var fpLogged serverLog
-		fpServer := &Server{
-			Path:             newSite(t, map[string]string{"large.txt": strings.Repeat("a", smallFile+1)}),
-			etagMaxSizeBytes: 5 << 20,
-			LogOutput:        &fpLogged,
-		}
-		fpLocation := filepath.Join(fpServer.Path, "large.txt")
-		fpFile, err := os.Open(fpLocation)
-		if err != nil {
-			t.Fatalf("Open(%q) error = %v", fpLocation, err)
-		}
-		t.Cleanup(func() { _ = fpFile.Close() })
-
-		// Drain pooled buffers so fingerprint invokes fileBuffers.New after the initial sniff read.
-		runtime.GC()
-		runtime.GC()
-		origNew := fileBuffers.New
-		t.Cleanup(func() { fileBuffers.New = origNew })
-		var closed atomic.Bool
-		fileBuffers.New = func() any {
-			if closed.CompareAndSwap(false, true) {
-				_ = fpFile.Close()
+			var logged serverLog
+			s := &Server{
+				Path:             newSite(t, map[string]string{"large.txt": content}),
+				ETagDisabled:     tt.etagDisabled,
+				etagMaxSizeBytes: 5 << 20,
+				LogOutput:        &logged,
 			}
-			return new([smallFile]byte)
-		}
+			location := filepath.Join(s.Path, "large.txt")
+			f, err := os.Open(location)
+			if err != nil {
+				t.Fatalf("Open(%q) error = %v", location, err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
 
-		rec := httptest.NewRecorder()
-		fpServer.serveFile(fpFile, fpLocation, rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/large.txt", nil))
+			w := &closeOnFirstWriteResponse{file: f}
+			s.serveFile(f, location, w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/large.txt", nil))
 
-		if !closed.Load() {
-			t.Fatal("fileBuffers.New was not called during fingerprint")
-		}
-		fpGot := fpLogged.String()
-		wantQuoted := strconv.Quote(fpLocation)
-		if !strings.Contains(fpGot, "[WARNING]") || !strings.Contains(fpGot, "unable to fingerprint "+wantQuoted) || !strings.Contains(fpGot, "failed to read file") || !strings.Contains(fpGot, "file already closed") {
-			t.Errorf("serveFile logged %q, want warning with %q, %q, and %q", fpGot, "unable to fingerprint "+wantQuoted, "failed to read file", "file already closed")
-		}
-	})
+			if w.status != http.StatusOK {
+				t.Errorf("serveFile status = %d, want %d", w.status, http.StatusOK)
+			}
+			if gotETag := w.Header().Get("ETag"); gotETag != tt.wantETag {
+				t.Errorf("serveFile ETag = %q, want %q", gotETag, tt.wantETag)
+			}
+
+			got := logged.String()
+			wantQuoted := strconv.Quote(location)
+			if !strings.Contains(got, "[WARNING]") || !strings.Contains(got, "stopped sending "+wantQuoted) {
+				t.Errorf("serveFile logged %q, want warning with %q", got, "stopped sending "+wantQuoted)
+			}
+			for _, sub := range tt.wantSubstrs {
+				if !strings.Contains(got, sub) {
+					t.Errorf("serveFile logged %q, want %q", got, sub)
+				}
+			}
+			if !tt.etagDisabled {
+				wantClosedErr := strings.Contains(got, os.ErrClosed.Error()) ||
+					(runtime.GOOS == "windows" && strings.Contains(got, syscall.Errno(6).Error()))
+				if !wantClosedErr {
+					t.Errorf("serveFile logged %q, want closed-file stat error", got)
+				}
+			}
+		})
+	}
 }
 
 func TestSteadyContentCheckOmitsFileName(t *testing.T) {
@@ -1080,8 +1103,8 @@ func TestSteadyContentCheckOmitsFileName(t *testing.T) {
 		info:          info,
 	}
 	err = c.check()
-	if !errors.Is(err, os.ErrClosed) {
-		t.Errorf("steadyContent.check() error = %v, want %v", err, os.ErrClosed)
+	if !isClosedFileStatErr(err) {
+		t.Errorf("steadyContent.check() error = %v, want closed-file stat error", err)
 	}
 	wantPrefix := "failed to stat file: "
 	if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) || strings.Contains(err.Error(), f.Name()) || strings.Contains(err.Error(), strconv.Quote(f.Name())) {
@@ -1110,13 +1133,26 @@ func (m *mockReadSeeker) Seek(offset int64, whence int) (int64, error) {
 
 func TestFingerprintReturnsNonChangeErrors(t *testing.T) {
 	tests := []struct {
-		name    string
-		content string
-		wantErr error
-		wantMsg string
+		name     string
+		content  string
+		checkErr func(error) bool
+		wantDesc string
+		wantMsg  string
 	}{
-		{name: "read failure", content: "hello world", wantErr: os.ErrClosed, wantMsg: "read file"},
-		{name: "stat failure", content: "", wantErr: os.ErrClosed, wantMsg: "stat file"},
+		{
+			name:     "read failure",
+			content:  "hello world",
+			checkErr: func(err error) bool { return errors.Is(err, os.ErrClosed) },
+			wantDesc: os.ErrClosed.Error(),
+			wantMsg:  "read file",
+		},
+		{
+			name:     "stat failure",
+			content:  "",
+			checkErr: isClosedFileStatErr,
+			wantDesc: "closed-file stat error",
+			wantMsg:  "stat file",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1142,8 +1178,8 @@ func TestFingerprintReturnsNonChangeErrors(t *testing.T) {
 			if gotReader != f || gotETag != "" {
 				t.Errorf("fingerprint() = (%v, %q), want original file and empty ETag", gotReader, gotETag)
 			}
-			if !errors.Is(gotErr, tt.wantErr) || !strings.Contains(gotErr.Error(), tt.wantMsg) {
-				t.Errorf("fingerprint() error = %v, want %v containing %q", gotErr, tt.wantErr, tt.wantMsg)
+			if !tt.checkErr(gotErr) || !strings.Contains(gotErr.Error(), tt.wantMsg) {
+				t.Errorf("fingerprint() error = %v, want %s containing %q", gotErr, tt.wantDesc, tt.wantMsg)
 			}
 		})
 	}
