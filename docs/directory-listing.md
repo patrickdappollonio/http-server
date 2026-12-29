@@ -143,7 +143,7 @@ The time can run over by a second or so, or more on a slow processor. It depends
 
 The server keeps a rendered page, or which other limit a file is over, for up to a minute, and shares it among all visitors. A change to the file shows at once.
 
-To keep memory use low, the server renders only a few files at once, and visitors wait up to 5 seconds for the turn of theirs. It also adds no more pages over 256 KB while the ones that visitors are downloading take 64 MB in total, or in proportion with another size. In both cases, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again.
+To keep memory use low, the server renders only a few files at once, and visitors wait up to 5 seconds for the turn of theirs. It also adds no more pages over 256 KB while the ones that visitors are downloading take 64 MB in total, or in proportion with another size. In both cases, visitors get what they would for a file over a limit, and the warning says that the server is busy. The next visit can get the page again. If untrusted people can add files to the served folder, several heavy Markdown files opened repeatedly can keep other folders' READMEs from rendering while those requests continue. Use `--disable-markdown` in that setup if you do not want Markdown rendering at all.
 
 #### Raw HTML
 
