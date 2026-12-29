@@ -499,7 +499,7 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			if relErr != nil || !filepath.IsLocal(rel) {
 				return nil, errOtherRoot
 			}
-			f, err = useInside(boundary, rel, s.openFileIn)
+			f, err = useInside(filepath.Dir(location), filepath.Base(location), s.openFileIn)
 		default:
 			f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
 				return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
