@@ -453,7 +453,7 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 		}
 		defer releasePage()
 
-		if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
+		if s.isFiltered(filepath.Base(filepath.Clean(page))) || s.isFiltered(filepath.Base(location)) {
 			return nil, errPrivate
 		}
 		if err := s.checkPublicFile(os.Lstat(location)); err != nil {
