@@ -784,3 +784,52 @@ func TestDiagramScriptIsAtLeastTheReleaseWithoutKnownScriptProblems(t *testing.T
 		}
 	}
 }
+
+func TestBannerLineBreaksSeparateWords(t *testing.T) {
+	tests := []struct {
+		name   string
+		banner string
+		want   string
+	}{
+		{
+			name:   "unix newline",
+			banner: "Hello\nWorld",
+			want:   "<p>Hello World</p>",
+		},
+		{
+			name:   "windows newline",
+			banner: "Hello\r\nWorld",
+			want:   "<p>Hello World</p>",
+		},
+		{
+			name:   "carriage return",
+			banner: "Hello\rWorld",
+			want:   "<p>Hello World</p>",
+		},
+		{
+			name:   "inline markdown across line break",
+			banner: "See [docs](https://example.com)\nand *more*",
+			want:   `<p>See <a href="https://example.com">docs</a> and <em>more</em></p>`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := startSite(t, &Server{
+				Path:           newSite(t, map[string]string{"notes.txt": "notes"}),
+				BannerMarkdown: tt.banner,
+			})
+
+			got := get(t, addr, "/")
+			if got.status != http.StatusOK {
+				t.Fatalf("GET / = %d, want 200", got.status)
+			}
+			if !strings.Contains(got.body, tt.want) {
+				t.Errorf("GET / body missing %q\nbody: %s", tt.want, got.body)
+			}
+			if strings.Contains(got.body, "\r") {
+				t.Errorf("GET / body still contains carriage return: %q", got.body)
+			}
+		})
+	}
+}
