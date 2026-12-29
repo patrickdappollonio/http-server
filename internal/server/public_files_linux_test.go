@@ -2257,6 +2257,11 @@ func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
 			t.Errorf("GET /missing with %s = %d %q, want 404 with %q", version, got.status, got.body, "first page")
 		}
 	}
+
+	reloaded := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(volume, "404.html")})
+	if got := get(t, reloaded, "/missing"); got.status != http.StatusNotFound || got.body != "second page" {
+		t.Errorf("GET /missing after reload with ..v2 = %d %q, want 404 with %q", got.status, got.body, "second page")
+	}
 }
 
 // hideMounts keeps this process, which needs mounts of its own, from learning
