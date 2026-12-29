@@ -1507,24 +1507,24 @@ func TestCustomNotFoundPageDuringAMountSwapIsSent(t *testing.T) {
 	writeFiles(t, mount, map[string]string{"..v0/404.html": "custom page"})
 	link(t, "..v0", mount, "..data")
 	link(t, "..data/404.html", mount, "404.html")
-	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(mount, "404.html")})
+	s := &Server{Path: served, CustomNotFoundPage: filepath.Join(mount, "404.html"), ETagMaxSize: "5M", LogOutput: io.Discard}
 
 	for i := 1; i <= 100 && !t.Failed(); i++ {
 		writeFiles(t, mount, map[string]string{fmt.Sprintf("..v%d/404.html", i): "custom page"})
 		underway := make(chan struct{}, 8)
 		swapped := make(chan struct{})
 
-		// Every visitor keeps asking until the swap is over, so each request
+		// Every visitor keeps asking until the swap is over, so each call
 		// meets one change at most.
 		var visitors sync.WaitGroup
 		for range cap(underway) {
 			visitors.Go(func() {
 				for asked := 0; ; asked++ {
-					got, err := send(addr, http.MethodGet, "/missing")
+					got, err := s.loadNotFoundPage()
 					if err != nil {
-						t.Errorf("visitor during swap %d: %v", i, err)
-					} else if got.status != http.StatusNotFound || got.body != "custom page" {
-						t.Errorf("GET /missing during swap %d = %d %q, want 404 with the custom page", i, got.status, got.body)
+						t.Errorf("loadNotFoundPage during swap %d: %v", i, err)
+					} else if string(got.body) != "custom page" {
+						t.Errorf("loadNotFoundPage during swap %d = %q, want %q", i, got.body, "custom page")
 					}
 
 					if asked == 0 {

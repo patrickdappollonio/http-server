@@ -2839,3 +2839,108 @@ func TestOpenPrivatePathSettingsSwapRejectsPipeWithoutBlocking(t *testing.T) {
 		t.Fatal("openPrivatePath blocked when settings file was swapped for a named pipe")
 	}
 }
+
+func TestCustomNotFoundPageInServedProcRoot(t *testing.T) {
+	t.Cleanup(keptLinks.Clear)
+
+	container := t.TempDir()
+	writeFiles(t, container, map[string]string{
+		"page.txt":                "page",
+		"404.html":                "container one",
+		".http-server.d/404.html": "secret",
+	})
+	link(t, ".http-server.d", container, "errors")
+
+	otherContainer := t.TempDir()
+	writeFiles(t, otherContainer, map[string]string{"404.html": "container two"})
+
+	hostDir := newSite(t, map[string]string{"page.txt": "host"})
+
+	pid1, _ := otherRoot(t, container)
+	pid2, _ := otherRoot(t, container)
+	pid3, _ := otherRoot(t, otherContainer)
+
+	proc1 := fmt.Sprintf("/proc/%d/root", pid1)
+	proc2 := fmt.Sprintf("/proc/%d/root", pid2)
+	proc3 := fmt.Sprintf("/proc/%d/root", pid3)
+
+	t.Run("same process root rejects symlink to hidden folder", func(t *testing.T) {
+		s := &Server{
+			Path:               proc1,
+			CustomNotFoundPage: filepath.Join(proc1, "errors", "404.html"),
+			ConfigFilePrefix:   ".http-server",
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+		page, err := s.loadNotFoundPage()
+		if !errors.Is(err, errPrivate) {
+			t.Fatalf("loadNotFoundPage() = (%v, %v), want errPrivate", page, err)
+		}
+	})
+
+	t.Run("second process sharing served root rejects symlink to hidden folder", func(t *testing.T) {
+		s := &Server{
+			Path:               proc1,
+			CustomNotFoundPage: filepath.Join(proc2, "errors", "404.html"),
+			ConfigFilePrefix:   ".http-server",
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+		page, err := s.loadNotFoundPage()
+		if !errors.Is(err, errPrivate) {
+			t.Fatalf("loadNotFoundPage() = (%v, %v), want errPrivate", page, err)
+		}
+	})
+
+	t.Run("page borrows served pin instead of rereading keptLinks", func(t *testing.T) {
+		pagePath := filepath.Join(proc1, "404.html")
+		_, _, release, err := evalSetting(nil, proc3, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+
+		otherSnap := keptLinks.borrow(proc3)
+		if otherSnap == nil || otherSnap.links[proc3] == nil {
+			t.Fatalf("expected pinned link for %q", proc3)
+		}
+		defer otherSnap.release()
+		keptLinks.slot(pagePath).replace(nil, map[string]*pinnedLink{proc1: otherSnap.links[proc3]})
+		t.Cleanup(keptLinks.Clear)
+
+		s := &Server{
+			Path:               proc1,
+			CustomNotFoundPage: pagePath,
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+		got, err := s.loadNotFoundPage()
+		if err != nil {
+			t.Fatalf("loadNotFoundPage() returned unexpected error: %v", err)
+		}
+		if string(got.body) != "container one" {
+			t.Errorf("loadNotFoundPage() body = %q, want %q", got.body, "container one")
+		}
+	})
+
+	t.Run("alternate process root page is not persisted in keptLinks", func(t *testing.T) {
+		pagePath := filepath.Join(proc3, "404.html")
+		s := &Server{
+			Path:               hostDir,
+			CustomNotFoundPage: pagePath,
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+		got, err := s.loadNotFoundPage()
+		if err != nil {
+			t.Fatalf("loadNotFoundPage() returned unexpected error: %v", err)
+		}
+		if string(got.body) != "container two" {
+			t.Errorf("loadNotFoundPage() body = %q, want %q", got.body, "container two")
+		}
+		if snap := keptLinks.borrow(pagePath); snap != nil {
+			snap.release()
+			t.Errorf("keptLinks retained pin for custom 404 page %q", pagePath)
+		}
+	})
+}
