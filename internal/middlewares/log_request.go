@@ -48,6 +48,10 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	if lrw.wroteHeader {
 		return
 	}
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		lrw.rw.WriteHeader(statusCode)
+		return
+	}
 
 	lrw.wroteHeader = true
 	lrw.statusCode = statusCode

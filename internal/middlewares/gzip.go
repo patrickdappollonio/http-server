@@ -156,7 +156,7 @@ func (w *headWriter) WriteHeader(statusCode int) {
 	}
 }
 
-// headAnswer discards body writes for HEAD requests after gzhttp sets headers.
+// headAnswer discards body writes for HEAD requests.
 type headAnswer struct {
 	http.ResponseWriter
 }
@@ -247,10 +247,19 @@ func (w *notModifiedWriter) WriteHeader(statusCode int) {
 	if statusCode == http.StatusNotModified {
 		if etag := w.Header().Get("ETag"); etag != "" {
 			compressed := strings.TrimSuffix(etag, `"`) + w.ending
-			if MatchesEtag(w.known, compressed) {
+			if hasETag(w.known, compressed) {
 				w.Header().Set("ETag", compressed)
 			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func hasETag(known, etag string) bool {
+	for value := range strings.SplitSeq(known, ",") {
+		if strings.TrimPrefix(strings.TrimSpace(value), "W/") == etag {
+			return true
+		}
+	}
+	return false
 }
