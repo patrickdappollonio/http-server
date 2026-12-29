@@ -1241,6 +1241,228 @@ func TestSwappingAncestorInAnotherProcessRootNeverOpensHostFiles(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("served files and directory listings", func(t *testing.T) {
+		const publicBody, hostSecret = "container public", "host secret"
+
+		hostDir := t.TempDir()
+		writeFiles(t, hostDir, map[string]string{
+			"site/page.txt": hostSecret,
+			"site/leak.txt": hostSecret,
+		})
+
+		container := t.TempDir()
+		writeFiles(t, container, map[string]string{
+			"a/sub/site/page.txt": publicBody,
+		})
+		link(t, hostDir, filepath.Join(container, "a"), "sub.link")
+
+		pid, _ := otherRoot(t, container)
+		servedPath := fmt.Sprintf("/proc/%d/root/a/sub/site", pid)
+		addr := startSite(t, &Server{Path: servedPath})
+		wantBody(t, addr, "/page.txt", publicBody)
+		wantBody(t, addr, "/?output=plain-list", "page.txt\n")
+
+		keepExchanging(t, filepath.Join(container, "a", "sub"), filepath.Join(container, "a", "sub.link"))
+
+		client := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: &http.Transport{MaxIdleConnsPerHost: 8},
+		}
+		defer client.CloseIdleConnections()
+
+		var pageOK, listOK atomic.Int64
+		var wg sync.WaitGroup
+		deadline := time.Now().Add(3 * time.Second)
+		for range 8 {
+			wg.Go(func() {
+				for i := 0; !t.Failed() && (i < 150 || ((pageOK.Load() == 0 || listOK.Load() == 0) && time.Now().Before(deadline))); i++ {
+					resp, err := client.Get("http://" + addr + "/page.txt")
+					if err != nil {
+						t.Errorf("GET /page.txt got no answer: %v", err)
+						return
+					}
+					body, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						t.Errorf("unable to read GET /page.txt body: %v", err)
+						return
+					}
+					if resp.StatusCode == http.StatusOK && string(body) == publicBody {
+						pageOK.Add(1)
+					} else if resp.StatusCode != http.StatusNotFound || strings.Contains(string(body), hostSecret) {
+						t.Errorf("GET /page.txt = %d %q, want 200 %q or 404 without secret", resp.StatusCode, body, publicBody)
+						return
+					}
+
+					resp, err = client.Get("http://" + addr + "/?output=plain-list")
+					if err != nil {
+						t.Errorf("GET /?output=plain-list got no answer: %v", err)
+						return
+					}
+					body, err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err != nil {
+						t.Errorf("unable to read GET /?output=plain-list body: %v", err)
+						return
+					}
+					if resp.StatusCode == http.StatusOK && string(body) == "page.txt\n" {
+						listOK.Add(1)
+					} else if resp.StatusCode != http.StatusNotFound || strings.Contains(string(body), "leak.txt") {
+						t.Errorf("GET /?output=plain-list = %d %q, want 200 %q or 404 without leak.txt", resp.StatusCode, body, "page.txt\n")
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+
+		if !t.Failed() && (pageOK.Load() == 0 || listOK.Load() == 0) {
+			t.Errorf("requests succeeded page=%d list=%d, want >0 for each", pageOK.Load(), listOK.Load())
+		}
+	})
+
+	t.Run("validateServedFolder", func(t *testing.T) {
+		hostDir := t.TempDir()
+		writeFiles(t, hostDir, map[string]string{
+			"site/page.txt": "readable host site",
+		})
+
+		container := t.TempDir()
+		siteDir := filepath.Join(container, "a", "sub", "site")
+		writeFiles(t, container, map[string]string{
+			"a/sub/site/page.txt": "unreadable site",
+		})
+		link(t, hostDir, filepath.Join(container, "a"), "sub.link")
+
+		pid, _ := otherRoot(t, container)
+		if err := os.Chmod(siteDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := os.Open(siteDir); err == nil {
+			f.Close()
+			_ = os.Chmod(siteDir, 0o755)
+			t.Skip("this user can read a folder without read permission")
+		}
+
+		subDir := filepath.Join(container, "a", "sub")
+		subLink := filepath.Join(container, "a", "sub.link")
+		t.Cleanup(func() {
+			for _, candidate := range []string{subDir, subLink} {
+				if info, err := os.Lstat(candidate); err == nil && info.IsDir() {
+					_ = os.Chmod(filepath.Join(candidate, "site"), 0o755)
+				}
+			}
+		})
+
+		servedPath := fmt.Sprintf("/proc/%d/root/a/sub/site", pid)
+		keepExchanging(t, subDir, subLink)
+
+		var rejected atomic.Int64
+		var wg sync.WaitGroup
+		deadline := time.Now().Add(2 * time.Second)
+		for range 4 {
+			wg.Go(func() {
+				s := &Server{Path: servedPath}
+				for i := 0; !t.Failed() && (i < 300 || time.Now().Before(deadline)); i++ {
+					err := s.validateServedFolder()
+					if err == nil {
+						t.Errorf("validateServedFolder() = nil during concurrent ancestor swap, followed symlink to readable folder")
+						return
+					}
+					msg := err.Error()
+					if !strings.Contains(msg, "permission denied") && !strings.Contains(msg, "another process") && !strings.Contains(msg, "replaced") {
+						t.Errorf("validateServedFolder() = %v, want permission denied, another-process refusal, or replaced error", err)
+						return
+					}
+					rejected.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+
+		if !t.Failed() && rejected.Load() == 0 {
+			t.Error("validateServedFolder() ran 0 rejected checks")
+		}
+	})
+}
+
+func TestServedFolderInAnotherProcessRoot(t *testing.T) {
+	tests := []struct {
+		name     string
+		relSite  string
+		lockPath func(container string) string
+		wantList string
+		isFile   bool
+	}{
+		{
+			name:     "the container root itself",
+			relSite:  "",
+			wantList: "old/\npage.txt\n",
+		},
+		{
+			name:    "execute-only container root",
+			relSite: "/site",
+			lockPath: func(container string) string {
+				return container
+			},
+			wantList: "page.txt\n",
+		},
+		{
+			name:    "execute-only ancestor above served folder",
+			relSite: "/restricted/site",
+			lockPath: func(container string) string {
+				return filepath.Join(container, "restricted")
+			},
+			wantList: "page.txt\n",
+		},
+		{
+			name:    "regular file rejected as not a directory",
+			relSite: "/page.txt",
+			isFile:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			container := t.TempDir()
+			if tt.isFile {
+				writeFiles(t, container, map[string]string{"page.txt": "page"})
+			} else {
+				writeFiles(t, filepath.Join(container, filepath.FromSlash(tt.relSite)), map[string]string{"page.txt": "page"})
+			}
+
+			pid, _ := otherRoot(t, container)
+			if tt.lockPath != nil {
+				locked := tt.lockPath(container)
+				if err := os.Chmod(locked, 0o111); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(locked, 0o755) })
+				if f, err := os.Open(locked); err == nil {
+					f.Close()
+					t.Skip("this user can read a folder without read permission")
+				}
+			}
+
+			servedPath := fmt.Sprintf("/proc/%d/root%s", pid, tt.relSite)
+			if tt.isFile {
+				err := (&Server{Path: servedPath}).validateServedFolder()
+				if err == nil || !strings.Contains(err.Error(), "not a directory") {
+					t.Errorf("validateServedFolder(%q) = %v, want not a directory error", servedPath, err)
+				}
+				return
+			}
+
+			s := &Server{Path: servedPath, Port: 5000, ETagMaxSize: "5M", LogOutput: io.Discard}
+			if err := s.Validate(); err != nil {
+				t.Fatalf("Validate(%q) = %v, want nil", servedPath, err)
+			}
+			addr := startSite(t, s)
+			wantBody(t, addr, "/page.txt", "page")
+			wantBody(t, addr, "/?output=plain-list", tt.wantList)
+		})
+	}
 }
 
 // Rejected reloads and private-file checks must never follow an out-of-root
