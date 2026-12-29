@@ -254,12 +254,12 @@ func (s *Server) validateServedFolder() error {
 				folder, err = os.Open(root)
 			}
 			if err != nil {
-				return struct{}{}, err
+				return struct{}{}, err //nolint:wrapcheck // validateServedFolder wraps this error as SettingError
 			}
 			defer folder.Close()
 
 			_, err = folder.Readdirnames(1)
-			return struct{}{}, err
+			return struct{}{}, err //nolint:wrapcheck // validateServedFolder wraps this error as SettingError
 		})
 	}
 

@@ -630,7 +630,7 @@ func TestReloadAndStartupGiveEveryVisitorTheWholeBanner(t *testing.T) {
 		return fmt.Sprintf("path: site\ngzip: true\nbanner: |\n  Banner %d is **open**\n  %s\n  until [late](hours.html)\n", i, strings.Repeat("day and night, ", 50))
 	}
 	banner := func(i int) string {
-		return fmt.Sprintf("<p>Banner %d is <strong>open</strong>%suntil <a href=\"hours.html\">late</a></p>", i, strings.Repeat("day and night, ", 50))
+		return fmt.Sprintf("<p>Banner %d is <strong>open</strong> %s until <a href=\"hours.html\">late</a></p>", i, strings.Repeat("day and night, ", 50))
 	}
 
 	s := reloadStart(t, loggingBuild(t, "-race"), map[string]string{
