@@ -472,6 +472,9 @@ func decodeFully(buffer []byte, text string, edges []int) ([]byte, []int) {
 	return decoded, places
 }
 
+// MaxQueryParams is the exclusive upper bound on query parameters accepted and logged per request.
+const MaxQueryParams = 10000
+
 // LogRequest middleware
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -489,13 +492,15 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			// Log the request after all middlewares have completed
 			tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
 			urlpath := tokens.HideInPath(r.URL.Path)
-			if querystrings := r.URL.Query(); len(querystrings) > 0 {
-				for _, key := range redactedQuerystringFields {
-					if _, ok := querystrings[key]; ok {
-						querystrings.Set(key, redacted)
+			if r.URL.RawQuery != "" && strings.Count(r.URL.RawQuery, "&") < MaxQueryParams-1 {
+				if querystrings := r.URL.Query(); len(querystrings) > 0 {
+					for _, key := range redactedQuerystringFields {
+						if _, ok := querystrings[key]; ok {
+							querystrings.Set(key, redacted)
+						}
 					}
+					urlpath += tokens.HideIn("?" + querystrings.Encode())
 				}
-				urlpath += tokens.HideIn("?" + querystrings.Encode())
 			}
 
 			urlpath = EscapeLogText(urlpath)

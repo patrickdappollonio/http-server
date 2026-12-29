@@ -20,6 +20,8 @@ func (s *Server) router() http.Handler {
 	// Keep browsers from guessing the type of any answer
 	r.Use(middlewares.NoSniff)
 
+	r.Use(rejectTooManyQueryParams)
+
 	// Recover the request in case of a panic
 	r.Use(middleware.Recoverer)
 
@@ -120,4 +122,15 @@ func (s *Server) router() http.Handler {
 	}
 
 	return r
+}
+
+func rejectTooManyQueryParams(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" && strings.Count(r.URL.RawQuery, "&") >= middlewares.MaxQueryParams-1 {
+			httpErrorf(http.StatusBadRequest, w, "too many query parameters")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
