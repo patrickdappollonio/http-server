@@ -1014,6 +1014,79 @@ func TestServeFileLogsNonChangeReadError(t *testing.T) {
 	if !strings.Contains(got, "[WARNING]") || !strings.Contains(got, location) || !strings.Contains(got, "file already closed") {
 		t.Errorf("serveFile logged %q, want warning with %q and %q", got, location, "file already closed")
 	}
+
+	t.Run("fingerprint read error with ETag enabled", func(t *testing.T) {
+		var fpLogged serverLog
+		fpServer := &Server{
+			Path:             newSite(t, map[string]string{"large.txt": strings.Repeat("a", smallFile+1)}),
+			etagMaxSizeBytes: 5 << 20,
+			LogOutput:        &fpLogged,
+		}
+		fpLocation := filepath.Join(fpServer.Path, "large.txt")
+		fpFile, err := os.Open(fpLocation)
+		if err != nil {
+			t.Fatalf("Open(%q) error = %v", fpLocation, err)
+		}
+		t.Cleanup(func() { _ = fpFile.Close() })
+
+		// Drain pooled buffers so fingerprint invokes fileBuffers.New after the initial sniff read.
+		runtime.GC()
+		runtime.GC()
+		origNew := fileBuffers.New
+		t.Cleanup(func() { fileBuffers.New = origNew })
+		var closed atomic.Bool
+		fileBuffers.New = func() any {
+			if closed.CompareAndSwap(false, true) {
+				_ = fpFile.Close()
+			}
+			return new([smallFile]byte)
+		}
+
+		rec := httptest.NewRecorder()
+		fpServer.serveFile(fpFile, fpLocation, rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/large.txt", nil))
+
+		if !closed.Load() {
+			t.Fatal("fileBuffers.New was not called during fingerprint")
+		}
+		fpGot := fpLogged.String()
+		wantQuoted := strconv.Quote(fpLocation)
+		if !strings.Contains(fpGot, "[WARNING]") || !strings.Contains(fpGot, "unable to fingerprint "+wantQuoted) || !strings.Contains(fpGot, "failed to read file") || !strings.Contains(fpGot, "file already closed") {
+			t.Errorf("serveFile logged %q, want warning with %q, %q, and %q", fpGot, "unable to fingerprint "+wantQuoted, "failed to read file", "file already closed")
+		}
+	})
+}
+
+func TestSteadyContentCheckOmitsFileName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret-file-name.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("WriteFile(%q) error = %v", path, err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v", path, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		t.Fatalf("Stat(%q) error = %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(%q) error = %v", path, err)
+	}
+
+	c := &steadyContent{
+		SectionReader: io.NewSectionReader(f, 0, info.Size()),
+		f:             f,
+		info:          info,
+	}
+	err = c.check()
+	if !errors.Is(err, os.ErrClosed) {
+		t.Errorf("steadyContent.check() error = %v, want %v", err, os.ErrClosed)
+	}
+	wantPrefix := "failed to stat file: "
+	if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) || strings.Contains(err.Error(), strconv.Quote(f.Name())) {
+		t.Errorf("steadyContent.check() error = %q, want prefix %q without quoted file name %q", err, wantPrefix, f.Name())
+	}
 }
 
 type mockReadSeeker struct {

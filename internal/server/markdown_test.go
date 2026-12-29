@@ -991,59 +991,211 @@ func TestMarkdownPanicDoesNotPoisonVersion(t *testing.T) {
 	if !strings.Contains(string(content), "panic recovery") {
 		t.Errorf("second markdownPageOf content = %q, want heading text", content)
 	}
+	t.Run("unrecovered panic in OnceValues closure evicts before waiters unwind", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			oldQuickTurns := quickTurns
+			quickTurns = make(chan struct{}, 1)
+			quickTurns <- struct{}{}
+			defer func() { quickTurns = oldQuickTurns }()
+
+			source := []byte("# panic recovery closure\n")
+			settings := markdownSettings{maxBytes: 128 << 10}
+			version := versionOf(source, settings)
+			blockerVersion := versionOf([]byte("# panic blocker\n"), settings)
+			defer deleteVersion(version)
+			defer func() {
+				drawnPages.Lock()
+				if b := drawnPages.byVersion[blockerVersion]; b != nil {
+					b.timer = nil
+				}
+				drawnPages.Unlock()
+				deleteVersion(blockerVersion)
+			}()
+
+			// An uninitialized timer causes page.keep's cache-eviction drop to panic inside OnceValues.
+			blockerSize := int64(maxHeldInFiles+1) * settings.maxBytes
+			drawnPages.Lock()
+			drawnPages.byVersion[blockerVersion] = &markdownPage{size: blockerSize, timer: new(time.Timer)}
+			drawnPages.size += blockerSize
+			drawnPages.Unlock()
+
+			firstPanic := make(chan any, 1)
+			go func() {
+				defer func() { firstPanic <- recover() }()
+				_, release, _ := markdownPageOf(source, settings)
+				release()
+			}()
+			synctest.Wait()
+
+			drawnPages.Lock()
+			firstPage := drawnPages.byVersion[version]
+			if firstPage != nil {
+				// Simulate a concurrent waiter still holding firstPage while unwinding.
+				firstPage.users++
+			}
+			drawnPages.Unlock()
+			if firstPage == nil {
+				t.Fatal("first request did not register a page while waiting for a turn")
+			}
+
+			<-quickTurns
+			synctest.Wait()
+			if got := <-firstPanic; got == nil {
+				t.Fatal("first markdownPageOf did not panic inside OnceValues closure")
+			}
+
+			drawnPages.Lock()
+			afterPanic := drawnPages.byVersion[version]
+			if b := drawnPages.byVersion[blockerVersion]; b != nil {
+				b.timer = nil
+			}
+			drawnPages.Unlock()
+			deleteVersion(blockerVersion)
+
+			if afterPanic == firstPage {
+				t.Errorf("poisoned page %p remained in drawnPages.byVersion while waiter still held a reference", firstPage)
+			}
+
+			var (
+				content []byte
+				release func()
+				err     error
+			)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Errorf("concurrent markdownPageOf after panic panicked again: %v", r)
+					}
+				}()
+				content, release, err = markdownPageOf(source, settings)
+			}()
+			if release != nil {
+				defer release()
+			}
+			if err != nil {
+				t.Errorf("concurrent markdownPageOf after panic error = %v, want nil", err)
+			} else if !strings.Contains(string(content), "panic recovery closure") {
+				t.Errorf("concurrent markdownPageOf content = %q, want heading text", content)
+			}
+
+			drawnPages.Lock()
+			firstPage.users--
+			firstPage.drop(version)
+			drawnPages.Unlock()
+		})
+	})
 }
 
 func TestMarkdownStaleTimerDoesNotEvictNewEntry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		source := []byte("# stale timer\n")
-		settings := markdownSettings{maxBytes: 128 << 10}
-		version := versionOf(source, settings)
-		defer deleteVersion(version)
+	t.Run("replaced after old timer stopped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			source := []byte("# stale timer\n")
+			settings := markdownSettings{maxBytes: 128 << 10}
+			version := versionOf(source, settings)
+			defer deleteVersion(version)
 
-		_, release1, err := markdownPageOf(source, settings)
-		if err != nil {
-			t.Fatalf("first markdownPageOf error = %v, want nil", err)
-		}
-		release1()
+			_, release1, err := markdownPageOf(source, settings)
+			if err != nil {
+				t.Fatalf("first markdownPageOf error = %v, want nil", err)
+			}
+			release1()
 
-		time.Sleep(pageLife / 2)
-		drawnPages.Lock()
-		firstPage := drawnPages.byVersion[version]
-		if firstPage != nil {
-			firstPage.drop(version)
-		}
-		drawnPages.Unlock()
+			time.Sleep(pageLife / 2)
+			drawnPages.Lock()
+			firstPage := drawnPages.byVersion[version]
+			if firstPage != nil {
+				firstPage.drop(version)
+			}
+			drawnPages.Unlock()
 
-		_, release2, err := markdownPageOf(source, settings)
-		if err != nil {
-			t.Fatalf("second markdownPageOf error = %v, want nil", err)
-		}
-		release2()
+			_, release2, err := markdownPageOf(source, settings)
+			if err != nil {
+				t.Fatalf("second markdownPageOf error = %v, want nil", err)
+			}
+			release2()
 
-		drawnPages.Lock()
-		secondPage := drawnPages.byVersion[version]
-		drawnPages.Unlock()
-		if secondPage == nil || secondPage == firstPage {
-			t.Fatalf("second page = %p (first = %p), want a distinct cached page", secondPage, firstPage)
-		}
+			drawnPages.Lock()
+			secondPage := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if secondPage == nil || secondPage == firstPage {
+				t.Fatalf("second page = %p (first = %p), want a distinct cached page", secondPage, firstPage)
+			}
 
-		// Advance past firstPage's expiration but before secondPage's expiration.
-		time.Sleep(pageLife/2 + 5*time.Second)
-		drawnPages.Lock()
-		kept := drawnPages.byVersion[version]
-		drawnPages.Unlock()
-		if kept != secondPage {
-			t.Errorf("page at old timer expiry = %p, want %p", kept, secondPage)
-		}
+			// Advance past firstPage's expiration but before secondPage's expiration.
+			time.Sleep(pageLife/2 + 5*time.Second)
+			drawnPages.Lock()
+			kept := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if kept != secondPage {
+				t.Errorf("page at old timer expiry = %p, want %p", kept, secondPage)
+			}
 
-		// Advance past secondPage's expiration so its own timer still cleans it up.
-		time.Sleep(pageLife / 2)
-		drawnPages.Lock()
-		expired := drawnPages.byVersion[version]
-		drawnPages.Unlock()
-		if expired != nil {
-			t.Errorf("page after new timer expiry = %p, want nil", expired)
-		}
+			// Advance past secondPage's expiration so its own timer still cleans it up.
+			time.Sleep(pageLife / 2)
+			drawnPages.Lock()
+			expired := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if expired != nil {
+				t.Errorf("page after new timer expiry = %p, want nil", expired)
+			}
+		})
+	})
+
+	t.Run("old timer callback fires after replacement", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			source := []byte("# stale timer race\n")
+			settings := markdownSettings{maxBytes: 128 << 10}
+			version := versionOf(source, settings)
+			defer deleteVersion(version)
+
+			_, release1, err := markdownPageOf(source, settings)
+			if err != nil {
+				t.Fatalf("first markdownPageOf error = %v, want nil", err)
+			}
+			release1()
+
+			time.Sleep(pageLife / 2)
+			// Remove firstPage from byVersion without stopping its timer so the callback
+			// runs after secondPage replaces it, exercising the page.id == id guard.
+			drawnPages.Lock()
+			firstPage := drawnPages.byVersion[version]
+			if firstPage != nil {
+				drawnPages.size -= firstPage.size
+				delete(drawnPages.byVersion, version)
+			}
+			drawnPages.Unlock()
+
+			_, release2, err := markdownPageOf(source, settings)
+			if err != nil {
+				t.Fatalf("second markdownPageOf error = %v, want nil", err)
+			}
+			release2()
+
+			drawnPages.Lock()
+			secondPage := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if secondPage == nil || secondPage == firstPage {
+				t.Fatalf("second page = %p (first = %p), want a distinct cached page", secondPage, firstPage)
+			}
+
+			time.Sleep(pageLife/2 + 5*time.Second)
+			synctest.Wait()
+			drawnPages.Lock()
+			kept := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if kept != secondPage {
+				t.Errorf("page after unstopped old timer callback fired = %p, want %p", kept, secondPage)
+			}
+
+			time.Sleep(pageLife / 2)
+			synctest.Wait()
+			drawnPages.Lock()
+			expired := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+			if expired != nil {
+				t.Errorf("page after new timer expiry = %p, want nil", expired)
+			}
+		})
 	})
 }
 
@@ -1113,6 +1265,76 @@ func TestMarkdownReadErrorIncludesServedPath(t *testing.T) {
 	got := logged.String()
 	if !strings.Contains(got, location) || strings.Contains(got, "/proc/self/fd/") {
 		t.Errorf("serveMarkdown logged %q, want served path %q without /proc/self/fd/", got, location)
+	}
+}
+
+func TestDirectoryMarkdownWarningsIncludeServedPath(t *testing.T) {
+	overLimit := "*a*" + strings.Repeat("\n", 128<<10-2)
+
+	tests := []struct {
+		name        string
+		file        string
+		target      string
+		content     string
+		permissions bool
+		wantMsg     string
+	}{
+		{
+			name:    "root over-limit render warning",
+			file:    "README.md",
+			target:  "/",
+			content: overLimit,
+			wantMsg: "unable to render markdown file",
+		},
+		{
+			name:    "subdirectory over-limit render warning",
+			file:    filepath.Join("folder", "README.md"),
+			target:  "/folder/",
+			content: overLimit,
+			wantMsg: "unable to render markdown file",
+		},
+		{
+			name:        "root open warning",
+			file:        "README.md",
+			target:      "/",
+			content:     "# locked\n",
+			permissions: true,
+			wantMsg:     "unable to open markdown file",
+		},
+		{
+			name:        "subdirectory open warning",
+			file:        filepath.Join("folder", "README.md"),
+			target:      "/folder/",
+			content:     "# locked\n",
+			permissions: true,
+			wantMsg:     "unable to open markdown file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.permissions && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
+				t.Skip("file permissions are not enforced here")
+			}
+
+			var logged serverLog
+			dir := newSite(t, map[string]string{tt.file: tt.content})
+			fullPath := filepath.Join(dir, tt.file)
+			if tt.permissions {
+				if err := os.Chmod(fullPath, 0o000); err != nil {
+					t.Fatalf("Chmod(%q) error = %v", fullPath, err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(fullPath, 0o600) })
+			}
+
+			addr := startSite(t, &Server{Path: dir, LogOutput: &logged})
+			get(t, addr, tt.target)
+
+			want := tt.wantMsg + " " + strconv.Quote(fullPath)
+			if got := logged.String(); !strings.Contains(got, want) {
+				t.Errorf("GET %s logged %q, want %q", tt.target, got, want)
+			}
+		})
 	}
 }
 
