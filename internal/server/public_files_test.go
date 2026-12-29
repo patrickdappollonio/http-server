@@ -2371,5 +2371,16 @@ func TestLstatNoJunction(t *testing.T) {
 			}
 			t.Errorf("readLoadedRegularFile(junction) error = %v, want %v", err, errReplaced)
 		}
+
+		if info, err := statPrivateFileAt(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) || info != nil {
+			t.Errorf("statPrivateFileAt(junction) = (%v, %v), want (nil, %v)", info, err, errReplaced)
+		}
+
+		if loaded, err := openPrivateFileAt(newJunctionHandle(), "junction", func(os.FileInfo) bool { return false }); !errors.Is(err, errReplaced) || loaded != nil {
+			if loaded != nil && loaded.file != nil {
+				loaded.file.Close()
+			}
+			t.Errorf("openPrivateFileAt(junction) = (%v, %v), want (nil, %v)", loaded, err, errReplaced)
+		}
 	})
 }
