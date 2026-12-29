@@ -234,23 +234,33 @@ func OtherRootProblem(location string) (string, bool) {
 	return "", false
 }
 
-// validateServedFolder checks that the server can read the served folder,
-// which takes more permissions than entering it. From here on, requests get the
-// folder of the process it is taken from, if any.
+// validateServedFolder checks read permission on the served folder and pins
+// the process root it resolves through, if any, for subsequent requests.
 func (s *Server) validateServedFolder() error {
 	served, err := fullPath(s.Path)
-	root, release := "", noopRelease
 	if err == nil {
-		root, _, release, err = evalSetting(nil, served, true)
-	}
-	defer release()
-	var folder *os.File
-	if err == nil {
-		folder, err = os.Open(root)
-	}
-	if err == nil {
-		defer folder.Close()
-		_, err = folder.Readdirnames(1)
+		_, err = lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (struct{}, error) {
+			root, boundary, release, err := evalSetting(nil, served, true)
+			if err != nil {
+				release()
+				return struct{}{}, err
+			}
+			defer release()
+
+			var folder *os.File
+			if boundary != "" {
+				folder, err = openServedFolder(boundary, root)
+			} else {
+				folder, err = os.Open(root)
+			}
+			if err != nil {
+				return struct{}{}, err
+			}
+			defer folder.Close()
+
+			_, err = folder.Readdirnames(1)
+			return struct{}{}, err
+		})
 	}
 
 	// An empty folder has no first name to read
