@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,9 +30,11 @@ func TestLogRequestLine(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		target string
-		want   string
+		name     string
+		target   string
+		handle   func(http.ResponseWriter)
+		want     string
+		wantCode int
 	}{
 		{name: "ordinary request", target: "/docs/a.txt?x=1", want: `GET "/docs/a.txt?x=1" -- 200`},
 		{name: "token value hidden", target: "/a?token=secret&x=1", want: `GET "/a?token=REDACTED&x=1" -- 200`},
@@ -73,6 +76,46 @@ func TestLogRequestLine(t *testing.T) {
 		{name: "token in the path hidden with the spaces its first part starts with", target: inPath(`  {"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden with the tab and line breaks its first part starts with", target: inPath("\t\r\n" + `{"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden without the letters before the space its first part starts with", target: inPath(`ab {"alg":"HS256"}`), want: `GET "/a?token=YWIgREDACTED" -- 200`},
+		{
+			name:   "first status code kept after second WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 201`,
+			wantCode: http.StatusCreated,
+		},
+		{
+			name:   "implicit 200 kept after Write and later WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				_, _ = w.Write([]byte("ok"))
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 200`,
+			wantCode: http.StatusOK,
+		},
+		{
+			name:   "explicit status code kept after Write",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("ok"))
+			},
+			want:     `GET "/a" -- 201`,
+			wantCode: http.StatusCreated,
+		},
+		{
+			name:   "101 switching protocols kept after second WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 101`,
+			wantCode: http.StatusSwitchingProtocols,
+		},
 	}
 
 	for _, tt := range tests {
@@ -80,12 +123,93 @@ func TestLogRequestLine(t *testing.T) {
 			var out bytes.Buffer
 
 			handler := LogRequest(&out, `{http_method} "{url}" -- {status_code}`, "token")(
-				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}),
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tt.handle != nil {
+						tt.handle(w)
+					}
+				}),
 			)
-			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, tt.target, nil))
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tt.target, nil))
 
 			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.want {
 				t.Errorf("request line = %q, want %q", got, tt.want)
+			}
+			if tt.wantCode != 0 && rr.Code != tt.wantCode {
+				t.Errorf("response status = %d, want %d", rr.Code, tt.wantCode)
+			}
+		})
+	}
+}
+
+func TestLogRequestInformationalStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		handle   func(http.ResponseWriter)
+		wantCode int
+		wantLog  string
+	}{
+		{
+			name: "103 early hints followed by 201 created",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+			},
+			wantCode: http.StatusCreated,
+			wantLog:  `GET "/a" -- 201`,
+		},
+		{
+			name: "103 early hints followed by implicit 200 body",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				_, _ = w.Write([]byte("ok"))
+			},
+			wantCode: http.StatusOK,
+			wantLog:  `GET "/a" -- 200`,
+		},
+		{
+			name: "103 early hints followed by 201 and ignored 500",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			wantCode: http.StatusCreated,
+			wantLog:  `GET "/a" -- 201`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			done := make(chan struct{})
+			logged := LogRequest(&out, `{http_method} "{url}" -- {status_code}`)(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					tt.handle(w)
+				}),
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				logged.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/a", nil)
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext: %v", err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET /a: %v", err)
+			}
+			defer resp.Body.Close()
+			<-done
+
+			if resp.StatusCode != tt.wantCode {
+				t.Errorf("response status = %d, want %d", resp.StatusCode, tt.wantCode)
+			}
+			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.wantLog {
+				t.Errorf("request line = %q, want %q", got, tt.wantLog)
 			}
 		})
 	}
@@ -128,4 +252,121 @@ func TestLoggingLongTokensUsesLittleMemory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
+	const (
+		tokA = "eyJhbGciOiJIUzI1NiJ9.e30.aaaa"
+		tokB = "eyJhbGciOiJIUzI1NiJ9.e30.bbbb"
+		tokC = "eyJhbGciOiJIUzI1NiJ9.e30.cccc"
+	)
+
+	t.Run("repeated HideIn and HideInPath reuse decoded path tokens", func(t *testing.T) {
+		encodedPath := "/%61" + strings.Repeat("%20", 16<<10) + "token=" + tokA
+		tokens := (&Tokens{}).AlsoFrom(encodedPath)
+
+		if got := tokens.HideInPath(encodedPath); !strings.HasSuffix(got, "token=REDACTED") {
+			t.Fatalf("HideInPath(encodedPath) = %.80q, want REDACTED suffix", got)
+		}
+
+		for _, tc := range []struct {
+			name string
+			call func() string
+			want string
+		}{
+			{
+				name: "HideIn with query only",
+				call: func() string { return tokens.HideIn("?other=" + tokA) },
+				want: "?other=REDACTED",
+			},
+			{
+				name: "HideInPath with unrelated plain path",
+				call: func() string { return tokens.HideInPath("/plain/" + tokA) },
+				want: "/plain/REDACTED",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for range 100 {
+					if got := tc.call(); got != tc.want {
+						t.Fatalf("%s = %q, want %q", tc.name, got, tc.want)
+					}
+				}
+				runtime.ReadMemStats(&after)
+
+				const wantAtMostMiB = 1
+				if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > wantAtMostMiB {
+					t.Errorf("100 calls to %s allocated %d MiB, want at most %d MiB", tc.name, got, wantAtMostMiB)
+				}
+			})
+		}
+	})
+
+	t.Run("HideInPath reuses cached path tokens when path matches AlsoFrom", func(t *testing.T) {
+		samePath := "/" + tokB + "/token=" + tokA
+		tokens := &Tokens{
+			path:          samePath,
+			pathNamed:     []string{tokB},
+			pathNamedDone: true,
+		}
+
+		if got := tokens.HideInPath(samePath); got != "/REDACTED/token="+tokA {
+			t.Errorf("HideInPath(%q) = %q, want %q", samePath, got, "/REDACTED/token="+tokA)
+		}
+	})
+
+	t.Run("AlsoFrom resets cached path tokens and leaves In unchanged", func(t *testing.T) {
+		tokens := (&Tokens{values: []string{tokC}}).AlsoFrom("/first%3Ftoken=" + tokA)
+
+		if got := tokens.HideInPath("/" + tokA + "/" + tokB + "/" + tokC); got != "/REDACTED/"+tokB+"/REDACTED" {
+			t.Fatalf("before reset HideInPath = %q, want tokA and tokC hidden", got)
+		}
+		if tokens.In(tokA) {
+			t.Errorf("In(tokA) = true, want false: AlsoFrom must not affect In")
+		}
+
+		tokens.AlsoFrom("/second%3Ftoken=" + tokB)
+
+		if got := tokens.HideInPath("/" + tokA + "/" + tokB + "/" + tokC); got != "/"+tokA+"/REDACTED/REDACTED" {
+			t.Errorf("after reset HideInPath = %q, want only tokB and tokC hidden", got)
+		}
+		if got := tokens.HideIn("?a=" + tokA + "&b=" + tokB); got != "?a="+tokA+"&b=REDACTED" {
+			t.Errorf("after reset HideIn = %q, want only tokB hidden", got)
+		}
+		if tokens.In(tokB) {
+			t.Errorf("In(tokB) = true, want false: AlsoFrom must not affect In")
+		}
+	})
+
+	t.Run("with does not mutate caller slice when indexing", func(t *testing.T) {
+		others := make([]string, 2, 4)
+		others[0] = tokB
+		others[1] = tokA
+
+		merged := (&Tokens{values: []string{tokC}}).with(others)
+		if !merged.In(tokA) || !merged.In(tokB) || !merged.In(tokC) {
+			t.Fatalf("merged tokens did not match all inputs")
+		}
+		if want := []string{tokB, tokA}; !slices.Equal(others, want) {
+			t.Errorf("others slice after with+In = %q, want unmodified %q", others, want)
+		}
+	})
+
+	t.Run("index deduplicates and sorts header lengths", func(t *testing.T) {
+		short := "aaaa.e30.sig"
+		medium1 := "bbbbbbbb.e30.sig1"
+		medium2 := "cccccccc.e30.sig2"
+		long := "dddddddddddd.e30.sig"
+		tokens := &Tokens{values: []string{long, medium2, short, medium1, short}}
+
+		for _, tok := range []string{short, medium1, medium2, long} {
+			if !tokens.In("prefix/" + tok + "/suffix") {
+				t.Errorf("In(%q) = false, want true", tok)
+			}
+		}
+		if want := []int{4, 8, 12}; !slices.Equal(tokens.headLengths, want) {
+			t.Errorf("headLengths = %v, want %v", tokens.headLengths, want)
+		}
+	})
 }

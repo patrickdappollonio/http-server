@@ -22,6 +22,7 @@ type logResponseWriter struct {
 	rw           http.ResponseWriter
 	statusCode   int
 	bytesWritten int64
+	wroteHeader  bool
 }
 
 func (lrw *logResponseWriter) Header() http.Header {
@@ -29,6 +30,11 @@ func (lrw *logResponseWriter) Header() http.Header {
 }
 
 func (lrw *logResponseWriter) Write(p []byte) (int, error) {
+	if !lrw.wroteHeader {
+		lrw.wroteHeader = true
+		lrw.statusCode = http.StatusOK
+	}
+
 	n, err := lrw.rw.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("failed to write response: %w", err)
@@ -39,8 +45,17 @@ func (lrw *logResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (lrw *logResponseWriter) WriteHeader(statusCode int) {
-	lrw.rw.WriteHeader(statusCode)
+	if lrw.wroteHeader {
+		return
+	}
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		lrw.rw.WriteHeader(statusCode)
+		return
+	}
+
+	lrw.wroteHeader = true
 	lrw.statusCode = statusCode
+	lrw.rw.WriteHeader(statusCode)
 }
 
 // EscapeLogText returns text with invalid UTF-8 bytes and every character that
@@ -77,8 +92,10 @@ func isInvisible(r rune) bool {
 // Tokens are the JWT tokens a request carries. A search for them needs little
 // memory besides the text and the tokens, which can be as long as a URL.
 type Tokens struct {
-	values []string
-	path   string // see AlsoFrom
+	values        []string
+	path          string // see AlsoFrom
+	pathNamed     []string
+	pathNamedDone bool
 
 	// The first search sorts values and fills in the rest.
 	indexed     bool
@@ -94,8 +111,20 @@ func (t *Tokens) In(text string) bool {
 // AlsoFrom makes t hide the signed tokens after "token=" in path, the one of the
 // request, wherever they appear. It does not change what In finds.
 func (t *Tokens) AlsoFrom(path string) *Tokens {
-	t.path = path
+	if t.path != path {
+		t.path = path
+		t.pathNamed = nil
+		t.pathNamedDone = false
+	}
 	return t
+}
+
+func (t *Tokens) namedFromPath() []string {
+	if !t.pathNamedDone {
+		t.pathNamed = namedTokens(t.path)
+		t.pathNamedDone = true
+	}
+	return t.pathNamed
 }
 
 // HideIn returns rawURL with the values of its token parameters, and what
@@ -106,17 +135,26 @@ func (t *Tokens) HideIn(rawURL string) string {
 		return t.HideInPath(rawURL)
 	}
 
+	hiddenPath := ""
+	if path != "" {
+		hiddenPath = t.HideInPath(path)
+	}
 	query := rawURL[len(path):]
-	return t.HideInPath(path) + hide(query, append(tokenParamSpans(query), t.with(namedTokens(t.path)).spans(query)...))
+	return hiddenPath + hide(query, append(tokenParamSpans(query), t.with(t.namedFromPath()).spans(query)...))
 }
 
 // HideInPath returns path with every copy of one of the tokens, and of every
 // signed token after "token=" in it or in the path given to AlsoFrom, encoded
 // or not, replaced by REDACTED.
 func (t *Tokens) HideInPath(path string) string {
-	named := namedTokens(path)
-	if !strings.Contains(path, t.path) {
-		named = append(named, namedTokens(t.path)...)
+	var named []string
+	if path == t.path {
+		named = t.namedFromPath()
+	} else {
+		named = namedTokens(path)
+		if !strings.Contains(path, t.path) {
+			named = append(named, t.namedFromPath()...)
+		}
 	}
 
 	return hide(path, t.with(named).spans(path))
@@ -128,7 +166,7 @@ func (t *Tokens) with(others []string) *Tokens {
 		return t
 	}
 
-	return &Tokens{values: append(others, t.values...)}
+	return &Tokens{values: slices.Concat(others, t.values)}
 }
 
 // hide returns text with each of spans replaced by REDACTED.
@@ -273,15 +311,14 @@ func (t *Tokens) index() {
 	t.values = slices.Compact(t.values)
 
 	t.shorter = make([]int32, len(t.values))
+	t.headLengths = make([]int, 0, len(t.values))
 	for i, token := range t.values {
 		t.shorter[i] = int32(t.startOf(token, i-1)) //nolint:gosec // tokens fit in the 1 MiB request header limit
-
-		if length := nextDot(token, 0); !slices.Contains(t.headLengths, length) {
-			t.headLengths = append(t.headLengths, length)
-		}
+		t.headLengths = append(t.headLengths, nextDot(token, 0))
 	}
 
 	slices.Sort(t.headLengths)
+	t.headLengths = slices.Compact(t.headLengths)
 	t.indexed = true
 }
 
