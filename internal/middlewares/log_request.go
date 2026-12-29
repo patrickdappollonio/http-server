@@ -22,6 +22,7 @@ type logResponseWriter struct {
 	rw           http.ResponseWriter
 	statusCode   int
 	bytesWritten int64
+	wroteHeader  bool
 }
 
 func (lrw *logResponseWriter) Header() http.Header {
@@ -29,6 +30,11 @@ func (lrw *logResponseWriter) Header() http.Header {
 }
 
 func (lrw *logResponseWriter) Write(p []byte) (int, error) {
+	if !lrw.wroteHeader {
+		lrw.wroteHeader = true
+		lrw.statusCode = http.StatusOK
+	}
+
 	n, err := lrw.rw.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("failed to write response: %w", err)
@@ -39,8 +45,13 @@ func (lrw *logResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (lrw *logResponseWriter) WriteHeader(statusCode int) {
-	lrw.rw.WriteHeader(statusCode)
+	if lrw.wroteHeader {
+		return
+	}
+
+	lrw.wroteHeader = true
 	lrw.statusCode = statusCode
+	lrw.rw.WriteHeader(statusCode)
 }
 
 // EscapeLogText returns text with invalid UTF-8 bytes and every character that
