@@ -266,6 +266,9 @@ func openFolder(parent *os.Root, name string) (*os.Root, error) {
 		// refer to it, name needs no permission, and is not followed as a link.
 		held, heldErr := parent.OpenFile(name, oPath, 0)
 		if heldErr != nil {
+			if metLink(parent, heldErr) {
+				return nil, errReplaced
+			}
 			return nil, heldErr //nolint:wrapcheck // the error already names the path
 		}
 		defer held.Close()
@@ -660,9 +663,17 @@ type privatePath struct {
 // ReadLoadedFile returns the contents and the identity of the regular file at
 // location, both taken from the same open file.
 func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
-	f, err := os.Open(location)
+	found, err := os.Stat(location) //nolint:gosec // settings files may be links outside the served folder
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // the error already names the path
+	}
+	if !isRegular(found) {
+		return nil, nil, errIrregular
+	}
+
+	f, err := openMatchingFile(location, found)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	data, err := io.ReadAll(f)
@@ -677,6 +688,28 @@ func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
 	}
 
 	return data, loaded, nil
+}
+
+// openMatchingFile follows links so symlinked settings files work, while
+// opening without blocking on a named pipe.
+func openMatchingFile(location string, found os.FileInfo) (*os.File, error) {
+	f, err := openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(location, flag, 0) }) //nolint:gosec // settings files may be links outside the served folder
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+
+	opened, err := f.Stat()
+	if err == nil && !isRegular(opened) {
+		err = errIrregular
+	}
+	if err == nil && !os.SameFile(found, opened) {
+		err = errReplaced
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // newLoadedFile takes over f, an open file, to identify it.
@@ -754,7 +787,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 		if err != nil || !isRegular(info) || hasFile(info) {
 			return nil, err //nolint:wrapcheck // caller ignores errors
 		}
-		f, err := os.Open(target.location)
+		f, err := openMatchingFile(target.location, info)
 		if err != nil {
 			return nil, err //nolint:wrapcheck // caller ignores errors
 		}
