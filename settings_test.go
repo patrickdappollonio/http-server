@@ -834,18 +834,25 @@ func settingsPrecedenceJourneys(t *testing.T, bin string) {
 	}
 
 	logins := []struct {
-		name string
-		run  settingsRun
-		want string
+		name     string
+		run      settingsRun
+		wantUser string
+		wantPass string
 	}{
-		{"the settings file alone", settingsRun{}, "file"},
-		{"the aliases over the settings file", settingsRun{Env: all[4:]}, "alias"},
-		{"the prefixed variables over the aliases", settingsRun{Env: all[2:]}, "prefixed"},
-		{"the short variables over the prefixed ones", settingsRun{Env: all}, "short"},
+		{"the settings file alone", settingsRun{}, "file-user", "file-pass"},
+		{"the settings file username over ambient USERNAME", settingsRun{
+			Env: []string{"USERNAME=short-user"},
+		}, "file-user", "file-pass"},
+		{"the settings file username over an empty USERNAME", settingsRun{
+			Env: []string{"USERNAME="},
+		}, "file-user", "file-pass"},
+		{"the aliases over the settings file", settingsRun{Env: all[4:]}, "alias-user", "alias-pass"},
+		{"the prefixed variables over the aliases", settingsRun{Env: all[2:]}, "prefixed-user", "prefixed-pass"},
+		{"the prefixed username and short password when all variables are set", settingsRun{Env: all}, "prefixed-user", "short-pass"},
 		{"the flags over everything", settingsRun{
 			Env:  all,
 			Args: []string{"--username", "flag-user", "--password", "flag-pass"},
-		}, "flag"},
+		}, "flag-user", "flag-pass"},
 	}
 
 	for _, tt := range logins {
@@ -856,14 +863,21 @@ func settingsPrecedenceJourneys(t *testing.T, bin string) {
 			s := run.start(t, bin)
 			s.serving(t)
 
-			for _, prefix := range []string{"file", "alias", "prefixed", "short", "flag"} {
-				want := http.StatusUnauthorized
-				if prefix == tt.want {
-					want = http.StatusOK
-				}
+			if got := s.get(t, "/hello.txt", tt.wantUser, tt.wantPass, ""); got.Status != http.StatusOK {
+				t.Errorf("expected status 200 with (%s, %s), got %d", tt.wantUser, tt.wantPass, got.Status)
+			}
 
-				if got := s.get(t, "/hello.txt", prefix+"-user", prefix+"-pass", ""); got.Status != want {
-					t.Errorf("expected status %d with the %s login, got %d", want, prefix, got.Status)
+			for _, prefix := range []string{"file", "alias", "prefixed", "short", "flag"} {
+				user := prefix + "-user"
+				if user != tt.wantUser {
+					if got := s.get(t, "/hello.txt", user, tt.wantPass, ""); got.Status != http.StatusUnauthorized {
+						t.Errorf("expected status 401 with rejected username %s, got %d", user, got.Status)
+					}
+				}
+				if pass := prefix + "-pass"; user != tt.wantUser || pass != tt.wantPass {
+					if got := s.get(t, "/hello.txt", user, pass, ""); got.Status != http.StatusUnauthorized {
+						t.Errorf("expected status 401 with the %s login, got %d", prefix, got.Status)
+					}
 				}
 			}
 		})
@@ -1291,9 +1305,27 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 			Env:   []string{"HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
 			Files: map[string]string{file: "username: {filefake: true}\n"},
 		}},
-		{"USERNAME next to a prefixed variable over a list in the settings file", settingsRun{
-			Env:   []string{"USERNAME=bobfake", "FILE_SERVER_USERNAME=otherfake", "PASSWORD=hunter2-fake"},
+		{"a prefixed variable next to USERNAME over a list in the settings file", settingsRun{
+			Env:   []string{"USERNAME=otherfake", "FILE_SERVER_USERNAME=bobfake", "PASSWORD=hunter2-fake"},
 			Files: map[string]string{file: "username: [filefake]\n"},
+		}},
+		{"the settings file over ambient USERNAME", settingsRun{
+			Env:   []string{"USERNAME=otherfake"},
+			Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"},
+		}},
+		{"the alias variable over ambient USERNAME", settingsRun{
+			Env: []string{"USERNAME=otherfake", "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
+		}},
+		{"the username flag over ambient USERNAME", settingsRun{
+			Env:  []string{"USERNAME=otherfake"},
+			Args: []string{"--username", "bobfake", "--password", "hunter2-fake"},
+		}},
+		{"the settings file over an empty USERNAME", settingsRun{
+			Env:   []string{"USERNAME="},
+			Files: map[string]string{file: "username: bobfake\npassword: hunter2-fake\n"},
+		}},
+		{"a prefixed variable over an empty USERNAME", settingsRun{
+			Env: []string{"USERNAME=", "FILE_SERVER_USERNAME=bobfake", "PASSWORD=hunter2-fake"},
 		}},
 		{"both variables next to an empty USERNAME", settingsRun{
 			Env: []string{"USERNAME=", "HTTP_USER=bobfake", "HTTP_PASS=hunter2-fake"},
@@ -1353,6 +1385,13 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		{"an empty JWT key", settingsRun{Args: []string{"--jwt-key="}}, []string{"\"jwt-key\"", "the command line"}},
 		{"an empty variable for the username", settingsRun{Env: []string{"HTTP_USER="}}, []string{"\"username\"", "HTTP_USER"}},
 		{"an empty USERNAME", settingsRun{Env: []string{"USERNAME="}}, []string{"\"username\"", "variable USERNAME"}},
+		{"an empty prefixed variable over ambient USERNAME", settingsRun{
+			Env: []string{"USERNAME=ambientfake", "FILE_SERVER_USERNAME=", "PASSWORD=hunter2-fake"},
+		}, []string{"\"username\"", "FILE_SERVER_USERNAME"}},
+		{"an empty username in the settings file over ambient USERNAME", settingsRun{
+			Env:   []string{"USERNAME=ambientfake", "PASSWORD=hunter2-fake"},
+			Files: map[string]string{file: "username: \"\"\n"},
+		}, []string{"\"username\"", file}},
 		{"an empty variable for the password", settingsRun{Env: []string{"FILE_SERVER_PASSWORD="}}, []string{"\"password\"", "FILE_SERVER_PASSWORD"}},
 		{"an empty variable for the JWT key", settingsRun{Env: []string{"JWT_KEY="}}, []string{"\"jwt-key\"", "JWT_KEY"}},
 		{"a JWT key without a value in the settings file", settingsRun{Files: map[string]string{file: "jwt-key:\n"}}, []string{"\"jwt-key\"", file}},
@@ -1473,6 +1512,10 @@ func settingsLoginJourneys(t *testing.T, bin string) {
 		{"USERNAME and an empty password next to a JWT key", settingsRun{
 			Args: []string{"--password=", "--jwt-key", settingsJWTKey},
 			Env:  []string{"USERNAME=ambientfake"},
+		}, true},
+		{"an empty username in the settings file over ambient USERNAME next to a JWT key", settingsRun{
+			Env:   []string{"USERNAME=ambientfake"},
+			Files: map[string]string{file: "username: \"\"\njwt-key: " + settingsJWTKey + "\n"},
 		}, true},
 		{"an empty JWT_KEY next to a JWT key in its prefixed variable", settingsRun{
 			Env: []string{"JWT_KEY=", "FILE_SERVER_JWT_KEY=" + settingsJWTKey},
