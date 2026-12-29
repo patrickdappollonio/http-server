@@ -116,6 +116,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 		target       string
 		header       string
 		noJWT        bool
+		wantStatus   int
 		wantLocation string
 	}{
 		{
@@ -208,16 +209,18 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?s=",
 		},
 		{
-			name:         "token parameter among too many parameters, sent again under another name, is dropped",
+			name:         "token parameter among too many parameters, sent again under another name, is rejected",
 			rule:         "/go?! https://example.test/x temporary",
 			target:       "/go?session=" + token + "&token=" + token + tooManyParams,
-			wantLocation: "https://example.test/x",
+			wantStatus:   http.StatusBadRequest,
+			wantLocation: "",
 		},
 		{
-			name:         "token parameter among too many parameters, captured from the path, is dropped",
+			name:         "token parameter among too many parameters, captured from the path, is rejected",
 			rule:         "/go/:splat https://example.test/:splat temporary",
 			target:       "/go/" + token + "?token=" + token + tooManyParams,
-			wantLocation: "https://example.test/",
+			wantStatus:   http.StatusBadRequest,
+			wantLocation: "",
 		},
 		{
 			name:         "token cut in two captured path parts is dropped",
@@ -586,8 +589,12 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			}
 			res := site.get(t, tt.target, headers...)
 
-			if res.StatusCode != http.StatusFound {
-				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, http.StatusFound)
+			wantStatus := tt.wantStatus
+			if wantStatus == 0 {
+				wantStatus = http.StatusFound
+			}
+			if res.StatusCode != wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, wantStatus)
 			}
 			if got := res.Header.Get("Location"); got != tt.wantLocation {
 				t.Errorf("GET %s redirected to %q, want %q", tt.target, got, tt.wantLocation)
@@ -802,10 +809,10 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			want:   `REDIR "/s/REDACTED?token=REDACTED&%74oken=REDACTED&copy=REDACTED" -> "/files/REDACTED?token=REDACTED&token=REDACTED&copy=REDACTED"` + temporary,
 		},
 		{
-			name:   "token parameter among too many parameters, sent again under another name",
+			name:   "token parameter among too many parameters is rejected before redirect logging",
 			rule:   "/old?! /new temporary",
 			target: "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
-			want:   `REDIR "/old?copy=REDACTED&token=REDACTED` + strings.Repeat("&", 10_000) + `" -> "/new?copy=REDACTED&token=REDACTED"` + temporary,
+			want:   "",
 		},
 		{
 			name:   "token parameter without JWT",
@@ -1073,7 +1080,7 @@ func TestRequestLogHidesToken(t *testing.T) {
 		{
 			name:        "token parameter among too many parameters, copied into the path",
 			target:      "/docs/" + token + "/a.txt?token=" + token + strings.Repeat("&", 10_000),
-			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 401 Unauthorized`,
+			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 400 Bad Request`,
 		},
 		{
 			name:        "short token that ends inside the start of a longer one",
