@@ -147,3 +147,120 @@ func TestGzipHeadDiscardsBody(t *testing.T) {
 		})
 	}
 }
+
+func TestGzipNotModifiedETag(t *testing.T) {
+	tests := []struct {
+		name           string
+		acceptEncoding string
+		ifNoneMatch    string
+		handlerStatus  int
+		handlerETag    string
+		wantStatus     int
+		wantETag       string
+	}{
+		{
+			name:           "304 without ETag stays empty for gzip",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"v1-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       "",
+		},
+		{
+			name:           "304 without ETag stays empty for zstd",
+			acceptEncoding: "zstd",
+			ifNoneMatch:    `"v1-zstd"`,
+			handlerStatus:  http.StatusNotModified,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       "",
+		},
+		{
+			name:           "304 does not match compressed ETag as substring for gzip",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"v1-gzip"extra, "v1"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1"`,
+		},
+		{
+			name:           "304 does not match compressed ETag as substring for zstd",
+			acceptEncoding: "zstd",
+			ifNoneMatch:    `"v1-zstd"extra, "v1"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1"`,
+		},
+		{
+			name:           "304 rewrites matching gzip ETag",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"v1-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1-gzip"`,
+		},
+		{
+			name:           "304 rewrites matching zstd ETag",
+			acceptEncoding: "zstd",
+			ifNoneMatch:    `"v1-zstd"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1-zstd"`,
+		},
+		{
+			name:           "304 rewrites matching weak gzip ETag",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `W/"v1-gzip"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1-gzip"`,
+		},
+		{
+			name:           "304 keeps plain ETag when only another compressed ETag matches",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"other-gzip", "v1"`,
+			handlerStatus:  http.StatusNotModified,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNotModified,
+			wantETag:       `"v1"`,
+		},
+		{
+			name:           "non-304 forwards status without rewriting ETag",
+			acceptEncoding: "gzip",
+			ifNoneMatch:    `"v1-gzip"`,
+			handlerStatus:  http.StatusNoContent,
+			handlerETag:    `"v1"`,
+			wantStatus:     http.StatusNoContent,
+			wantETag:       `"v1"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tt.handlerETag != "" {
+					w.Header().Set("ETag", tt.handlerETag)
+				}
+				w.WriteHeader(tt.handlerStatus)
+			}))
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/asset", nil)
+			req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			req.Header.Set("If-None-Match", tt.ifNoneMatch)
+			rr := httptest.NewRecorder()
+
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rr.Code, tt.wantStatus)
+			}
+			if got := rr.Header().Get("ETag"); got != tt.wantETag {
+				t.Errorf("ETag = %q, want %q", got, tt.wantETag)
+			}
+		})
+	}
+}
