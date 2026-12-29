@@ -12,6 +12,9 @@ func DisableAccessToFile(prefix string, fn func(string) bool, statusCode int) fu
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for segment := range strings.SplitSeq(strings.TrimPrefix(r.URL.Path, prefix), "/") {
+				if segment == "" {
+					continue
+				}
 				if segment == "." || segment == ".." || fn(segment) {
 					http.Error(w, fmt.Sprintf("%d %s", statusCode, strings.ToLower(http.StatusText(statusCode))), statusCode)
 					return

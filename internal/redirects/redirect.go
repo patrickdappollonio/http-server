@@ -83,8 +83,10 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 				return
 			}
 
-			line := fmt.Sprintf("REDIR %q -> %q (status: %d)", tokens.HideIn(r.URL.RequestURI()), tokens.HideIn(destination), statusCode)
-			fmt.Fprintln(logger, middlewares.EscapeLogText(line))
+			if logger != nil {
+				line := fmt.Sprintf("REDIR %q -> %q (status: %d)", tokens.HideIn(r.URL.RequestURI()), tokens.HideIn(destination), statusCode)
+				fmt.Fprintln(logger, middlewares.EscapeLogText(line))
+			}
 			http.Redirect(w, r, destination, statusCode) //nolint:gosec // destinations come from the operator-provided redirects file; redirecting to external URLs is an intended feature
 		})
 	}

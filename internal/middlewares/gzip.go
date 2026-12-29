@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -37,7 +38,9 @@ func Gzip(next http.Handler) http.Handler {
 		if r.Method == http.MethodHead {
 			answer := &headAnswer{ResponseWriter: w}
 			compressHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				next.ServeHTTP(&headWriter{ResponseWriter: w}, r)
+				hw := &headWriter{ResponseWriter: w, answer: answer}
+				next.ServeHTTP(hw, r)
+				hw.finish()
 			}))(answer, asGet(r))
 			answer.finish()
 			return
@@ -86,12 +89,14 @@ var (
 )
 
 func shouldCompress(ct string) bool {
-	if !gzhttp.DefaultContentTypeFilter(ct) {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
 		return false
 	}
 
-	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(ct)), ";")
-	mediaType = strings.TrimSpace(mediaType)
+	if !gzhttp.DefaultContentTypeFilter(mediaType) {
+		return false
+	}
 
 	switch mediaType {
 	case "image/png", "image/gif", "image/webp", "image/avif", "image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence", "image/apng", "font/woff", "font/woff2":
@@ -144,17 +149,79 @@ func (discarder) Write(p []byte) (int, error) { return len(p), nil }
 func (discarder) Flush() error                { return nil }
 func (discarder) Close() error                { return nil }
 
-// headWriter writes one byte in place of the body that a HEAD request leaves
-// out: gzhttp only decides whether to compress once a body comes.
+func bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == http.StatusNoContent, status == http.StatusNotModified:
+		return false
+	default:
+		return true
+	}
+}
+
+// headWriter writes a placeholder byte on finish when a HEAD handler sets a
+// positive Content-Length without writing a body, so gzhttp decides compression.
 type headWriter struct {
 	http.ResponseWriter
+	answer      *headAnswer
+	statusCode  int
+	wroteHeader bool
+	wroteBody   bool
 }
 
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *headWriter) WriteHeader(statusCode int) {
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.statusCode = statusCode
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
-	if length := w.Header().Get("Content-Length"); length != "" && length != "0" {
-		w.Write([]byte{0})
+}
+
+func (w *headWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.statusCode = http.StatusOK
+	}
+	if len(p) > 0 {
+		w.wroteBody = true
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("failed to write response: %w", err)
+	}
+	return n, nil
+}
+
+func (w *headWriter) finish() {
+	if w.wroteBody {
+		return
+	}
+	status := w.statusCode
+	if !w.wroteHeader {
+		status = http.StatusOK
+	}
+	if !bodyAllowedForStatus(status) {
+		return
+	}
+	h := w.Header()
+	length, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64)
+	if err != nil || length <= 0 {
+		return
+	}
+	w.answer.placeholder = true
+	_, hadType := h["Content-Type"]
+	if !hadType {
+		h["Content-Type"] = nil
+	}
+	_, _ = w.ResponseWriter.Write([]byte{0})
+	if !hadType {
+		delete(h, "Content-Type")
 	}
 }
 
@@ -172,6 +239,7 @@ type headAnswer struct {
 	statusCode  int
 	written     int64
 	wroteHeader bool
+	placeholder bool
 	sniff       []byte
 }
 
@@ -193,12 +261,14 @@ func (w *headAnswer) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
+	if w.placeholder {
+		return len(p), nil
+	}
 	if w.written <= maxInferredContentLength {
 		w.written += int64(len(p))
 	}
 	if len(w.sniff) < maxSniffBytes && len(p) > 0 {
-		h := w.Header()
-		if _, hasType := h["Content-Type"]; !hasType && h.Get("Content-Length") == "" {
+		if _, hasType := w.Header()["Content-Type"]; !hasType {
 			w.sniff = append(w.sniff, p[:min(len(p), maxSniffBytes-len(w.sniff))]...)
 		}
 	}
@@ -209,10 +279,9 @@ func (w *headAnswer) finish() {
 	if !w.wroteHeader {
 		return
 	}
-	if w.written > 0 && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusNotModified &&
-		(w.statusCode < 100 || w.statusCode >= 200) {
+	if w.written > 0 && bodyAllowedForStatus(w.statusCode) {
 		h := w.Header()
-		if _, hasType := h["Content-Type"]; !hasType && len(w.sniff) > 0 && h.Get("Content-Encoding") == "" {
+		if _, hasType := h["Content-Type"]; !hasType && len(w.sniff) > 0 && h.Get("Content-Encoding") == "" && h.Get("Transfer-Encoding") == "" {
 			h.Set("Content-Type", http.DetectContentType(w.sniff))
 		}
 		if w.written <= maxInferredContentLength &&
@@ -233,10 +302,16 @@ type lengthWriter struct {
 
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *lengthWriter) WriteHeader(statusCode int) {
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
 	if !w.wroteHeader {
 		w.wroteHeader = true
-		if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
-			w.missing = length
+		if bodyAllowedForStatus(statusCode) {
+			if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
+				w.missing = length
+			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
@@ -305,19 +380,11 @@ func (w *notModifiedWriter) WriteHeader(statusCode int) {
 	if statusCode == http.StatusNotModified {
 		if etag := w.Header().Get("ETag"); etag != "" {
 			compressed := strings.TrimSuffix(etag, `"`) + w.ending
-			if hasETag(w.known, compressed) {
+			// Wildcard "*" does not name a compressed representation, so only explicit ETags rewrite.
+			if matchesEtag(w.known, compressed, false) {
 				w.Header().Set("ETag", compressed)
 			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
-}
-
-func hasETag(known, etag string) bool {
-	for value := range strings.SplitSeq(known, ",") {
-		if strings.TrimPrefix(strings.TrimSpace(value), "W/") == etag {
-			return true
-		}
-	}
-	return false
 }

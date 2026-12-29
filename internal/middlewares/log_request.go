@@ -23,6 +23,7 @@ type logResponseWriter struct {
 	statusCode   int
 	bytesWritten int64
 	wroteHeader  bool
+	isHead       bool
 }
 
 func (lrw *logResponseWriter) Header() http.Header {
@@ -40,7 +41,9 @@ func (lrw *logResponseWriter) Write(p []byte) (int, error) {
 		return n, fmt.Errorf("failed to write response: %w", err)
 	}
 
-	lrw.bytesWritten += int64(n)
+	if !lrw.isHead {
+		lrw.bytesWritten += int64(n)
+	}
 	return n, nil
 }
 
@@ -537,7 +540,8 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 
 			// Wrap the response writer
 			lrw := &logResponseWriter{
-				rw: w,
+				rw:     w,
+				isHead: r.Method == http.MethodHead,
 			}
 
 			// Call the next middleware or handler

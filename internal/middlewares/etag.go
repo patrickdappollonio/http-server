@@ -92,9 +92,14 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 // MatchesEtag reports whether known, the value of an If-None-Match header,
 // names etag or accepts any version.
 func MatchesEtag(known, etag string) bool {
+	return matchesEtag(known, etag, true)
+}
+
+func matchesEtag(known, etag string, allowWildcard bool) bool {
+	target := strings.TrimPrefix(etag, "W/")
 	for value := range strings.SplitSeq(known, ",") {
 		value = strings.TrimSpace(value)
-		if value == "*" || strings.TrimPrefix(value, "W/") == etag {
+		if (allowWildcard && value == "*") || (target != "" && strings.TrimPrefix(value, "W/") == target) {
 			return true
 		}
 	}
