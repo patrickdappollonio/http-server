@@ -54,7 +54,7 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 		}
 		defer release()
 
-		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil)
+		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil, nil)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Having no rules is fine, unlike a folder that is gone by now.
 			_, statErr := statIn(boundary, root)

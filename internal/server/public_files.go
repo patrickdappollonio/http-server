@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -96,7 +95,7 @@ func (s *Server) resolvePublic(name string) (string, string, string, func(), err
 	}
 
 	links := linkTargets{}
-	location, _, err := evalLinksFrom(links, root, boundary, name, nil)
+	location, _, err := evalLinksFrom(links, root, boundary, name, nil, nil)
 	if err != nil {
 		if errors.Is(err, errOtherRoot) {
 			release()
@@ -520,9 +519,17 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 		return nil, fmt.Errorf("failed to resolve custom 404 path %q: %w", s.CustomNotFoundPage, err)
 	}
 
-	return lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (*notFoundPage, error) {
-		links := linkTargets{}
-		location, boundary, releasePage, err := evalSetting(links, page, false)
+	return lookAgain(func(err error) bool { return errors.Is(err, errReplaced) || errors.Is(err, fs.ErrNotExist) }, func() (*notFoundPage, error) {
+		servedLinks := linkTargets{}
+		root, rootBoundary, rootPins, releaseRoot, err := evalSettingWith(servedLinks, served, nil, pinOptions{pinLocal: true, persist: true})
+		if err != nil {
+			releaseRoot()
+			return nil, err
+		}
+		defer releaseRoot()
+
+		pageLinks := linkTargets{}
+		location, boundary, _, releasePage, err := evalSettingWith(pageLinks, page, servedLinks, pinOptions{pinLocal: true, borrowed: rootPins, skipKept: true})
 		if err != nil {
 			releasePage()
 			return nil, err
@@ -536,28 +543,19 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			return nil, withPath(err, location)
 		}
 
-		// Use a copy so links only on the way to the served folder aren't checked
-		// against the custom 404 page.
-		root, rootBoundary, releaseRoot, err := evalSetting(maps.Clone(links), served, true)
-		if err != nil {
-			releaseRoot()
-			return nil, err
-		}
-		defer releaseRoot()
-
 		folder, err := statIn(rootBoundary, root)
 		if err != nil {
 			return nil, withPath(err, root)
 		}
 
-		at, isInside := pathInFolder(root, folder, filepath.Dir(location))
+		at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
 		inside := filepath.Join(at, filepath.Base(location))
 		if !isInside || s.hasFiltered(inside) {
-			for link, entry := range links {
+			for link, entry := range pageLinks {
 				if entry.target == "" {
 					continue
 				}
-				if _, held := pathInFolder(root, folder, filepath.Dir(link)); held {
+				if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
 					if isInside {
 						return nil, errPrivate
 					}
@@ -618,11 +616,11 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 
 // pathInFolder returns the relative path of folder inside root (or false if not inside),
 // matching by file identity as well as path for mounts and case-insensitive file systems.
-func pathInFolder(root string, rootInfo os.FileInfo, folder string) (string, bool) {
+func pathInFolder(root string, rootInfo os.FileInfo, folder, folderBoundary string) (string, bool) {
 	for above := folder; ; above = filepath.Dir(above) {
 		found := above == root
 		if !found {
-			named, err := os.Lstat(above)
+			named, err := lstatMaybeBoundary(folderBoundary, above)
 			found = err == nil && os.SameFile(named, rootInfo)
 		}
 		if found {
@@ -634,6 +632,15 @@ func pathInFolder(root string, rootInfo os.FileInfo, folder string) (string, boo
 			return "", false
 		}
 	}
+}
+
+func lstatMaybeBoundary(folderBoundary, above string) (os.FileInfo, error) {
+	if folderBoundary != "" {
+		if rel, err := filepath.Rel(folderBoundary, above); err == nil && filepath.IsLocal(rel) {
+			return lstatIn(folderBoundary, above)
+		}
+	}
+	return os.Lstat(above) //nolint:wrapcheck // caller only checks os.SameFile
 }
 
 // isRegular returns true for files with stored content, unlike pipes and
@@ -740,7 +747,7 @@ func resolveRulesFile(servedPath string) (fileTarget, func(), error) {
 		release()
 		return fileTarget{}, noopRelease, err
 	}
-	file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil)
+	file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil, nil)
 	if err != nil {
 		release()
 		return fileTarget{}, noopRelease, err
@@ -989,7 +996,7 @@ func readLink(folder, location string, lookup *pinLookup) (linkStep, error) {
 		if target, err = os.Readlink(through); err != nil {
 			return linkStep{}, err //nolint:wrapcheck // the error already names the path
 		}
-	} else if lookup != nil && lookup.pinNew && filepath.IsAbs(target) {
+	} else if lookup != nil && lookup.pinLocal && filepath.IsAbs(target) {
 		pin, readTarget, err := openPinnedLink(folder, location)
 		if err != nil {
 			return linkStep{}, err
@@ -1122,20 +1129,39 @@ func (p *procPins) Clear() {
 	})
 }
 
+type pinOptions struct {
+	pinLocal bool
+	persist  bool
+	borrowed map[string]*pinnedLink
+	skipKept bool
+}
+
 type pinLookup struct {
 	key       string
-	pinNew    bool
+	pinLocal  bool
+	persist   bool
 	snap      *procSnapshot
+	borrowed  map[string]*pinnedLink
 	reusedKey string
 	used      map[string]*pinnedLink
 	owned     []*pinnedLink
 }
 
+func (l *pinLookup) baseLinks() map[string]*pinnedLink {
+	if l.borrowed != nil {
+		return l.borrowed
+	}
+	if l.snap != nil {
+		return l.snap.links
+	}
+	return nil
+}
+
 func (l *pinLookup) existing(location string) (*pinnedLink, bool) {
-	if l == nil || l.snap == nil {
+	if l == nil {
 		return nil, false
 	}
-	pin, ok := l.snap.links[location]
+	pin, ok := l.baseLinks()[location]
 	return pin, ok
 }
 
@@ -1149,7 +1175,7 @@ func (l *pinLookup) record(location string, pin *pinnedLink) {
 		return
 	}
 	l.used = map[string]*pinnedLink{
-		l.reusedKey: l.snap.links[l.reusedKey],
+		l.reusedKey: l.baseLinks()[l.reusedKey],
 		location:    pin,
 	}
 }
@@ -1159,14 +1185,24 @@ func (l *pinLookup) addOwned(location string, pin *pinnedLink) {
 	if l.used == nil {
 		l.used = map[string]*pinnedLink{}
 		if l.reusedKey != "" {
-			l.used[l.reusedKey] = l.snap.links[l.reusedKey]
+			l.used[l.reusedKey] = l.baseLinks()[l.reusedKey]
 		}
 	}
 	l.used[location] = pin
 }
 
+func (l *pinLookup) usedPins() map[string]*pinnedLink {
+	if l.used != nil {
+		return l.used
+	}
+	if l.reusedKey != "" {
+		return map[string]*pinnedLink{l.reusedKey: l.baseLinks()[l.reusedKey]}
+	}
+	return nil
+}
+
 func (l *pinLookup) finish(err error) {
-	if err != nil || !l.pinNew {
+	if err != nil || !l.persist {
 		return
 	}
 	if l.snap == nil && len(l.owned) == 0 {
@@ -1180,11 +1216,7 @@ func (l *pinLookup) finish(err error) {
 			return
 		}
 	}
-	next := l.used
-	if next == nil && l.reusedKey != "" {
-		next = map[string]*pinnedLink{l.reusedKey: l.snap.links[l.reusedKey]}
-	}
-	keptLinks.slot(l.key).replace(l.snap, next)
+	keptLinks.slot(l.key).replace(l.snap, l.usedPins())
 }
 
 func (l *pinLookup) release() {
@@ -1298,27 +1330,38 @@ func fullPath(location string) (string, error) {
 // evalSetting resolves location and returns the resolved path, any other-process
 // root boundary it entered, and a release function for pinned /proc descriptors.
 func evalSetting(links linkTargets, location string, pinNew bool) (string, string, func(), error) {
+	resolved, boundary, _, release, err := evalSettingWith(links, location, nil, pinOptions{pinLocal: pinNew, persist: pinNew})
+	return resolved, boundary, release, err
+}
+
+func evalSettingWith(links linkTargets, location string, shared linkTargets, opts pinOptions) (string, string, map[string]*pinnedLink, func(), error) {
+	var snap *procSnapshot
+	if !opts.skipKept {
+		snap = keptLinks.borrow(location)
+	}
 	lookup := &pinLookup{
-		key:    location,
-		pinNew: pinNew,
-		snap:   keptLinks.borrow(location),
+		key:      location,
+		pinLocal: opts.pinLocal,
+		persist:  opts.persist,
+		snap:     snap,
+		borrowed: opts.borrowed,
 	}
 	volume := filepath.VolumeName(location)
-	resolved, boundary, err := evalLinksFrom(links, volume+string(filepath.Separator), "", location[len(volume):], lookup)
+	resolved, boundary, err := evalLinksFrom(links, volume+string(filepath.Separator), "", location[len(volume):], shared, lookup)
 	lookup.finish(err)
 	if err != nil {
 		lookup.release()
-		return "", "", noopRelease, err
+		return "", "", nil, noopRelease, err
 	}
 	if lookup.snap == nil && len(lookup.owned) == 0 {
-		return resolved, boundary, noopRelease, nil
+		return resolved, boundary, lookup.usedPins(), noopRelease, nil
 	}
-	return resolved, boundary, lookup.release, nil
+	return resolved, boundary, lookup.usedPins(), lookup.release, nil
 }
 
 // evalLinksFrom resolves name inside folder, a path free of links. When boundary
 // is non-empty, full-path links and ".." past boundary are refused.
-func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pinLookup) (string, string, error) {
+func evalLinksFrom(links linkTargets, folder, boundary, name string, shared linkTargets, lookup *pinLookup) (string, string, error) {
 	separator := string(filepath.Separator)
 	location := filepath.Join(folder, name)
 	resolved := folder
@@ -1356,6 +1399,14 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, lookup *pin
 		}
 
 		entry, known := links[next]
+		if !known && shared != nil {
+			if sharedEntry, ok := shared[next]; ok && !sharedEntry.proc {
+				entry, known = sharedEntry, true
+				if links != nil {
+					links[next] = entry
+				}
+			}
+		}
 		var elsewhere bool
 		if !known || entry.proc {
 			step, err := readLink(resolved, next, lookup)
