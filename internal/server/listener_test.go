@@ -3,12 +3,15 @@
 package server
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -135,5 +138,126 @@ func TestListenAndServeEndsByDeadlineWhenLogOutputIsStuck(t *testing.T) {
 				t.Errorf("the server did not end within %s of the stop signal", tt.maxWait)
 			}
 		})
+	}
+}
+
+type panicOnceWriter struct {
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	trigger  string
+	panicked bool
+}
+
+func (w *panicOnceWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.trigger != "" && !w.panicked && bytes.Contains(p, []byte(w.trigger)) {
+		w.panicked = true
+		w.mu.Unlock()
+		panic("forced log write panic")
+	}
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *panicOnceWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestListenAndReloadRoutesGzipNoticeAndErrorLogToLogOutput(t *testing.T) {
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Stop(guard) })
+
+	defaultLog := &panicOnceWriter{}
+	log.SetOutput(defaultLog)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("finding a free port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	logOut := &panicOnceWriter{trigger: `GET "/trigger-error-log"`}
+	s := &Server{
+		Port:        port,
+		Path:        t.TempDir(),
+		PathPrefix:  "/",
+		ETagMaxSize: "5M",
+		GzipEnabled: true,
+		LogOutput:   logOut,
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+
+	served := make(chan error, 1)
+	go func() { served <- s.ListenAndServe() }()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	client := &http.Client{Timeout: time.Second}
+
+	ready := false
+	for range 100 {
+		if resp, err := client.Get("http://" + addr + "/_/health"); err == nil {
+			resp.Body.Close()
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("the server never answered requests")
+	}
+
+	// LogRequest runs outside Recoverer, so a panic in LogOutput reaches
+	// net/http's connection handler and writes through http.Server.ErrorLog.
+	if resp, err := client.Get("http://" + addr + "/trigger-error-log"); err == nil {
+		resp.Body.Close()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logOut.String(), "http: panic serving") || strings.Contains(defaultLog.String(), "http: panic serving") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	stopDeadline := time.Now().Add(5 * time.Second)
+	stopped := false
+	for !stopped && time.Now().Before(stopDeadline) {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Errorf("ListenAndServe() error = %v, want nil", err)
+			}
+			stopped = true
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !stopped {
+		t.Fatal("the server did not stop after SIGTERM")
+	}
+
+	gotLog := logOut.String()
+	gotDefault := defaultLog.String()
+
+	if count := strings.Count(gotLog, "Gzip enabled for all requests\n"); count != 1 {
+		t.Errorf("LogOutput has %d gzip notices, want 1:\n%s", count, gotLog)
+	}
+	if strings.Contains(gotDefault, "Gzip enabled for all requests") {
+		t.Errorf("default stdlib logger received gzip notice: %q", gotDefault)
+	}
+	if !strings.Contains(gotLog, "http: panic serving") || !strings.Contains(gotLog, "forced log write panic") {
+		t.Errorf("LogOutput did not receive http.Server ErrorLog output:\n%s", gotLog)
+	}
+	if strings.Contains(gotDefault, "http: panic serving") {
+		t.Errorf("default stdlib logger received http.Server ErrorLog output: %q", gotDefault)
 	}
 }

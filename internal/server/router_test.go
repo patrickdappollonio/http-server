@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -115,6 +116,7 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 		target       string
 		header       string
 		noJWT        bool
+		wantStatus   int
 		wantLocation string
 	}{
 		{
@@ -207,16 +209,18 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			wantLocation: "https://example.test/x?s=",
 		},
 		{
-			name:         "token parameter among too many parameters, sent again under another name, is dropped",
+			name:         "token parameter among too many parameters, sent again under another name, is rejected",
 			rule:         "/go?! https://example.test/x temporary",
 			target:       "/go?session=" + token + "&token=" + token + tooManyParams,
-			wantLocation: "https://example.test/x",
+			wantStatus:   http.StatusBadRequest,
+			wantLocation: "",
 		},
 		{
-			name:         "token parameter among too many parameters, captured from the path, is dropped",
+			name:         "token parameter among too many parameters, captured from the path, is rejected",
 			rule:         "/go/:splat https://example.test/:splat temporary",
 			target:       "/go/" + token + "?token=" + token + tooManyParams,
-			wantLocation: "https://example.test/",
+			wantStatus:   http.StatusBadRequest,
+			wantLocation: "",
 		},
 		{
 			name:         "token cut in two captured path parts is dropped",
@@ -585,8 +589,12 @@ func TestRedirectsKeepTokenOnThisSite(t *testing.T) {
 			}
 			res := site.get(t, tt.target, headers...)
 
-			if res.StatusCode != http.StatusFound {
-				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, http.StatusFound)
+			wantStatus := tt.wantStatus
+			if wantStatus == 0 {
+				wantStatus = http.StatusFound
+			}
+			if res.StatusCode != wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, wantStatus)
 			}
 			if got := res.Header.Get("Location"); got != tt.wantLocation {
 				t.Errorf("GET %s redirected to %q, want %q", tt.target, got, tt.wantLocation)
@@ -743,12 +751,13 @@ func TestRedirectLogHidesToken(t *testing.T) {
 	const temporary = " (status: 302)\n"
 
 	tests := []struct {
-		name   string
-		rule   string
-		target string
-		header string
-		noJWT  bool
-		want   string
+		name       string
+		rule       string
+		target     string
+		header     string
+		noJWT      bool
+		wantStatus int
+		want       string
 	}{
 		{
 			name:   "kept on this site",
@@ -801,10 +810,11 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			want:   `REDIR "/s/REDACTED?token=REDACTED&%74oken=REDACTED&copy=REDACTED" -> "/files/REDACTED?token=REDACTED&token=REDACTED&copy=REDACTED"` + temporary,
 		},
 		{
-			name:   "token parameter among too many parameters, sent again under another name",
-			rule:   "/old?! /new temporary",
-			target: "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
-			want:   `REDIR "/old?copy=REDACTED&token=REDACTED` + strings.Repeat("&", 10_000) + `" -> "/new?copy=REDACTED&token=REDACTED"` + temporary,
+			name:       "token parameter among too many parameters is rejected before redirect logging",
+			rule:       "/old?! /new temporary",
+			target:     "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
+			wantStatus: http.StatusBadRequest,
+			want:       "",
 		},
 		{
 			name:   "token parameter without JWT",
@@ -883,9 +893,16 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			if tt.header != "" {
 				headers = append(headers, tt.header)
 			}
-			site.get(t, tt.target, headers...)
+			res := site.get(t, tt.target, headers...)
 			site.Close()
 
+			wantStatus := tt.wantStatus
+			if wantStatus == 0 {
+				wantStatus = http.StatusFound
+			}
+			if res.StatusCode != wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, wantStatus)
+			}
 			got, _, _ := strings.Cut(site.log.String(), "GET ")
 			if got != tt.want {
 				t.Errorf("GET %s logged %q, want %q", tt.target, got, tt.want)
@@ -1072,7 +1089,7 @@ func TestRequestLogHidesToken(t *testing.T) {
 		{
 			name:        "token parameter among too many parameters, copied into the path",
 			target:      "/docs/" + token + "/a.txt?token=" + token + strings.Repeat("&", 10_000),
-			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 401 Unauthorized`,
+			wantRequest: `GET "/docs/REDACTED/a.txt" -- HTTP/1.1 400 Bad Request`,
 		},
 		{
 			name:        "short token that ends inside the start of a longer one",
@@ -1935,4 +1952,164 @@ func TestContentTypeCharset(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
+	t.Parallel()
+
+	atLimit := strings.Repeat("a=1&", 9999) + "a=1"
+	aboveLimit := strings.Repeat("a=1&", 10005) + "secret=val"
+	belowLimit := strings.Repeat("a=1&", 9998) + "a=1"
+
+	tests := []struct {
+		name            string
+		method          string
+		target          string
+		wantStatus      int
+		wantBody        string
+		wantLogContains string
+		wantLogAbsent   string
+	}{
+		{
+			name:            "GET at 10000 query parameters returns 400 before redirects and auth and omits query from log",
+			method:          http.MethodGet,
+			target:          "/old?" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantLogContains: `GET "/old" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "a=1",
+		},
+		{
+			name:            "GET above 10000 query parameters returns 400 before auth and omits query from log",
+			method:          http.MethodGet,
+			target:          "/a.txt?" + aboveLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantLogContains: `GET "/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "secret=val",
+		},
+		{
+			name:            "HEAD at 10000 query parameters returns 400 and omits query from log",
+			method:          http.MethodHead,
+			target:          "/a.txt?" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantLogContains: `HEAD "/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   "a=1",
+		},
+		{
+			name:            "GET with 9999 query parameters reaches normal handling and logs query",
+			method:          http.MethodGet,
+			target:          "/a.txt?" + belowLimit,
+			wantStatus:      http.StatusUnauthorized,
+			wantLogContains: `GET "/a.txt?a=1`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+				t.Fatalf("failed to write test file: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old?! /new temporary\n"), 0o600); err != nil {
+				t.Fatalf("failed to write redirections: %v", err)
+			}
+
+			var out bytes.Buffer
+			s := &Server{
+				Path:          dir,
+				PathPrefix:    "/",
+				LogOutput:     &out,
+				ETagDisabled:  true,
+				GzipEnabled:   true,
+				JWTSigningKey: logEscapeKey,
+			}
+			if err := s.LoadRedirectionsIfEnabled(); err != nil {
+				t.Fatalf("LoadRedirectionsIfEnabled() error = %v", err)
+			}
+
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+
+			s.router().ServeHTTP(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("%s %s status = %d, want %d (body: %q)", tt.method, req.URL.Path, rec.Code, tt.wantStatus, rec.Body.String())
+			}
+			if tt.wantBody != "" && rec.Body.String() != tt.wantBody {
+				t.Errorf("%s %s body = %q, want %q", tt.method, req.URL.Path, rec.Body.String(), tt.wantBody)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("%s %s X-Content-Type-Options = %q, want %q", tt.method, req.URL.Path, got, "nosniff")
+			}
+			if !strings.Contains(out.String(), tt.wantLogContains) {
+				t.Errorf("%s %s log = %.200q, want it to contain %q", tt.method, req.URL.Path, out.String(), tt.wantLogContains)
+			}
+			if tt.wantLogAbsent != "" && strings.Contains(out.String(), tt.wantLogAbsent) {
+				t.Errorf("%s %s log leaked %q", tt.method, req.URL.Path, tt.wantLogAbsent)
+			}
+		})
+	}
+}
+
+func TestRouterDefaultsEmptyPathPrefixBeforeDisableAccessToFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old /new temporary\n"), 0o600); err != nil {
+		t.Fatalf("failed to write redirections: %v", err)
+	}
+
+	newServer := func(prefix string) *Server {
+		return &Server{
+			Path:              dir,
+			PathPrefix:        prefix,
+			LogOutput:         io.Discard,
+			ETagDisabled:      true,
+			ConfigFilePrefix:  ".http-server",
+			forbiddenPrefixes: []string{"secret-prefix"},
+			forbiddenSuffixes: []string{".secret"},
+			forbiddenMatches:  []string{"secret-a", "secret-b"},
+		}
+	}
+
+	sEmpty := newServer("")
+	hEmpty := sEmpty.router()
+	if sEmpty.PathPrefix != "/" {
+		t.Errorf("PathPrefix after router() = %q, want %q", sEmpty.PathPrefix, "/")
+	}
+
+	sRoot := newServer("/")
+	hRoot := sRoot.router()
+
+	for _, tc := range []struct {
+		target     string
+		wantStatus int
+	}{
+		{"/a.txt", http.StatusOK},
+		{"/_redirections", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		hEmpty.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if rec.Code != tc.wantStatus {
+			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tc.target, rec.Code, tc.wantStatus)
+		}
+	}
+
+	// When DisableAccessToFile receives "" instead of "/", TrimPrefix leaves a
+	// leading slash and runs an extra isFiltered("") pass on every request.
+	req := httptest.NewRequest(http.MethodGet, "/_/health", nil)
+	allocsEmpty := testing.AllocsPerRun(20, func() {
+		hEmpty.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	allocsRoot := testing.AllocsPerRun(20, func() {
+		hRoot.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	if allocsEmpty > allocsRoot+1 {
+		t.Errorf("GET /_/health allocs with empty initial PathPrefix = %.0f, with \"/\" = %.0f; DisableAccessToFile did not receive \"/\"", allocsEmpty, allocsRoot)
+	}
 }

@@ -116,6 +116,10 @@ func TestLogRequestLine(t *testing.T) {
 			want:     `GET "/a" -- 101`,
 			wantCode: http.StatusSwitchingProtocols,
 		},
+		{name: "query string at parameter limit omits query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 9999) + "a=1", want: `GET "/docs/a.txt" -- 200`},
+		{name: "query string above parameter limit omits query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 10005) + "token=secret", want: `GET "/docs/a.txt" -- 200`},
+		{name: "query string just below parameter limit logs query parameters", target: "/docs/a.txt?" + strings.Repeat("a=1&", 9998) + "a=1", want: `GET "/docs/a.txt?` + strings.Repeat("a=1&", 9998) + `a=1" -- 200`},
+		{name: "token in path still hidden when query string reaches parameter limit", target: "/" + token(`{"alg":"HS256"}`) + "/a?" + strings.Repeat("a=1&", 9999) + "token=" + token(`{"alg":"HS256"}`), want: `GET "/REDACTED/a" -- 200`},
 	}
 
 	for _, tt := range tests {
@@ -253,7 +257,6 @@ func TestLoggingLongTokensUsesLittleMemory(t *testing.T) {
 		})
 	}
 }
-
 func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 	const (
 		tokA = "eyJhbGciOiJIUzI1NiJ9.e30.aaaa"
@@ -369,4 +372,37 @@ func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 			t.Errorf("headLengths = %v, want %v", tokens.headLengths, want)
 		}
 	})
+}
+
+func TestHasTooManyQueryParams(t *testing.T) {
+	tests := []struct {
+		name     string
+		rawQuery string
+		want     bool
+	}{
+		{name: "empty query", rawQuery: "", want: false},
+		{name: "short query", rawQuery: "a=1&b=2", want: false},
+		{name: "9998 ampersands only", rawQuery: strings.Repeat("&", 9998), want: false},
+		{name: "9999 bytes without ampersands", rawQuery: strings.Repeat("a", 9999), want: false},
+		{name: "10000 bytes with 9998 ampersands", rawQuery: strings.Repeat("&", 9998) + "ab", want: false},
+		{name: "9999 key-value parameters", rawQuery: strings.Repeat("a=1&", 9998) + "a=1", want: false},
+		{name: "9999 ampersands only", rawQuery: strings.Repeat("&", 9999), want: true},
+		{name: "10000 key-value parameters", rawQuery: strings.Repeat("a=1&", 9999) + "a=1", want: true},
+		{name: "well over limit", rawQuery: strings.Repeat("&", 10050), want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := HasTooManyQueryParams(tt.rawQuery); got != tt.want {
+				t.Errorf("HasTooManyQueryParams(len=%d) = %t, want %t", len(tt.rawQuery), got, tt.want)
+			}
+		})
+	}
+
+	large := strings.Repeat("a=1&", 10050)
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = HasTooManyQueryParams(large)
+	}); allocs != 0 {
+		t.Errorf("HasTooManyQueryParams(len=%d) allocated %.0f times per run, want 0", len(large), allocs)
+	}
 }

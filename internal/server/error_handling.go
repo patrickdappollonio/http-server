@@ -65,9 +65,9 @@ func (v *ValidationError) Error() string {
 	var humanMsg string
 	switch v.Tag {
 	case "max":
-		humanMsg = fmt.Sprintf("value must be bigger than %s (for numbers) or longer than %s characters (for text)", v.Param, v.Param)
+		humanMsg = fmt.Sprintf("value must be less than or equal to %s (for numbers) or at most %s characters (for text)", v.Param, v.Param)
 	case "min":
-		humanMsg = fmt.Sprintf("value must be less than %s (for numbers) or smaller than %s characters (for text)", v.Param, v.Param)
+		humanMsg = fmt.Sprintf("value must be bigger than or equal to %s (for numbers) or at least %s characters (for text)", v.Param, v.Param)
 	case "ispathprefix":
 		humanMsg = "must start and end with a forward slash, and include within alphanumeric, dashes or underscores, or additional forward slashes"
 	case "httpstatus":

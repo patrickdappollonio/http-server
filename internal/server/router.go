@@ -12,6 +12,10 @@ import (
 )
 
 func (s *Server) router() http.Handler {
+	if s.PathPrefix == "" {
+		s.PathPrefix = "/"
+	}
+
 	r := chi.NewRouter()
 
 	// Allow logging all request to our custom logger
@@ -19,6 +23,8 @@ func (s *Server) router() http.Handler {
 
 	// Keep browsers from guessing the type of any answer
 	r.Use(middlewares.NoSniff)
+
+	r.Use(rejectTooManyQueryParams)
 
 	// Recover the request in case of a panic
 	r.Use(middleware.Recoverer)
@@ -84,11 +90,6 @@ func (s *Server) router() http.Handler {
 	// index file, and if so, redirect to the directory
 	r.Use(middlewares.RedirectIndexes(http.StatusMovedPermanently))
 
-	// Handle emptiness of path prefix
-	if s.PathPrefix == "" {
-		s.PathPrefix = "/"
-	}
-
 	// Create a route based on a path prefix, prevalidated that
 	// the prefix is a valid prefix, and including any potential
 	// authentication method
@@ -120,4 +121,15 @@ func (s *Server) router() http.Handler {
 	}
 
 	return r
+}
+
+func rejectTooManyQueryParams(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if middlewares.HasTooManyQueryParams(r.URL.RawQuery) {
+			httpErrorf(http.StatusBadRequest, w, "too many query parameters")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }

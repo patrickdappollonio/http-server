@@ -509,6 +509,26 @@ func decodeFully(buffer []byte, text string, edges []int) ([]byte, []int) {
 	return decoded, places
 }
 
+// MaxQueryParams is the exclusive upper bound on query parameters accepted and logged per request.
+const MaxQueryParams = 10000
+
+// HasTooManyQueryParams reports whether rawQuery has at least MaxQueryParams
+// ampersand-separated parameters.
+func HasTooManyQueryParams(rawQuery string) bool {
+	if len(rawQuery) < MaxQueryParams-1 {
+		return false
+	}
+	remaining := rawQuery
+	for range MaxQueryParams - 1 {
+		idx := strings.IndexByte(remaining, '&')
+		if idx < 0 {
+			return false
+		}
+		remaining = remaining[idx+1:]
+	}
+	return true
+}
+
 // LogRequest middleware
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -526,13 +546,15 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			// Log the request after all middlewares have completed
 			tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
 			urlpath := tokens.HideInPath(r.URL.Path)
-			if querystrings := r.URL.Query(); len(querystrings) > 0 {
-				for _, key := range redactedQuerystringFields {
-					if _, ok := querystrings[key]; ok {
-						querystrings.Set(key, redacted)
+			if r.URL.RawQuery != "" && !HasTooManyQueryParams(r.URL.RawQuery) {
+				if querystrings := r.URL.Query(); len(querystrings) > 0 {
+					for _, key := range redactedQuerystringFields {
+						if _, ok := querystrings[key]; ok {
+							querystrings.Set(key, redacted)
+						}
 					}
+					urlpath += tokens.HideIn("?" + querystrings.Encode())
 				}
-				urlpath += tokens.HideIn("?" + querystrings.Encode())
 			}
 
 			urlpath = EscapeLogText(urlpath)

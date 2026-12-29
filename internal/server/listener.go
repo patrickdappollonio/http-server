@@ -38,8 +38,11 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		return err
 	}
 
+	// What runs until the end keeps no reference to s, which a reload replaces
+	logOutput := s.LogOutput
+
 	if s.GzipEnabled {
-		log.Printf("Gzip enabled for all requests")
+		fmt.Fprintln(logOutput, "Gzip enabled for all requests")
 	}
 
 	// Set up an initial server
@@ -48,10 +51,8 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		Handler:     site,
 		ReadTimeout: requestTimeout,
 		IdleTimeout: idleTimeout,
+		ErrorLog:    log.New(logOutput, "", 0),
 	}
-
-	// What runs until the end keeps no reference to s, which a reload replaces
-	logOutput := s.LogOutput
 
 	// Create a signal to wait for an error
 	done := make(chan error, 1)

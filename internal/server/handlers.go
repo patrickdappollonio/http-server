@@ -345,7 +345,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		// If the directory doesn't exist or isn't public, render an appropriate message
 		if isMissing(err) {
 			s.warnNotFound(r, requestedPath, err)
-			httpErrorf(http.StatusNotFound, w, "404 not found")
+			s.serveNotFound(w, r)
 			return
 		}
 
