@@ -1907,6 +1907,7 @@ func TestContentTypeCharset(t *testing.T) {
 		{name: "xhtml", location: "page.xhtml", sample: []byte("<html/>"), want: "application/xhtml+xml; charset=utf-8"},
 		{name: "svg", location: "icon.svg", sample: []byte("<svg/>"), want: "image/svg+xml; charset=utf-8"},
 		{name: "yaml", location: "config.yaml", sample: []byte("port: 8080\n"), want: "application/x-yaml; charset=utf-8"},
+		{name: "pem", location: "cert.pem", sample: []byte("-----BEGIN CERTIFICATE-----\n"), want: "application/x-pem-file; charset=utf-8"},
 		{name: "png with utf16 bom bytes", location: "photo.png", sample: utf16Sample, want: "image/png"},
 		{name: "png with ascii bytes", location: "photo.png", sample: []byte("PNG-placeholder-text"), want: "image/png"},
 		{name: "jpeg with ascii bytes", location: "photo.jpg", sample: []byte("JFIF-placeholder-text"), want: "image/jpeg"},
