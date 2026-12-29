@@ -57,21 +57,21 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 		file, _, err := evalLinksFrom(nil, root, boundary, redirectionsPath, nil)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Having no rules is fine, unlike a folder that is gone by now.
-			_, statErr := os.Stat(root)
+			_, statErr := statIn(boundary, root)
 			return loadedContent{}, statErr //nolint:wrapcheck // withPath sets the path on return
 		}
 		if err != nil {
 			return loadedContent{}, err
 		}
 
-		dir, base, err := rulesTarget(root, boundary, file)
+		target, err := rulesTarget(root, boundary, file)
 		if err != nil {
 			return loadedContent{}, err
 		}
 
-		res, err := useInside(dir, base, readLoadedRegularFile)
+		res, err := useTarget(target, readLoadedRegularFile)
 		if errors.Is(err, fs.ErrNotExist) {
-			_, statErr := os.Stat(root)
+			_, statErr := statIn(boundary, root)
 			return loadedContent{}, statErr //nolint:wrapcheck // withPath sets the path on return
 		}
 		return res, err
@@ -80,26 +80,24 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 }
 
 // rulesTarget returns the folder and relative path to open file inside,
-// refusing targets outside boundary and starting at root when file is in it.
-func rulesTarget(root, boundary, file string) (string, string, error) {
+// refusing targets outside boundary and keeping the boundary walk when set.
+func rulesTarget(root, boundary, file string) (fileTarget, error) {
 	dir, base := filepath.Dir(file), filepath.Base(file)
 	if dir == file {
-		return "", "", errIrregular
+		return fileTarget{}, errIrregular
 	}
 	if boundary != "" {
-		if rel, err := filepath.Rel(boundary, file); err != nil || !filepath.IsLocal(rel) {
-			return "", "", errOtherRoot
-		}
+		return boundaryTarget(boundary, file)
 	}
 	if rel, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(rel) {
-		return root, rel, nil
+		return fileTarget{dir: root, rel: rel}, nil
 	}
-	return dir, base, nil
+	return fileTarget{dir: dir, rel: base}, nil
 }
 
 // readLoadedRegularFile reads base in folder without following symlinks,
 // returning its bytes and LoadedFile identity from the same open file.
-func readLoadedRegularFile(folder *os.Root, base string) (loadedContent, error) {
+func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error) {
 	found, err := folder.Lstat(base)
 	if err != nil {
 		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
