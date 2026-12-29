@@ -245,9 +245,11 @@ func (w *notModifiedWriter) Unwrap() http.ResponseWriter {
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *notModifiedWriter) WriteHeader(statusCode int) {
 	if statusCode == http.StatusNotModified {
-		compressed := strings.TrimSuffix(w.Header().Get("ETag"), `"`) + w.ending
-		if strings.Contains(w.known, compressed) {
-			w.Header().Set("ETag", compressed)
+		if etag := w.Header().Get("ETag"); etag != "" {
+			compressed := strings.TrimSuffix(etag, `"`) + w.ending
+			if MatchesEtag(w.known, compressed) {
+				w.Header().Set("ETag", compressed)
+			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
