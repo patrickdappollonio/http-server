@@ -188,8 +188,7 @@ func (s *Server) serveReadError(err error, location string, w http.ResponseWrite
 }
 
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
-	// Find if among the files there's a markdown readme
-	page, release, err := s.renderMarkdownFile(f)
+	page, release, err := s.renderMarkdownFile(f, requestedPath)
 	defer release()
 	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
 		w.Header().Set("Cache-Control", "no-store") // a later visit can get the page
@@ -258,10 +257,23 @@ func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseW
 		}
 	}
 
-	if err := write(w); err != nil {
+	tw := trackingWriter{w: w}
+	if err := write(&tw); err != nil {
 		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
+		if !tw.started {
+			httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
+		}
 	}
+}
+
+type trackingWriter struct {
+	w       io.Writer
+	started bool
+}
+
+func (t *trackingWriter) Write(p []byte) (int, error) {
+	t.started = true
+	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
 // sizedHash is a hash that counts what is written to it.
@@ -435,6 +447,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Find if among the files there's a markdown readme
 	page, release, err := s.findAndGenerateMarkdown(name, files)
 	defer release()
+	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
 		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
 		err = nil
@@ -572,11 +587,18 @@ func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r
 		etag = middlewares.EtagOf(data[:n])
 		n = min(n, sniffSize)
 	} else if tagged {
-		sent.ReadSeeker, etag = fingerprint(f, fi)
+		var fpErr error
+		sent.ReadSeeker, etag, fpErr = fingerprint(f, fi)
+		if fpErr != nil {
+			s.printRequestWarningf(r, "unable to fingerprint %q: %s", location, fpErr)
+		}
 	}
 	defer func() {
 		if sent.changed.Load() {
 			s.printRequestWarningf(r, "stopped sending %q: the file changed while it was sent", location)
+		}
+		if readErr := sent.readErr.Load(); readErr != nil {
+			s.printRequestWarningf(r, "stopped sending %q: %s", location, *readErr)
 		}
 	}()
 
@@ -622,27 +644,33 @@ func (s *Server) hasETag(statusCode int, size int64) bool {
 	return !s.ETagDisabled && successful && size > 0 && size <= s.etagMaxSizeBytes
 }
 
-// fingerprint returns the ETag of f and the content it stands for, which leaves
-// out anything added to f since info. If f changed in the meantime, or can't be
-// read to its end, it returns f itself and no ETag.
+// fingerprint returns the ETag of f and a reader capped at info's size.
+// If f changed it returns f and no ETag; read or stat failures also return an error.
 //
 //nolint:ireturn // the content is the file or a check around it
-func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string) {
+func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string, error) {
 	buf := fileBuffers.Get().(*[smallFile]byte)
 	defer fileBuffers.Put(buf)
 
 	content := io.NewSectionReader(f, 0, info.Size())
 	hasher := sha1.New()
-	if n, err := io.CopyBuffer(hasher, content, buf[:]); err != nil || n != info.Size() {
-		return f, ""
+	n, err := io.CopyBuffer(hasher, content, buf[:])
+	if err != nil {
+		return f, "", fmt.Errorf("failed to read file: %w", err)
+	}
+	if n != info.Size() {
+		return f, "", nil
 	}
 
 	now, err := f.Stat()
-	if err != nil || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
-		return f, ""
+	if err != nil {
+		return f, "", fmt.Errorf("failed to stat file: %w", err)
+	}
+	if now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+		return f, "", nil
 	}
 
-	return &steadyContent{SectionReader: content, f: f, info: info}, middlewares.FormatEtag(hasher.Sum(nil))
+	return &steadyContent{SectionReader: content, f: f, info: info}, middlewares.FormatEtag(hasher.Sum(nil)), nil
 }
 
 // errFileChanged is the state of a file that no longer has the content it had.
@@ -691,12 +719,13 @@ func (c *steadyContent) check() error {
 	}
 }
 
-// watchedContent is the content of a file of that size while it is sent. It
-// notes when reading stops early because the file changed.
+// watchedContent records whether a file changed or hit a non-change read or
+// seek error while it was sent.
 type watchedContent struct {
 	io.ReadSeeker
 	size    int64
 	changed atomic.Bool // several ranges are read by a goroutine of their own
+	readErr atomic.Pointer[error]
 }
 
 // Read implements the io.Reader interface.
@@ -706,9 +735,13 @@ func (c *watchedContent) Read(p []byte) (int, error) {
 	case errors.Is(err, errFileChanged):
 		c.changed.Store(true)
 	case errors.Is(err, io.EOF):
-		if at, err := c.Seek(0, io.SeekCurrent); err == nil && at < c.size {
+		if at, seekErr := c.Seek(0, io.SeekCurrent); seekErr == nil && at < c.size {
 			c.changed.Store(true)
+		} else if seekErr != nil {
+			c.readErr.CompareAndSwap(nil, &seekErr)
 		}
+	case err != nil:
+		c.readErr.CompareAndSwap(nil, &err)
 	}
 	return n, err //nolint:wrapcheck // io.EOF goes on as it is
 }

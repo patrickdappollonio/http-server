@@ -14,6 +14,9 @@ import (
 // shutdownTimeout is how long a stop request waits for open connections.
 var shutdownTimeout = 5 * time.Minute
 
+// farewellTimeout caps waiting for the closing log line, matching errorPrintTimeout in main.go.
+var farewellTimeout = 5 * time.Second
+
 // requestTimeout is how long a visitor has to send a whole request, body included.
 var requestTimeout = 10 * time.Second
 
@@ -112,8 +115,11 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 
 		err := srv.Shutdown(nctx)
 		if err == nil {
+			timer := time.NewTimer(farewellTimeout)
+			defer timer.Stop()
 			select {
 			case <-farewellLogged:
+			case <-timer.C:
 			case <-nctx.Done():
 			}
 		}

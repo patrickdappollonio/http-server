@@ -74,10 +74,12 @@ type markdownVersion struct {
 
 // markdownPage is a file turned into a page once, for all who ask for it.
 type markdownPage struct {
+	id    uint64
 	draw  func() ([]byte, error)
 	size  int64 // 0 until it is drawn
 	users int   // requests that wait for it or send it
 	kept  bool  // whether it stays without users
+	timer *time.Timer
 }
 
 // drawnPages holds the pages in use and the latest ones.
@@ -85,26 +87,31 @@ var drawnPages = struct {
 	sync.Mutex
 	byVersion map[markdownVersion]*markdownPage
 	size      int64 // of all of them
+	nextID    uint64
 }{byVersion: map[markdownVersion]*markdownPage{}}
 
 // drop forgets the page unless a request uses it. Callers hold the lock.
 func (p *markdownPage) drop(version markdownVersion) {
-	if p.users == 0 {
+	if p.users == 0 && drawnPages.byVersion[version] == p {
+		if p.timer != nil {
+			p.timer.Stop()
+			p.timer = nil
+		}
 		drawnPages.size -= p.size
 		delete(drawnPages.byVersion, version)
 	}
 }
 
-// markdownPageOf returns source as a page, and a function to call once the page
-// is sent, which is never nil. It fails with mdrendering.ErrOverLimit for a file
-// that takes too much to render, and with errServerBusy if others leave no room.
+// markdownPageOf returns source as a page and a non-nil release function.
+// It fails with mdrendering.ErrOverLimit or errServerBusy.
 func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), error) {
 	version := markdownVersion{settings, sha256.Sum256(source)}
 
 	drawnPages.Lock()
 	page := drawnPages.byVersion[version]
 	if page == nil {
-		page = &markdownPage{}
+		drawnPages.nextID++
+		page = &markdownPage{id: drawnPages.nextID}
 		page.draw = sync.OnceValues(func() ([]byte, error) {
 			content, err := settings.drawInTurn(source)
 			return content, page.keep(version, int64(len(content)), err)
@@ -122,25 +129,33 @@ func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), e
 			page.drop(version)
 		}
 	}
+	returned := false
+	defer func() {
+		if !returned {
+			release()
+		}
+	}()
 
 	content, err := page.draw()
 	if err != nil {
-		release()
 		return nil, func() {}, err
 	}
+	returned = true
 	return content, release, nil
 }
 
-// keep counts a page of that size, just drawn unless err says why not, and
-// keeps the outcome for a while. It returns err, or errServerBusy if visitors
-// already hold too much.
+// keep records a rendered page or error in the cache for a while.
+// It returns err, or errServerBusy when visitors already hold too much.
 func (p *markdownPage) keep(version markdownVersion, size int64, err error) error {
-	if errors.Is(err, errServerBusy) {
-		return err // the next visitor can get the page
-	}
-
 	drawnPages.Lock()
 	defer drawnPages.Unlock()
+
+	if errors.Is(err, errServerBusy) {
+		if drawnPages.byVersion[version] == p {
+			delete(drawnPages.byVersion, version)
+		}
+		return err
+	}
 
 	full := func() bool { return (drawnPages.size+size)/maxHeldInFiles > version.maxBytes }
 	if full() {
@@ -149,6 +164,9 @@ func (p *markdownPage) keep(version markdownVersion, size int64, err error) erro
 		}
 	}
 	if size > ordinaryPage && full() {
+		if drawnPages.byVersion[version] == p {
+			delete(drawnPages.byVersion, version)
+		}
 		return errServerBusy
 	}
 
@@ -159,11 +177,13 @@ func (p *markdownPage) keep(version markdownVersion, size int64, err error) erro
 	if errors.Is(err, mdrendering.ErrOverTime) {
 		life = lateLife // the computer can be less busy by then
 	}
-	// The timer refers to no page, as it would keep a dropped one in memory
-	time.AfterFunc(life, func() {
+	// The timer captures no page pointer, so it cannot keep a dropped page in memory.
+	id := p.id
+	p.timer = time.AfterFunc(life, func() {
 		drawnPages.Lock()
 		defer drawnPages.Unlock()
-		if page := drawnPages.byVersion[version]; page != nil {
+		if page := drawnPages.byVersion[version]; page != nil && page.id == id {
+			page.timer = nil
 			page.kept = false
 			page.drop(version)
 		}
@@ -214,11 +234,11 @@ func (m markdownSettings) drawInTurn(source []byte) ([]byte, error) {
 	return bytes.Clone(page), err // without the room it had to grow
 }
 
-// renderMarkdownFile returns an open markdown file as a page, like markdownPageOf.
-func (s *Server) renderMarkdownFile(f *os.File) ([]byte, func(), error) {
+// renderMarkdownFile returns an open markdown file as a page, naming the served path in errors.
+func (s *Server) renderMarkdownFile(f *os.File, location string) ([]byte, func(), error) {
 	source, err := io.ReadAll(io.LimitReader(f, mdrendering.LimitsFor(s.markdownMaxBytes).Size+1))
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("unable to read markdown file %q: %w", f.Name(), err)
+		return nil, func() {}, fmt.Errorf("unable to read markdown file %q: %w", location, err)
 	}
 
 	page, release, err := markdownPageOf(source, markdownSettings{
@@ -227,7 +247,7 @@ func (s *Server) renderMarkdownFile(f *os.File) ([]byte, func(), error) {
 		mermaidURL: s.assetpath("mermaid-11.17.2.min.js"),
 	})
 	if err != nil {
-		err = fmt.Errorf("unable to render markdown file %q: %w", f.Name(), err)
+		err = fmt.Errorf("unable to render markdown file %q: %w", location, err)
 	}
 
 	return page, release, err
@@ -262,14 +282,14 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 		return nil, func() {}, nil
 	}
 
-	// Open the found file and render it
-	f, err := s.openPublic(filepath.Join(pathLocation, foundFilename))
+	location := filepath.Join(pathLocation, foundFilename)
+	f, err := s.openPublic(location)
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("unable to open markdown file %q: %w", foundFilename, err)
+		return nil, func() {}, fmt.Errorf("unable to open markdown file %q: %w", location, err)
 	}
 	defer f.Close()
 
-	return s.renderMarkdownFile(f)
+	return s.renderMarkdownFile(f, location)
 }
 
 var bannerLineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
