@@ -306,26 +306,30 @@ func metLink(folder *os.Root, err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || leavesRoot(folder, err)
 }
 
-var (
-	rootEscapeOnce sync.Once
-	errRootEscape  error
-)
+var rootEscapeErr atomic.Pointer[error]
 
 // leavesRoot returns true if err is what root answers for a path leading out
-// of it. The os package keeps that error to itself, so root is asked once.
+// of it. The os package keeps that error to itself, so root is probed once.
 func leavesRoot(root *os.Root, err error) bool {
 	if err == nil {
 		return false
 	}
 
-	rootEscapeOnce.Do(func() {
+	cached := rootEscapeErr.Load()
+	if cached == nil {
+		if root == nil {
+			return false
+		}
 		var refusal *fs.PathError
 		_, absolute := root.Lstat(string(filepath.Separator))
-		if errors.As(absolute, &refusal) {
-			errRootEscape = refusal.Err
+		if !errors.As(absolute, &refusal) || errors.Is(refusal.Err, fs.ErrClosed) {
+			return false
 		}
-	})
-	return errRootEscape != nil && errors.Is(err, errRootEscape)
+		sentinel := refusal.Err
+		rootEscapeErr.CompareAndSwap(nil, &sentinel)
+		cached = rootEscapeErr.Load()
+	}
+	return cached != nil && errors.Is(err, *cached)
 }
 
 // statPublic describes the file or folder that name leads to.
