@@ -1901,27 +1901,161 @@ func TestListingSkipsVanishedEntries(t *testing.T) {
 	}
 }
 
-func TestLeavesRootCachesEscapeError(t *testing.T) {
-	root, err := os.OpenRoot(t.TempDir())
+func TestLeavesRootHandlesNilAndClosedRoot(t *testing.T) {
+	served := newSite(t, map[string]string{"page.txt": "page"})
+	link(t, "../outside.txt", served, "escape.txt")
+
+	openRoot, err := os.OpenRoot(served)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
+	defer openRoot.Close()
 
-	_, escapeErr := root.Lstat(string(filepath.Separator))
+	_, escapeErr := openRoot.Open("escape.txt")
 	if escapeErr == nil {
-		t.Fatal("root.Lstat(separator) succeeded, want escape error")
+		t.Fatal("openRoot.Open(escape.txt) succeeded, want escape error")
 	}
 
-	if !leavesRoot(root, escapeErr) {
-		t.Fatalf("leavesRoot(root, %v) = false, want true", escapeErr)
+	closedRoot, err := os.OpenRoot(served)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !leavesRoot(nil, escapeErr) {
-		t.Errorf("leavesRoot(nil, %v) = false, want true using cached sentinel", escapeErr)
+	if err := closedRoot.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if leavesRoot(nil, fs.ErrNotExist) {
-		t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
+
+	resetCache := func(t *testing.T) {
+		t.Helper()
+		prev := rootEscapeErr.Swap(nil)
+		t.Cleanup(func() { rootEscapeErr.Store(prev) })
 	}
+	resetCache(t)
+
+	t.Run("nil root does not panic or poison cache", func(t *testing.T) {
+		resetCache(t)
+		if leavesRoot(nil, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
+		}
+	})
+
+	t.Run("closed root does not poison cache", func(t *testing.T) {
+		resetCache(t)
+		if leavesRoot(closedRoot, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(closedRoot, ErrNotExist) = true, want false")
+		}
+		if !leavesRoot(openRoot, escapeErr) {
+			t.Errorf("leavesRoot(openRoot, %v) = false, want true", escapeErr)
+		}
+		if leavesRoot(openRoot, fs.ErrClosed) {
+			t.Errorf("leavesRoot(openRoot, ErrClosed) = true, want false")
+		}
+	})
+
+	t.Run("cached sentinel handles nil root without probing", func(t *testing.T) {
+		resetCache(t)
+		if !leavesRoot(openRoot, escapeErr) {
+			t.Fatalf("leavesRoot(openRoot, %v) = false, want true", escapeErr)
+		}
+		if !leavesRoot(nil, escapeErr) {
+			t.Errorf("leavesRoot(nil, %v) = false, want true", escapeErr)
+		}
+		if leavesRoot(nil, fs.ErrNotExist) {
+			t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
+		}
+	})
+}
+
+func TestUseInRootAndOpenFolderRejectEscapingSymlinks(t *testing.T) {
+	t.Parallel()
+
+	served := newSite(t, map[string]string{
+		"page.txt":      "page",
+		"sub/inner.txt": "inner",
+	})
+	parent := filepath.Dir(served)
+	writeFiles(t, parent, map[string]string{"private/note.txt": outsideContent})
+	link(t, "../outside.txt", served, "escape.txt")
+	link(t, "../../outside.txt", served, "sub/escape.txt")
+	link(t, "../private", served, "escape-dir")
+	link(t, "sub", served, "inside-dir")
+
+	t.Run("useInRoot", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name     string
+			inside   string
+			wantBody string
+			wantErr  error
+		}{
+			{name: "top-level escaping symlink returns errOutside", inside: "escape.txt", wantErr: errOutside},
+			{name: "nested escaping symlink returns errReplaced", inside: filepath.Join("sub", "escape.txt"), wantErr: errReplaced},
+			{name: "escaping intermediate folder returns errReplaced", inside: filepath.Join("escape-dir", "note.txt"), wantErr: errReplaced},
+			{name: "regular file inside subfolder succeeds", inside: filepath.Join("sub", "inner.txt"), wantBody: "inner"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				root, err := os.OpenRoot(served)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := useInRoot(root, tt.inside, func(folder *os.Root, base string) (string, error) {
+					f, openErr := folder.Open(base)
+					if openErr != nil {
+						return "", openErr
+					}
+					defer f.Close()
+					data, readErr := io.ReadAll(f)
+					return string(data), readErr
+				})
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("useInRoot(%q) error = %v, want %v", tt.inside, err, tt.wantErr)
+				}
+				if tt.wantErr == nil && got != tt.wantBody {
+					t.Errorf("useInRoot(%q) = %q, want %q", tt.inside, got, tt.wantBody)
+				}
+			})
+		}
+	})
+
+	t.Run("openFolder", func(t *testing.T) {
+		t.Parallel()
+
+		root, err := os.OpenRoot(served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { root.Close() })
+
+		tests := []struct {
+			name    string
+			dir     string
+			wantErr error
+		}{
+			{name: "escaping folder symlink returns errReplaced", dir: "escape-dir", wantErr: errReplaced},
+			{name: "in-root folder symlink returns errReplaced", dir: "inside-dir", wantErr: errReplaced},
+			{name: "real subfolder opens", dir: "sub"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				opened, err := openFolder(root, tt.dir)
+				if opened != nil {
+					defer opened.Close()
+				}
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("openFolder(%q) error = %v, want %v", tt.dir, err, tt.wantErr)
+				}
+				if tt.wantErr == nil && opened == nil {
+					t.Errorf("openFolder(%q) = nil, want non-nil *os.Root", tt.dir)
+				}
+			})
+		}
+	})
 }
 
 func TestStatPublicWithUsesProvidedPrivateFiles(t *testing.T) {
@@ -1983,4 +2117,283 @@ func TestListingSymlinksSkipsPrivateAndOutsideTargets(t *testing.T) {
 
 	addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server", SettingsFile: filepath.Join(served, "config", "app.yaml")})
 	wantBody(t, addr, "/links/?output=plain-list", "public-one.txt\npublic-two.txt\n")
+}
+
+func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
+	t.Cleanup(keptLinks.Clear)
+
+	newTestPinnedLink := func(t *testing.T, through string) *pinnedLink {
+		t.Helper()
+		f, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := &pinnedLink{folder: f, through: through}
+		pin.refs.Store(1)
+		t.Cleanup(pin.release)
+		return pin
+	}
+
+	t.Run("evalSettingWith with borrowed pins does not read or overwrite keptLinks", func(t *testing.T) {
+		target := t.TempDir()
+		keptPin := newTestPinnedLink(t, "/kept")
+		keptLinks.slot(target).replace(nil, map[string]*pinnedLink{target: keptPin})
+
+		_, _, _, release, err := evalSettingWith(nil, target, nil, pinOptions{
+			pinLocal: true,
+			persist:  true,
+			borrowed: map[string]*pinnedLink{},
+		})
+		if err != nil {
+			t.Fatalf("evalSettingWith(%q) error = %v, want nil", target, err)
+		}
+		defer release()
+
+		snap := keptLinks.borrow(target)
+		if snap == nil {
+			t.Fatalf("keptLinks.borrow(%q) = nil, want existing pin preserved", target)
+		}
+		defer snap.release()
+		if snap.links[target] != keptPin {
+			t.Errorf("keptLinks[%q] = %v, want %v", target, snap.links[target], keptPin)
+		}
+	})
+
+	t.Run("pinLookup finish with borrowed pins does not write to keptLinks", func(t *testing.T) {
+		key := filepath.Join(t.TempDir(), "setting")
+		borrowedPin := newTestPinnedLink(t, "/borrowed")
+		ownedPin := newTestPinnedLink(t, "/owned")
+
+		lookup := &pinLookup{
+			key:      key,
+			pinLocal: true,
+			persist:  true,
+			borrowed: map[string]*pinnedLink{"/b": borrowedPin},
+		}
+		lookup.record("/b", borrowedPin)
+		lookup.addOwned("/o", ownedPin.retain())
+		defer lookup.release()
+
+		lookup.finish(nil)
+
+		if snap := keptLinks.borrow(key); snap != nil {
+			snap.release()
+			t.Errorf("keptLinks.borrow(%q) = non-nil after finish with borrowed pins, want nil", key)
+		}
+	})
+}
+
+type stubFileInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+func (s stubFileInfo) Name() string       { return s.name }
+func (s stubFileInfo) Size() int64        { return 0 }
+func (s stubFileInfo) Mode() fs.FileMode  { return s.mode }
+func (s stubFileInfo) ModTime() time.Time { return time.Time{} }
+func (s stubFileInfo) IsDir() bool        { return s.mode.IsDir() }
+func (s stubFileInfo) Sys() any           { return nil }
+
+type mockDirHandle struct {
+	lstatFn    func(name string) (os.FileInfo, error)
+	openFileFn func(name string, flag int, perm os.FileMode) (*os.File, error)
+}
+
+func (m *mockDirHandle) Lstat(name string) (os.FileInfo, error) {
+	if m.lstatFn == nil {
+		return nil, errors.New("mockDirHandle.Lstat: lstatFn not implemented")
+	}
+	return m.lstatFn(name)
+}
+
+func (m *mockDirHandle) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if m.openFileFn == nil {
+		return nil, errors.New("mockDirHandle.OpenFile: openFileFn not implemented")
+	}
+	return m.openFileFn(name, flag, perm)
+}
+
+type mockReadlinkDirHandle struct {
+	mockDirHandle
+	readlinkFn func(name string) (string, error)
+}
+
+func (m *mockReadlinkDirHandle) Readlink(name string) (string, error) {
+	if m.readlinkFn == nil {
+		return "", errors.New("mockReadlinkDirHandle.Readlink: readlinkFn not implemented")
+	}
+	return m.readlinkFn(name)
+}
+
+func TestLstatNoJunction(t *testing.T) {
+	t.Parallel()
+
+	notALinkErr := errors.New("not a reparse link")
+
+	t.Run("lstatNoJunction", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name        string
+			info        os.FileInfo
+			lstatErr    error
+			nilReadlink bool
+			readlinkErr error
+			wantErr     error
+		}{
+			{
+				name:    "rejects irregular directory junction when readlink succeeds",
+				info:    stubFileInfo{name: "junction", mode: fs.ModeIrregular},
+				wantErr: errReplaced,
+			},
+			{
+				name:        "preserves irregular cloud file when readlink fails",
+				info:        stubFileInfo{name: "cloud.txt", mode: fs.ModeIrregular},
+				readlinkErr: notALinkErr,
+			},
+			{
+				name:        "preserves irregular file when readlink is nil",
+				info:        stubFileInfo{name: "cloud.txt", mode: fs.ModeIrregular},
+				nilReadlink: true,
+			},
+			{
+				name: "returns regular file without calling readlink",
+				info: stubFileInfo{name: "page.txt", mode: 0o644},
+			},
+			{
+				name:     "propagates lstat error without calling readlink",
+				lstatErr: fs.ErrNotExist,
+				wantErr:  fs.ErrNotExist,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				var readlink func(string) (string, error)
+				if !tt.nilReadlink {
+					readlink = func(name string) (string, error) {
+						if tt.lstatErr != nil || (tt.info != nil && tt.info.Mode()&fs.ModeIrregular == 0) {
+							t.Errorf("readlink(%q) called unexpectedly", name)
+						}
+						if tt.readlinkErr != nil {
+							return "", tt.readlinkErr
+						}
+						return "target", nil
+					}
+				}
+
+				got, err := lstatNoJunction(func(string) (os.FileInfo, error) {
+					return tt.info, tt.lstatErr
+				}, readlink, "entry")
+
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("lstatNoJunction() error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.wantErr == nil && got != tt.info {
+					t.Errorf("lstatNoJunction() info = %v, want %v", got, tt.info)
+				}
+				if tt.wantErr != nil && got != nil {
+					t.Errorf("lstatNoJunction() info = %v, want nil on error", got)
+				}
+			})
+		}
+	})
+
+	t.Run("lstatDirHandle", func(t *testing.T) {
+		t.Parallel()
+
+		irregular := stubFileInfo{name: "entry", mode: fs.ModeIrregular}
+
+		t.Run("dirHandle with Readlink rejects junction", func(t *testing.T) {
+			t.Parallel()
+			h := &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+				},
+				readlinkFn: func(string) (string, error) { return "target", nil },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if !errors.Is(err, errReplaced) {
+				t.Errorf("lstatDirHandle() error = %v, want %v", err, errReplaced)
+			}
+			if got != nil {
+				t.Errorf("lstatDirHandle() info = %v, want nil", got)
+			}
+		})
+
+		t.Run("dirHandle with Readlink preserves cloud file", func(t *testing.T) {
+			t.Parallel()
+			h := &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+				},
+				readlinkFn: func(string) (string, error) { return "", notALinkErr },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if err != nil {
+				t.Fatalf("lstatDirHandle() error = %v, want nil", err)
+			}
+			if got != irregular {
+				t.Errorf("lstatDirHandle() info = %v, want %v", got, irregular)
+			}
+		})
+
+		t.Run("dirHandle without Readlink preserves irregular file", func(t *testing.T) {
+			t.Parallel()
+			h := &mockDirHandle{
+				lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if err != nil {
+				t.Fatalf("lstatDirHandle() error = %v, want nil", err)
+			}
+			if got != irregular {
+				t.Errorf("lstatDirHandle() info = %v, want %v", got, irregular)
+			}
+		})
+	})
+
+	t.Run("dirHandle callers reject irregular junctions before opening", func(t *testing.T) {
+		t.Parallel()
+
+		newJunctionHandle := func() *mockReadlinkDirHandle {
+			return &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) {
+						return stubFileInfo{name: "junction", mode: fs.ModeIrregular}, nil
+					},
+				},
+				readlinkFn: func(string) (string, error) { return "target", nil },
+			}
+		}
+
+		s := &Server{}
+		if f, err := s.openFileAt(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("openFileAt(junction) error = %v, want %v", err, errReplaced)
+		}
+
+		if res, err := readLoadedRegularFile(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) {
+			if res.loaded != nil && res.loaded.file != nil {
+				res.loaded.file.Close()
+			}
+			t.Errorf("readLoadedRegularFile(junction) error = %v, want %v", err, errReplaced)
+		}
+
+		if info, err := statPrivateFileAt(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) || info != nil {
+			t.Errorf("statPrivateFileAt(junction) = (%v, %v), want (nil, %v)", info, err, errReplaced)
+		}
+
+		if loaded, err := openPrivateFileAt(newJunctionHandle(), "junction", func(os.FileInfo) bool { return false }); !errors.Is(err, errReplaced) || loaded != nil {
+			if loaded != nil && loaded.file != nil {
+				loaded.file.Close()
+			}
+			t.Errorf("openPrivateFileAt(junction) = (%v, %v), want (nil, %v)", loaded, err, errReplaced)
+		}
+	})
 }

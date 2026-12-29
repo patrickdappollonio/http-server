@@ -223,6 +223,9 @@ func useInside[T any](served, inside string, fn func(folder *os.Root, base strin
 	return useInRoot(folder, inside, fn)
 }
 
+// useInRoot walks inside within folder and closes it on return, giving fn an
+// *os.Root for OS-level root confinement rather than a dirHandle.
+//
 //nolint:ireturn // returns whatever type the caller's function makes
 func useInRoot[T any](folder *os.Root, inside string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
 	var zero T
@@ -306,26 +309,30 @@ func metLink(folder *os.Root, err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || leavesRoot(folder, err)
 }
 
-var (
-	rootEscapeOnce sync.Once
-	errRootEscape  error
-)
+var rootEscapeErr atomic.Pointer[error]
 
 // leavesRoot returns true if err is what root answers for a path leading out
-// of it. The os package keeps that error to itself, so root is asked once.
+// of it. The os package keeps that error to itself, so root is probed once.
 func leavesRoot(root *os.Root, err error) bool {
 	if err == nil {
 		return false
 	}
 
-	rootEscapeOnce.Do(func() {
+	cached := rootEscapeErr.Load()
+	if cached == nil {
+		if root == nil {
+			return false
+		}
 		var refusal *fs.PathError
 		_, absolute := root.Lstat(string(filepath.Separator))
-		if errors.As(absolute, &refusal) {
-			errRootEscape = refusal.Err
+		if !errors.As(absolute, &refusal) || errors.Is(refusal.Err, fs.ErrClosed) {
+			return false
 		}
-	})
-	return errRootEscape != nil && errors.Is(err, errRootEscape)
+		sentinel := refusal.Err
+		rootEscapeErr.CompareAndSwap(nil, &sentinel)
+		cached = rootEscapeErr.Load()
+	}
+	return cached != nil && errors.Is(err, *cached)
 }
 
 // statPublic describes the file or folder that name leads to.
@@ -333,7 +340,7 @@ func leavesRoot(root *os.Root, err error) bool {
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
-		return s.checkPublic(folder.Lstat(base))
+		return s.checkPublic(lstatNoJunction(folder.Lstat, folder.Readlink, base))
 	})
 }
 
@@ -342,7 +349,7 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublicWith(name string, privateFiles []os.FileInfo) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
-		info, err := folder.Lstat(base)
+		info, err := lstatNoJunction(folder.Lstat, folder.Readlink, base)
 		return checkPublicWith(info, err, privateFiles)
 	})
 }
@@ -382,17 +389,38 @@ func boundaryTarget(boundary, location string) (fileTarget, error) {
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
+func lstatNoJunction(lstat func(string) (os.FileInfo, error), readlink func(string) (string, error), name string) (os.FileInfo, error) {
+	info, err := lstat(name)
+	if err == nil && info.Mode()&fs.ModeIrregular != 0 && readlink != nil {
+		// Windows reports directory junctions as irregular; cloud files fail Readlink.
+		if _, linkErr := readlink(name); linkErr == nil {
+			return nil, errReplaced
+		}
+	}
+	return info, err
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
+func lstatDirHandle(folder dirHandle, base string) (os.FileInfo, error) {
+	var readlink func(string) (string, error)
+	if reader, ok := folder.(interface {
+		Readlink(name string) (string, error)
+	}); ok {
+		readlink = reader.Readlink
+	}
+	return lstatNoJunction(folder.Lstat, readlink, base)
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
 func lstatIn(boundary, location string) (os.FileInfo, error) {
 	if boundary == "" {
-		return os.Lstat(location) //nolint:wrapcheck // the error already names the path
+		return lstatNoJunction(os.Lstat, os.Readlink, location)
 	}
 	target, err := boundaryTarget(boundary, location)
 	if err != nil {
 		return nil, err
 	}
-	return useInBoundary(target.dir, target.rel, func(folder dirHandle, base string) (os.FileInfo, error) {
-		return folder.Lstat(base)
-	})
+	return useInBoundary(target.dir, target.rel, lstatDirHandle)
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
@@ -413,21 +441,16 @@ func statIn(boundary, location string) (os.FileInfo, error) {
 // openFileIn opens the file called base in folder, unless it is a link.
 func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
 	return s.openChecked(func(name string) (os.FileInfo, error) {
-		info, err := folder.Lstat(name)
-		if err == nil && runtime.GOOS == "windows" && info.Mode()&fs.ModeIrregular != 0 {
-			// Windows reports directory junctions as irregular; cloud files fail Readlink.
-			if _, linkErr := folder.Readlink(name); linkErr == nil {
-				return nil, errReplaced
-			}
-		}
-		return info, err //nolint:wrapcheck // the error already names the path
+		return lstatNoJunction(folder.Lstat, folder.Readlink, name)
 	}, func(name string) (*os.File, error) {
 		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	}, base)
 }
 
 func (s *Server) openFileAt(folder dirHandle, base string) (*os.File, error) {
-	return s.openChecked(folder.Lstat, func(name string) (*os.File, error) {
+	return s.openChecked(func(name string) (os.FileInfo, error) {
+		return lstatDirHandle(folder, name)
+	}, func(name string) (*os.File, error) {
 		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	}, base)
 }
@@ -572,7 +595,10 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 		defer releaseRoot()
 
 		pageLinks := linkTargets{}
-		location, boundary, _, releasePage, err := evalSettingWith(pageLinks, page, servedLinks, pinOptions{pinLocal: true, borrowed: rootPins, skipKept: true})
+		if rootPins == nil {
+			rootPins = noBorrowedPins
+		}
+		location, boundary, _, releasePage, err := evalSettingWith(pageLinks, page, servedLinks, pinOptions{pinLocal: true, borrowed: rootPins})
 		if err != nil {
 			releasePage()
 			return nil, err
@@ -586,50 +612,9 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			return nil, withPath(err, location)
 		}
 
-		folder, err := statIn(rootBoundary, root)
+		f, err := s.openCustomNotFound(root, rootBoundary, location, boundary, pageLinks)
 		if err != nil {
-			return nil, withPath(err, root)
-		}
-
-		at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
-		inside := filepath.Join(at, filepath.Base(location))
-		if !isInside || s.hasFiltered(inside) {
-			for link, entry := range pageLinks {
-				if entry.target == "" {
-					continue
-				}
-				if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
-					if isInside {
-						return nil, errPrivate
-					}
-					return nil, errOutside
-				}
-			}
-		}
-
-		var f *os.File
-		switch {
-		case isInside && rootBoundary != "":
-			target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
-			if targetErr != nil {
-				return nil, targetErr
-			}
-			f, err = useTarget(target, s.openFileAt)
-		case boundary != "":
-			target, targetErr := boundaryTarget(boundary, location)
-			if targetErr != nil {
-				return nil, targetErr
-			}
-			f, err = useTarget(target, s.openFileAt)
-		case isInside:
-			f, err = useInside(root, inside, s.openFileIn)
-		default:
-			f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
-				return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
-			}, location)
-		}
-		if err != nil {
-			return nil, withPath(err, location)
+			return nil, err
 		}
 		defer f.Close()
 
@@ -655,6 +640,57 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			etag:        etag,
 		}, nil
 	})
+}
+
+func (s *Server) openCustomNotFound(root, rootBoundary, location, boundary string, pageLinks linkTargets) (*os.File, error) {
+	folder, err := statIn(rootBoundary, root)
+	if err != nil {
+		return nil, withPath(err, root)
+	}
+
+	at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
+	inside := filepath.Join(at, filepath.Base(location))
+	if !isInside || s.hasFiltered(inside) {
+		for link, entry := range pageLinks {
+			if entry.target == "" {
+				continue
+			}
+			if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
+				if isInside {
+					return nil, errPrivate
+				}
+				return nil, errOutside
+			}
+		}
+	}
+
+	var f *os.File
+	switch {
+	case isInside && rootBoundary != "":
+		target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		f, err = useTarget(target, s.openFileAt)
+	case boundary != "":
+		target, targetErr := boundaryTarget(boundary, location)
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		f, err = useTarget(target, s.openFileAt)
+	case isInside:
+		f, err = useInside(root, inside, s.openFileIn)
+	default:
+		f, err = s.openChecked(func(name string) (os.FileInfo, error) {
+			return lstatNoJunction(os.Lstat, os.Readlink, name)
+		}, func(name string) (*os.File, error) {
+			return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
+		}, location)
+	}
+	if err != nil {
+		return nil, withPath(err, location)
+	}
+	return f, nil
 }
 
 // pathInFolder returns the relative path of folder inside root (or false if not inside),
@@ -805,6 +841,18 @@ func resolveRulesFile(servedPath string) (fileTarget, func(), error) {
 }
 
 //nolint:ireturn // os.FileInfo is what stat calls return
+func statPrivateFileAt(folder dirHandle, name string) (os.FileInfo, error) {
+	info, err := lstatDirHandle(folder, name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, errReplaced
+	}
+	return info, nil
+}
+
+//nolint:ireturn // os.FileInfo is what stat calls return
 func statPrivatePath(target privatePath) (os.FileInfo, error) {
 	if !target.rulesDir {
 		return os.Stat(target.location) //nolint:wrapcheck // caller ignores errors
@@ -815,17 +863,40 @@ func statPrivatePath(target privatePath) (os.FileInfo, error) {
 			return nil, err
 		}
 		defer release()
-		return useTarget(resolved, func(folder dirHandle, name string) (os.FileInfo, error) {
-			info, err := folder.Lstat(name)
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return nil, errReplaced
-			}
-			return info, nil
-		})
+		return useTarget(resolved, statPrivateFileAt)
 	})
+}
+
+func openPrivateFileAt(folder dirHandle, name string, hasFile func(os.FileInfo) bool) (*LoadedFile, error) {
+	found, err := lstatDirHandle(folder, name)
+	if err != nil {
+		return nil, err
+	}
+	if found.Mode()&fs.ModeSymlink != 0 {
+		return nil, errReplaced
+	}
+	if !IsContentFile(found) {
+		return nil, errIrregular
+	}
+	if hasFile(found) {
+		return nil, nil //nolint:nilnil // file is already in seen
+	}
+	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
+	if err != nil {
+		return nil, err //nolint:wrapcheck // caller ignores errors
+	}
+	opened, err := f.Stat()
+	if err == nil && !IsContentFile(opened) {
+		err = errIrregular
+	}
+	if err == nil && !os.SameFile(found, opened) {
+		err = errReplaced
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return newLoadedFile(f)
 }
 
 func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error) {
@@ -853,35 +924,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 		defer release()
 
 		return useTarget(resolved, func(folder dirHandle, name string) (*LoadedFile, error) {
-			found, err := folder.Lstat(name)
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			if found.Mode()&fs.ModeSymlink != 0 {
-				return nil, errReplaced
-			}
-			if !IsContentFile(found) {
-				return nil, errIrregular
-			}
-			if hasFile(found) {
-				return nil, nil
-			}
-			f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
-			if err != nil {
-				return nil, err //nolint:wrapcheck // caller ignores errors
-			}
-			opened, err := f.Stat()
-			if err == nil && !IsContentFile(opened) {
-				err = errIrregular
-			}
-			if err == nil && !os.SameFile(found, opened) {
-				err = errReplaced
-			}
-			if err != nil {
-				f.Close()
-				return nil, err
-			}
-			return newLoadedFile(f)
+			return openPrivateFileAt(folder, name, hasFile)
 		})
 	})
 }
@@ -1173,11 +1216,12 @@ func (p *procPins) Clear() {
 	})
 }
 
+var noBorrowedPins = map[string]*pinnedLink{}
+
 type pinOptions struct {
 	pinLocal bool
 	persist  bool
 	borrowed map[string]*pinnedLink
-	skipKept bool
 }
 
 type pinLookup struct {
@@ -1246,7 +1290,7 @@ func (l *pinLookup) usedPins() map[string]*pinnedLink {
 }
 
 func (l *pinLookup) finish(err error) {
-	if err != nil || !l.persist {
+	if err != nil || !l.persist || l.borrowed != nil {
 		return
 	}
 	if l.snap == nil && len(l.owned) == 0 {
@@ -1376,13 +1420,16 @@ func evalSetting(location string, pinNew bool) (string, string, func(), error) {
 
 func evalSettingWith(links linkTargets, location string, shared linkTargets, opts pinOptions) (string, string, map[string]*pinnedLink, func(), error) {
 	var snap *procSnapshot
-	if !opts.skipKept {
+	persist := opts.persist
+	if opts.borrowed != nil {
+		persist = false
+	} else {
 		snap = keptLinks.borrow(location)
 	}
 	lookup := &pinLookup{
 		key:      location,
 		pinLocal: opts.pinLocal,
-		persist:  opts.persist,
+		persist:  persist,
 		snap:     snap,
 		borrowed: opts.borrowed,
 	}
