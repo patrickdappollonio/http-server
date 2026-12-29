@@ -30,9 +30,11 @@ func TestLogRequestLine(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		target string
-		want   string
+		name     string
+		target   string
+		handle   func(http.ResponseWriter)
+		want     string
+		wantCode int
 	}{
 		{name: "ordinary request", target: "/docs/a.txt?x=1", want: `GET "/docs/a.txt?x=1" -- 200`},
 		{name: "token value hidden", target: "/a?token=secret&x=1", want: `GET "/a?token=REDACTED&x=1" -- 200`},
@@ -74,6 +76,36 @@ func TestLogRequestLine(t *testing.T) {
 		{name: "token in the path hidden with the spaces its first part starts with", target: inPath(`  {"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden with the tab and line breaks its first part starts with", target: inPath("\t\r\n" + `{"alg":"HS256"}`), want: hiddenInPath},
 		{name: "token in the path hidden without the letters before the space its first part starts with", target: inPath(`ab {"alg":"HS256"}`), want: `GET "/a?token=YWIgREDACTED" -- 200`},
+		{
+			name:   "first status code kept after second WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 201`,
+			wantCode: http.StatusCreated,
+		},
+		{
+			name:   "implicit 200 kept after Write and later WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				_, _ = w.Write([]byte("ok"))
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 200`,
+			wantCode: http.StatusOK,
+		},
+		{
+			name:   "explicit status code kept after Write",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("ok"))
+			},
+			want:     `GET "/a" -- 201`,
+			wantCode: http.StatusCreated,
+		},
 	}
 
 	for _, tt := range tests {
@@ -81,12 +113,20 @@ func TestLogRequestLine(t *testing.T) {
 			var out bytes.Buffer
 
 			handler := LogRequest(&out, `{http_method} "{url}" -- {status_code}`, "token")(
-				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}),
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tt.handle != nil {
+						tt.handle(w)
+					}
+				}),
 			)
-			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, tt.target, nil))
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, tt.target, nil))
 
 			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.want {
 				t.Errorf("request line = %q, want %q", got, tt.want)
+			}
+			if tt.wantCode != 0 && rr.Code != tt.wantCode {
+				t.Errorf("response status = %d, want %d", rr.Code, tt.wantCode)
 			}
 		})
 	}
