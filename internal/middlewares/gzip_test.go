@@ -1,0 +1,88 @@
+package middlewares
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+)
+
+func TestGzipContentTypeFilter(t *testing.T) {
+	payload := bytes.Repeat([]byte("compressible-payload-"), 200)
+
+	tests := []struct {
+		name         string
+		contentType  string
+		wantCompress bool
+	}{
+		{name: "png", contentType: "image/png", wantCompress: false},
+		{name: "png uppercase with params", contentType: "IMAGE/PNG; charset=utf-8", wantCompress: false},
+		{name: "gif", contentType: "image/gif", wantCompress: false},
+		{name: "webp", contentType: "image/webp", wantCompress: false},
+		{name: "avif", contentType: "image/avif", wantCompress: false},
+		{name: "heic", contentType: "image/heic", wantCompress: false},
+		{name: "heif", contentType: "image/heif", wantCompress: false},
+		{name: "apng", contentType: "image/apng", wantCompress: false},
+		{name: "jpeg", contentType: "image/jpeg", wantCompress: false},
+		{name: "woff2", contentType: "font/woff2", wantCompress: false},
+		{name: "woff", contentType: "font/woff", wantCompress: false},
+		{name: "video", contentType: "video/mp4", wantCompress: false},
+		{name: "audio", contentType: "audio/mpeg", wantCompress: false},
+		{name: "zip", contentType: "application/zip", wantCompress: false},
+		{name: "svg", contentType: "image/svg+xml", wantCompress: true},
+		{name: "svg with charset", contentType: "image/svg+xml; charset=utf-8", wantCompress: true},
+		{name: "plain text", contentType: "text/plain; charset=utf-8", wantCompress: true},
+		{name: "html", contentType: "text/html; charset=utf-8", wantCompress: true},
+		{name: "json", contentType: "application/json; charset=utf-8", wantCompress: true},
+		{name: "xml", contentType: "application/xml; charset=utf-8", wantCompress: true},
+		{name: "javascript", contentType: "text/javascript; charset=utf-8", wantCompress: true},
+	}
+
+	for _, tt := range tests {
+		for _, coding := range []string{"gzip", "zstd"} {
+			t.Run(tt.name+" "+coding, func(t *testing.T) {
+				handler := Gzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", tt.contentType)
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+					w.Header().Set("ETag", `"v1"`)
+					w.WriteHeader(http.StatusOK)
+					if r.Method != http.MethodHead {
+						_, _ = w.Write(payload)
+					}
+				}))
+
+				wantEncoding := ""
+				wantETag := `"v1"`
+				if tt.wantCompress {
+					wantEncoding = coding
+					wantETag = `"v1-` + coding + `"`
+				}
+
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					req := httptest.NewRequestWithContext(t.Context(), method, "/asset", nil)
+					req.Header.Set("Accept-Encoding", coding)
+					rr := httptest.NewRecorder()
+
+					handler.ServeHTTP(rr, req)
+
+					if rr.Code != http.StatusOK {
+						t.Fatalf("%s status = %d, want 200", method, rr.Code)
+					}
+					if got := rr.Header().Get("Content-Encoding"); got != wantEncoding {
+						t.Errorf("%s Content-Encoding = %q, want %q", method, got, wantEncoding)
+					}
+					if got := rr.Header().Get("ETag"); got != wantETag {
+						t.Errorf("%s ETag = %q, want %q", method, got, wantETag)
+					}
+					if method == http.MethodGet && !tt.wantCompress && !bytes.Equal(rr.Body.Bytes(), payload) {
+						t.Errorf("GET uncompressed body length = %d, want %d", rr.Body.Len(), len(payload))
+					}
+					if method == http.MethodHead && rr.Body.Len() != 0 {
+						t.Errorf("HEAD body length = %d, want 0", rr.Body.Len())
+					}
+				}
+			})
+		}
+	}
+}

@@ -65,12 +65,14 @@ var (
 	compress = mustCompress(gzhttp.NewWrapper(
 		gzhttp.SuffixETag("-gzip"), // gzhttp makes it "-zstd" for zstd
 		gzhttp.CompressionLevel(gzip.BestSpeed),
+		gzhttp.ContentTypeFilter(shouldCompress),
 	))
 
 	// compressHeaders gives an answer the headers that compress gives it, and
 	// drops the body.
 	compressHeaders = mustCompress(gzhttp.NewWrapper(
 		gzhttp.SuffixETag("-gzip"),
+		gzhttp.ContentTypeFilter(shouldCompress),
 		gzhttp.Implementation(writer.GzipWriterFactory{
 			Levels: gzkp.Levels,
 			New:    func(io.Writer, int) writer.GzipWriter { return discarder{} },
@@ -81,6 +83,22 @@ var (
 		}),
 	))
 )
+
+func shouldCompress(ct string) bool {
+	if !gzhttp.DefaultContentTypeFilter(ct) {
+		return false
+	}
+
+	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(ct)), ";")
+	mediaType = strings.TrimSpace(mediaType)
+
+	switch mediaType {
+	case "image/png", "image/gif", "image/webp", "image/avif", "image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence", "image/apng", "font/woff", "font/woff2":
+		return false
+	default:
+		return true
+	}
+}
 
 func mustCompress(wrap func(http.Handler) http.HandlerFunc, err error) func(http.Handler) http.HandlerFunc {
 	if err != nil {

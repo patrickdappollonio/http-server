@@ -368,6 +368,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	)
 	for _, f := range list {
 		fi, err := dir.Lstat(f.Name())
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			s.printRequestWarningf(r, "unable to stat file %q: %s", f.Name(), err)
 			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
@@ -479,7 +482,7 @@ func detectContentType(location string, sample []byte) string {
 	}
 
 	charset := ""
-	if len(sample) > 0 && contentType != "" && !strings.HasPrefix(contentType, "application/octet-stream") {
+	if len(sample) > 0 && isTextContentType(contentType) && !strings.Contains(contentType, "charset=") {
 		if utf8.Valid(sample) {
 			charset = "utf-8"
 		} else {
@@ -490,11 +493,46 @@ func detectContentType(location string, sample []byte) string {
 		}
 	}
 
-	if contentType != "" && charset != "" && contentType != "application/octet-stream" && !strings.Contains(contentType, "charset=") {
+	if charset != "" {
 		contentType += "; charset=" + charset
 	}
 
 	return contentType
+}
+
+func isTextContentType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
+	mediaType = strings.TrimSpace(mediaType)
+	if strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	if strings.HasSuffix(mediaType, "+xml") || strings.HasSuffix(mediaType, "+json") {
+		return true
+	}
+	switch mediaType {
+	case "application/json",
+		"application/json5",
+		"application/xml",
+		"application/xml-dtd",
+		"application/javascript",
+		"application/x-javascript",
+		"application/ecmascript",
+		"application/yaml",
+		"application/x-yaml",
+		"application/toml",
+		"application/sql",
+		"application/x-sh",
+		"application/x-shellscript",
+		"application/x-perl",
+		"application/x-ruby",
+		"application/dart",
+		"application/x-tex",
+		"application/x-bibtex",
+		"application/x-subrip":
+		return true
+	default:
+		return false
+	}
 }
 
 // serveFile serves a file with ETag, Last-Modified, and range support.

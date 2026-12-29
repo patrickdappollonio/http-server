@@ -1857,3 +1857,69 @@ func TestEveryAnswerTellsBrowsersNotToGuessItsType(t *testing.T) {
 		}
 	})
 }
+
+func TestContentTypeCharset(t *testing.T) {
+	utf16Sample := []byte("\xff\xfeH\x00e\x00l\x00l\x00o\x00")
+
+	tests := []struct {
+		name     string
+		location string
+		sample   []byte
+		want     string
+	}{
+		{name: "plain text", location: "notes.txt", sample: []byte("hello world"), want: "text/plain; charset=utf-8"},
+		{name: "non-utf8 text", location: "notes.txt", sample: utf16Sample, want: "text/plain; charset=UTF-16LE"},
+		{name: "html", location: "index.html", sample: []byte("<h1>hi</h1>"), want: "text/html; charset=utf-8"},
+		{name: "css", location: "style.css", sample: []byte("body {}"), want: "text/css; charset=utf-8"},
+		{name: "javascript", location: "app.js", sample: []byte("console.log(1)"), want: "text/javascript; charset=utf-8"},
+		{name: "json", location: "data.json", sample: []byte(`{"ok":true}`), want: "application/json; charset=utf-8"},
+		{name: "xml", location: "feed.xml", sample: []byte("<feed/>"), want: "application/xml; charset=utf-8"},
+		{name: "xhtml", location: "page.xhtml", sample: []byte("<html/>"), want: "application/xhtml+xml; charset=utf-8"},
+		{name: "svg", location: "icon.svg", sample: []byte("<svg/>"), want: "image/svg+xml; charset=utf-8"},
+		{name: "yaml", location: "config.yaml", sample: []byte("port: 8080\n"), want: "application/x-yaml; charset=utf-8"},
+		{name: "png with utf16 bom bytes", location: "photo.png", sample: utf16Sample, want: "image/png"},
+		{name: "png with ascii bytes", location: "photo.png", sample: []byte("PNG-placeholder-text"), want: "image/png"},
+		{name: "jpeg with ascii bytes", location: "photo.jpg", sample: []byte("JFIF-placeholder-text"), want: "image/jpeg"},
+		{name: "gif with header bytes", location: "anim.gif", sample: []byte("GIF89a\x01\x00\x01\x00"), want: "image/gif"},
+		{name: "webp with header bytes", location: "pic.webp", sample: []byte("RIFF\x00\x00\x00\x00WEBPVP8 "), want: "image/webp"},
+		{name: "pdf with ascii header", location: "doc.pdf", sample: []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"), want: "application/pdf"},
+		{name: "woff2 with ascii header", location: "font.woff2", sample: []byte("wOF2\x00\x01\x00\x00"), want: "font/woff2"},
+		{name: "ttf with ascii bytes", location: "font.ttf", sample: []byte("OTTO-ascii"), want: "font/ttf"},
+		{name: "zip with ascii bytes", location: "archive.zip", sample: []byte("PK-ascii"), want: "application/zip"},
+		{name: "wasm with ascii bytes", location: "app.wasm", sample: []byte("asm-ascii"), want: "application/wasm"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := detectContentType(tt.location, tt.sample); got != tt.want {
+				t.Errorf("detectContentType(%q, %q) = %q, want %q", tt.location, tt.sample, got, tt.want)
+			}
+		})
+	}
+
+	t.Run("served responses omit charset on binary files", func(t *testing.T) {
+		files := map[string]string{
+			"doc.pdf":    "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n",
+			"photo.png":  "PNG-placeholder-text",
+			"photo.jpg":  "JFIF-placeholder-text",
+			"font.woff2": "wOF2\x00\x01\x00\x00",
+			"icon.svg":   "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+			"data.json":  `{"ok":true}`,
+		}
+		addr := startSite(t, &Server{Path: newSite(t, files)})
+
+		for target, want := range map[string]string{
+			"/doc.pdf":    "application/pdf",
+			"/photo.png":  "image/png",
+			"/photo.jpg":  "image/jpeg",
+			"/font.woff2": "font/woff2",
+			"/icon.svg":   "image/svg+xml; charset=utf-8",
+			"/data.json":  "application/json; charset=utf-8",
+		} {
+			got := get(t, addr, target)
+			if ct := got.header.Get("Content-Type"); got.status != http.StatusOK || ct != want {
+				t.Errorf("GET %s = %d with Content-Type %q, want 200 with %q", target, got.status, ct, want)
+			}
+		}
+	})
+}
