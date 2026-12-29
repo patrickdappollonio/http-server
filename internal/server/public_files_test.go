@@ -1847,3 +1847,55 @@ func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 		}
 	})
 }
+
+func TestListingSkipsVanishedEntries(t *testing.T) {
+	files := map[string]string{"keep.txt": "keep"}
+	for i := range 500 {
+		files[fmt.Sprintf("000-%03d.txt", i)] = "filler"
+	}
+	served := newSite(t, files)
+
+	var logged serverLog
+	addr := startSite(t, &Server{Path: served, LogOutput: &logged})
+
+	done := make(chan struct{})
+	var workers sync.WaitGroup
+	stop := sync.OnceFunc(func() {
+		close(done)
+		workers.Wait()
+	})
+	t.Cleanup(stop)
+
+	workers.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+
+			for i := range 50 {
+				// Errors are ignored because this goroutine only churns temporary files during the race window.
+				_ = os.WriteFile(filepath.Join(served, fmt.Sprintf("z-%02d.txt", i)), []byte("gone"), 0o600)
+			}
+			for i := range 50 {
+				_ = os.Remove(filepath.Join(served, fmt.Sprintf("z-%02d.txt", i)))
+			}
+		}
+	})
+
+	for range 50 {
+		got := get(t, addr, "/?output=plain-list")
+		if got.status != http.StatusOK {
+			t.Fatalf("GET /?output=plain-list = %d %q, want 200 (log: %s)", got.status, got.body, logged.String())
+		}
+		if !strings.Contains(got.body, "keep.txt\n") {
+			t.Fatalf("GET /?output=plain-list = %q, want it to keep %q", got.body, "keep.txt")
+		}
+	}
+
+	stop()
+	if warnings := logged.warningsSince(0); len(warnings) != 0 {
+		t.Errorf("GET /?output=plain-list logged unexpected warnings: %q", warnings)
+	}
+}
