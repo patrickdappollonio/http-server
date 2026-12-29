@@ -35,10 +35,9 @@ func Gzip(next http.Handler) http.Handler {
 		}
 
 		if r.Method == http.MethodHead {
-			answer := &headAnswer{ResponseWriter: w}
 			compressHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				next.ServeHTTP(&headWriter{ResponseWriter: w, answer: answer}, r)
-			}))(answer, asGet(r))
+				next.ServeHTTP(&headWriter{ResponseWriter: w}, r)
+			}))(&headAnswer{ResponseWriter: w}, asGet(r))
 			return
 		}
 
@@ -147,32 +146,23 @@ func (discarder) Close() error                { return nil }
 // out: gzhttp only decides whether to compress once a body comes.
 type headWriter struct {
 	http.ResponseWriter
-	answer *headAnswer
 }
 
 // WriteHeader implements the http.ResponseWriter interface.
 func (w *headWriter) WriteHeader(statusCode int) {
 	w.ResponseWriter.WriteHeader(statusCode)
 	if length := w.Header().Get("Content-Length"); length != "" && length != "0" {
-		w.answer.placeholder = true
 		w.Write([]byte{0})
 	}
 }
 
-// headAnswer is what gzhttp writes to for a HEAD request. It leaves out the
-// byte of headWriter, which is the first one if gzhttp does not compress.
+// headAnswer discards body writes for HEAD requests after gzhttp sets headers.
 type headAnswer struct {
 	http.ResponseWriter
-	placeholder bool // the byte of headWriter is still to come
 }
 
 // Write implements the http.ResponseWriter interface.
 func (w *headAnswer) Write(p []byte) (int, error) {
-	if !w.placeholder || len(p) == 0 {
-		return w.ResponseWriter.Write(p) //nolint:wrapcheck // passes the write on as it is
-	}
-
-	w.placeholder = false
 	return len(p), nil
 }
 
