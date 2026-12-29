@@ -78,21 +78,21 @@ func localName(urlPath string) (string, bool) {
 	return filepath.FromSlash(name), filepath.IsLocal(name)
 }
 
-// resolvePublic returns the served folder and path inside it for name, free of
-// links. Callers must call the returned release function when done with them.
-func (s *Server) resolvePublic(name string) (string, string, func(), error) {
+// resolvePublic returns the served folder, any root boundary, and link-free
+// path inside it for name. Callers must invoke release when done with them.
+func (s *Server) resolvePublic(name string) (string, string, string, func(), error) {
 	served, err := fullPath(s.Path)
 	if err != nil {
-		return "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
+		return "", "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
 	root, boundary, release, err := evalSetting(nil, served, true)
 	if err != nil {
 		release()
 		if errors.Is(err, errOtherRoot) {
-			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
+			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
 		}
-		return "", "", noopRelease, err
+		return "", "", "", noopRelease, err
 	}
 
 	links := linkTargets{}
@@ -100,19 +100,19 @@ func (s *Server) resolvePublic(name string) (string, string, func(), error) {
 	if err != nil {
 		if errors.Is(err, errOtherRoot) {
 			release()
-			return "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
+			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
 		}
 		if errors.Is(err, errLoop) {
 			release()
-			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, errLoop)
+			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, errLoop)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			release()
-			return "", "", noopRelease, err
+			return "", "", "", noopRelease, err
 		}
 		if isImpossible(name, err) {
 			release()
-			return "", "", noopRelease, fmt.Errorf("%w: %w", errImpossible, err)
+			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errImpossible, err)
 		}
 
 		// Visitors must not learn what a link leads to, so this is a refusal too.
@@ -120,10 +120,10 @@ func (s *Server) resolvePublic(name string) (string, string, func(), error) {
 			release()
 			if failed, ok := errors.AsType[*fs.PathError](err); ok {
 				if _, inside := fileInPath(root, failed.Path); !inside {
-					return "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
+					return "", "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
 				}
 			}
-			return "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
+			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
 		}
 
 		// The error can be about where a link leads that came after the look at
@@ -134,15 +134,15 @@ func (s *Server) resolvePublic(name string) (string, string, func(), error) {
 	inside, err := filepath.Rel(root, location)
 	if err != nil || !filepath.IsLocal(inside) {
 		release()
-		return "", "", noopRelease, errOutside
+		return "", "", "", noopRelease, errOutside
 	}
 
 	if s.hasFiltered(inside) {
 		release()
-		return "", "", noopRelease, errPrivate
+		return "", "", "", noopRelease, errPrivate
 	}
 
-	return root, inside, release, nil
+	return root, boundary, inside, release, nil
 }
 
 // hasFiltered returns true if a segment of a local path is hidden from visitors.
@@ -156,14 +156,19 @@ func (s *Server) hasFiltered(location string) bool {
 //nolint:ireturn // returns whatever type the caller's function makes
 func usePublic[T any](s *Server, name string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
 	return lookAgain(isMissing, func() (T, error) {
-		served, inside, release, err := s.resolvePublic(name)
+		served, boundary, inside, release, err := s.resolvePublic(name)
 		if err != nil {
 			var zero T
 			return zero, err
 		}
 		defer release()
 
-		result, err := useInside(served, inside, fn)
+		var result T
+		if boundary != "" {
+			result, err = useInsideBoundary(boundary, served, inside, fn)
+		} else {
+			result, err = useInside(served, inside, fn)
+		}
 		if inside != name && errors.Is(err, fs.ErrPermission) {
 			// Behind a link, this is a refusal as in resolvePublic.
 			err = fmt.Errorf("%w: %w", errNotPublic, err)
@@ -216,6 +221,12 @@ func useInside[T any](served, inside string, fn func(folder *os.Root, base strin
 	if err != nil {
 		return zero, withPath(err, served)
 	}
+	return useInRoot(folder, inside, fn)
+}
+
+//nolint:ireturn // returns whatever type the caller's function makes
+func useInRoot[T any](folder *os.Root, inside string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
+	var zero T
 	defer func() { folder.Close() }()
 
 	segments := strings.Split(inside, string(filepath.Separator))
