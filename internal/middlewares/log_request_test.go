@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -264,6 +263,12 @@ func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 		tokC = "eyJhbGciOiJIUzI1NiJ9.e30.cccc"
 	)
 
+	requestTokens := func(rawQuery string) *Tokens {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?"+rawQuery, nil)
+		return RequestTokens(req)
+	}
+
 	t.Run("repeated HideIn and HideInPath reuse decoded path tokens", func(t *testing.T) {
 		encodedPath := "/%61" + strings.Repeat("%20", 16<<10) + "token=" + tokA
 		tokens := (&Tokens{}).AlsoFrom(encodedPath)
@@ -306,21 +311,22 @@ func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 		}
 	})
 
-	t.Run("HideInPath reuses cached path tokens when path matches AlsoFrom", func(t *testing.T) {
-		samePath := "/" + tokB + "/token=" + tokA
-		tokens := &Tokens{
-			path:          samePath,
-			pathNamed:     []string{tokB},
-			pathNamedDone: true,
-		}
+	t.Run("HideInPath hides path tokens when path matches AlsoFrom", func(t *testing.T) {
+		samePath := "/" + tokA + "/token=" + tokA + "/" + tokB
+		tokens := (&Tokens{}).AlsoFrom(samePath)
 
-		if got := tokens.HideInPath(samePath); got != "/REDACTED/token="+tokA {
-			t.Errorf("HideInPath(%q) = %q, want %q", samePath, got, "/REDACTED/token="+tokA)
+		for range 2 {
+			if got := tokens.HideInPath(samePath); got != "/REDACTED/token=REDACTED/REDACTED" {
+				t.Errorf("HideInPath(%q) = %q, want %q", samePath, got, "/REDACTED/token=REDACTED/REDACTED")
+			}
+		}
+		if got := tokens.HideIn("?copy=" + tokA + "&other=" + tokB); got != "?copy=REDACTED&other=REDACTED" {
+			t.Errorf("HideIn(query) = %q, want %q", got, "?copy=REDACTED&other=REDACTED")
 		}
 	})
 
 	t.Run("AlsoFrom resets cached path tokens and leaves In unchanged", func(t *testing.T) {
-		tokens := (&Tokens{values: []string{tokC}}).AlsoFrom("/first%3Ftoken=" + tokA)
+		tokens := requestTokens("token=" + tokC).AlsoFrom("/first%3Ftoken=" + tokA)
 
 		if got := tokens.HideInPath("/" + tokA + "/" + tokB + "/" + tokC); got != "/REDACTED/"+tokB+"/REDACTED" {
 			t.Fatalf("before reset HideInPath = %q, want tokA and tokC hidden", got)
@@ -342,34 +348,46 @@ func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 		}
 	})
 
-	t.Run("with does not mutate caller slice when indexing", func(t *testing.T) {
-		others := make([]string, 2, 4)
-		others[0] = tokB
-		others[1] = tokA
+	t.Run("merging request and path tokens preserves cached redactions across calls", func(t *testing.T) {
+		samePath := "/token=" + tokB + "/" + tokA
+		tokens := requestTokens("token=" + tokC).AlsoFrom(samePath)
 
-		merged := (&Tokens{values: []string{tokC}}).with(others)
-		if !merged.In(tokA) || !merged.In(tokB) || !merged.In(tokC) {
-			t.Fatalf("merged tokens did not match all inputs")
+		if got := tokens.HideInPath(samePath); got != "/token=REDACTED/REDACTED" {
+			t.Fatalf("HideInPath(samePath) = %q, want %q", got, "/token=REDACTED/REDACTED")
 		}
-		if want := []string{tokB, tokA}; !slices.Equal(others, want) {
-			t.Errorf("others slice after with+In = %q, want unmodified %q", others, want)
+		if got := tokens.HideIn("/other/" + tokA + "/" + tokB + "/" + tokC + "?q=" + tokB); got != "/other/REDACTED/REDACTED/REDACTED?q=REDACTED" {
+			t.Errorf("HideIn(other) = %q, want all three tokens hidden", got)
+		}
+		if !tokens.In(tokC) {
+			t.Errorf("In(tokC) = false, want true")
+		}
+		if tokens.In(tokA) || tokens.In(tokB) {
+			t.Errorf("In(path token) = true, want false")
 		}
 	})
 
-	t.Run("index deduplicates and sorts header lengths", func(t *testing.T) {
-		short := "aaaa.e30.sig"
-		medium1 := "bbbbbbbb.e30.sig1"
-		medium2 := "cccccccc.e30.sig2"
-		long := "dddddddddddd.e30.sig"
-		tokens := &Tokens{values: []string{long, medium2, short, medium1, short}}
+	t.Run("mixed token header lengths match across dot boundaries", func(t *testing.T) {
+		short := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"a"}`)) + ".e30.sig"
+		medium1 := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","k":"11"}`)) + ".e30.sig1"
+		medium2 := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","k":"22"}`)) + ".e30.sig2"
+		long := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","kid":"long-header-id"}`)) + ".e30.sig"
+
+		tokens := requestTokens("token=" + long + "&token=" + medium2 + "&token=" + short + "&token=" + medium1 + "&token=" + short)
 
 		for _, tok := range []string{short, medium1, medium2, long} {
 			if !tokens.In("prefix/" + tok + "/suffix") {
-				t.Errorf("In(%q) = false, want true", tok)
+				t.Errorf("In(prefix/%q/suffix) = false, want true", tok)
+			}
+			if got := tokens.HideInPath("prefix/" + tok + "/suffix"); got != "prefix/REDACTED/suffix" {
+				t.Errorf("HideInPath(prefix/%q/suffix) = %q, want %q", tok, got, "prefix/REDACTED/suffix")
 			}
 		}
-		if want := []int{4, 8, 12}; !slices.Equal(tokens.headLengths, want) {
-			t.Errorf("headLengths = %v, want %v", tokens.headLengths, want)
+
+		if !tokens.In("x." + short + "/suffix") {
+			t.Errorf("In(x.%q/suffix) = false, want true", short)
+		}
+		if got := tokens.HideInPath("x." + short + "/suffix"); got != "x.REDACTED/suffix" {
+			t.Errorf("HideInPath(x.%q/suffix) = %q, want %q", short, got, "x.REDACTED/suffix")
 		}
 	})
 }
