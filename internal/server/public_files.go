@@ -519,7 +519,7 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 			return nil, errPrivate
 		}
 		if err := s.checkPublicFile(lstatIn(boundary, location)); err != nil {
-			return nil, err
+			return nil, withPath(err, location)
 		}
 
 		// Use a copy so links only on the way to the served folder aren't checked
@@ -533,7 +533,7 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 
 		folder, err := statIn(rootBoundary, root)
 		if err != nil {
-			return nil, err //nolint:wrapcheck // caller formats with setting context
+			return nil, withPath(err, root)
 		}
 
 		at, isInside := pathInFolder(root, folder, filepath.Dir(location))
@@ -554,14 +554,14 @@ func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 
 		var f *os.File
 		switch {
-		case boundary != "":
-			target, targetErr := boundaryTarget(boundary, location)
+		case isInside && rootBoundary != "":
+			target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
 			if targetErr != nil {
 				return nil, targetErr
 			}
 			f, err = useTarget(target, s.openFileAt)
-		case isInside && rootBoundary != "":
-			target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
+		case boundary != "":
+			target, targetErr := boundaryTarget(boundary, location)
 			if targetErr != nil {
 				return nil, targetErr
 			}
