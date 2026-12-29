@@ -394,7 +394,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		firstFailure error
 	)
 	for _, f := range list {
-		fi, err := dir.Lstat(f.Name())
+		fi, err := f.Info()
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
