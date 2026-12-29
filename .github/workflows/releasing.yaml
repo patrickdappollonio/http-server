@@ -28,6 +28,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
+      - name: Decide whether release is latest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          names="$(scripts/release-tags.sh "$TAG")"
+          if printf '%s\n' "$names" | grep -qx latest; then
+            echo "MAKE_LATEST=true" >> "$GITHUB_ENV"
+          else
+            echo "MAKE_LATEST=false" >> "$GITHUB_ENV"
+          fi
       - name: Release application to Github
         uses: goreleaser/goreleaser-action@v7
         with:

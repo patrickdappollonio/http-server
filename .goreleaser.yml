@@ -41,7 +41,7 @@ dockers:
     build_flag_templates:
       - "--platform=linux/amd64"
       - "--label=org.opencontainers.image.title={{ .ProjectName }}"
-      - "--label=org.opencontainers.image.description={{ .ProjectName }} version {{ .Version }}. See release notes at https://github.com/patrickdappollonio/{{ .ProjectName }}/releases/tag/v{{ .RawVersion }}"
+      - "--label=org.opencontainers.image.description={{ .ProjectName }} version {{ .Version }}. See release notes at https://github.com/patrickdappollonio/{{ .ProjectName }}/releases/tag/{{ .Tag }}"
       - "--label=org.opencontainers.image.url=https://github.com/patrickdappollonio/{{ .ProjectName }}"
       - "--label=org.opencontainers.image.source=https://github.com/patrickdappollonio/{{ .ProjectName }}"
       - "--label=org.opencontainers.image.version={{ .Version }}"
@@ -55,7 +55,7 @@ dockers:
     build_flag_templates:
       - "--platform=linux/arm64"
       - "--label=org.opencontainers.image.title={{ .ProjectName }}"
-      - "--label=org.opencontainers.image.description={{ .ProjectName }} version {{ .Version }}. See release notes at https://github.com/patrickdappollonio/{{ .ProjectName }}/releases/tag/v{{ .RawVersion }}"
+      - "--label=org.opencontainers.image.description={{ .ProjectName }} version {{ .Version }}. See release notes at https://github.com/patrickdappollonio/{{ .ProjectName }}/releases/tag/{{ .Tag }}"
       - "--label=org.opencontainers.image.url=https://github.com/patrickdappollonio/{{ .ProjectName }}"
       - "--label=org.opencontainers.image.source=https://github.com/patrickdappollonio/{{ .ProjectName }}"
       - "--label=org.opencontainers.image.version={{ .Version }}"
@@ -66,6 +66,9 @@ docker_manifests:
     image_templates:
       - "ghcr.io/patrickdappollonio/docker-http-server:{{ .Tag }}-amd64"
       - "ghcr.io/patrickdappollonio/docker-http-server:{{ .Tag }}-arm64"
+release:
+  prerelease: auto
+  make_latest: '{{ if eq (index .Env "MAKE_LATEST") "true" }}true{{ else }}false{{ end }}'
 changelog:
   sort: asc
   filters:
