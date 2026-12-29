@@ -1657,6 +1657,12 @@ func TestJWTSignIn(t *testing.T) {
 	zeroIssueTime := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": 0})
 	zeroDates := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": 0, "iat": 0})
 	noIssueTime := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour})
+	notYetValid := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": hourAgo, "nbf": inAnHour})
+	alreadyValid := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": hourAgo, "nbf": hourAgo})
+	zeroNotBefore := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "exp": inAnHour, "iat": hourAgo, "nbf": 0})
+	notYetValidUntimed := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "nbf": inAnHour})
+	alreadyValidUntimed := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "nbf": hourAgo})
+	zeroNotBeforeUntimed := logEscapeToken(t, jwt.MapClaims{"sub": "alice", "nbf": 0})
 
 	otherKey, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"sub": "alice"}).SignedString([]byte("a key this server does not have"))
 	if err != nil {
@@ -1686,6 +1692,13 @@ func TestJWTSignIn(t *testing.T) {
 
 		{name: "dated token with date checks", target: "/a.txt?token=" + dated, timed: true, wantStatus: 200},
 		{name: "expired token with date checks", target: "/a.txt?token=" + expired, timed: true, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "expired token without date checks", target: "/a.txt?token=" + expired, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "future not-before with date checks", target: "/a.txt?token=" + notYetValid, timed: true, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "future not-before without date checks", target: "/a.txt?token=" + notYetValidUntimed, wantStatus: 401, wantWarning: `error parsing token for URL "/a.txt": `},
+		{name: "past not-before with date checks", target: "/a.txt?token=" + alreadyValid, timed: true, wantStatus: 200},
+		{name: "past not-before without date checks", target: "/a.txt?token=" + alreadyValidUntimed, wantStatus: 200},
+		{name: "zero not-before with date checks", target: "/a.txt?token=" + zeroNotBefore, timed: true, wantStatus: 200},
+		{name: "zero not-before without date checks", target: "/a.txt?token=" + zeroNotBeforeUntimed, wantStatus: 200},
 		{name: "token issued later with date checks", target: "/a.txt?token=" + issuedLater, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: token issued in the future for url: /a.txt"},
 		{name: "token without expiry with date checks", target: "/a.txt?token=" + noExpiry, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'exp' claim for url: /a.txt"},
 		{name: "token without dates with date checks", target: "/a.txt?token=" + valid, timed: true, wantStatus: 401, wantWarning: "JWT token validation failed: missing 'exp' claim for url: /a.txt"},
