@@ -2105,3 +2105,67 @@ func TestListingSymlinksSkipsPrivateAndOutsideTargets(t *testing.T) {
 	addr := startSite(t, &Server{Path: served, ConfigFilePrefix: ".http-server", SettingsFile: filepath.Join(served, "config", "app.yaml")})
 	wantBody(t, addr, "/links/?output=plain-list", "public-one.txt\npublic-two.txt\n")
 }
+
+func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
+	t.Cleanup(keptLinks.Clear)
+
+	newTestPinnedLink := func(t *testing.T, through string) *pinnedLink {
+		t.Helper()
+		f, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := &pinnedLink{folder: f, through: through}
+		pin.refs.Store(1)
+		t.Cleanup(pin.release)
+		return pin
+	}
+
+	t.Run("evalSettingWith with borrowed pins does not read or overwrite keptLinks", func(t *testing.T) {
+		target := t.TempDir()
+		keptPin := newTestPinnedLink(t, "/kept")
+		keptLinks.slot(target).replace(nil, map[string]*pinnedLink{target: keptPin})
+
+		_, _, _, release, err := evalSettingWith(nil, target, nil, pinOptions{
+			pinLocal: true,
+			persist:  true,
+			borrowed: map[string]*pinnedLink{},
+		})
+		if err != nil {
+			t.Fatalf("evalSettingWith(%q) error = %v, want nil", target, err)
+		}
+		defer release()
+
+		snap := keptLinks.borrow(target)
+		if snap == nil {
+			t.Fatalf("keptLinks.borrow(%q) = nil, want existing pin preserved", target)
+		}
+		defer snap.release()
+		if snap.links[target] != keptPin {
+			t.Errorf("keptLinks[%q] = %v, want %v", target, snap.links[target], keptPin)
+		}
+	})
+
+	t.Run("pinLookup finish with borrowed pins does not write to keptLinks", func(t *testing.T) {
+		key := filepath.Join(t.TempDir(), "setting")
+		borrowedPin := newTestPinnedLink(t, "/borrowed")
+		ownedPin := newTestPinnedLink(t, "/owned")
+
+		lookup := &pinLookup{
+			key:      key,
+			pinLocal: true,
+			persist:  true,
+			borrowed: map[string]*pinnedLink{"/b": borrowedPin},
+		}
+		lookup.record("/b", borrowedPin)
+		lookup.addOwned("/o", ownedPin.retain())
+		defer lookup.release()
+
+		lookup.finish(nil)
+
+		if snap := keptLinks.borrow(key); snap != nil {
+			snap.release()
+			t.Errorf("keptLinks.borrow(%q) = non-nil after finish with borrowed pins, want nil", key)
+		}
+	})
+}
