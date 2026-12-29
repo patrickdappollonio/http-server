@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1897,5 +1898,28 @@ func TestListingSkipsVanishedEntries(t *testing.T) {
 	stop()
 	if warnings := logged.warningsSince(0); len(warnings) != 0 {
 		t.Errorf("GET /?output=plain-list logged unexpected warnings: %q", warnings)
+	}
+}
+
+func TestLeavesRootCachesEscapeError(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	_, escapeErr := root.Lstat(string(filepath.Separator))
+	if escapeErr == nil {
+		t.Fatal("root.Lstat(separator) succeeded, want escape error")
+	}
+
+	if !leavesRoot(root, escapeErr) {
+		t.Fatalf("leavesRoot(root, %v) = false, want true", escapeErr)
+	}
+	if !leavesRoot(nil, escapeErr) {
+		t.Errorf("leavesRoot(nil, %v) = false, want true using cached sentinel", escapeErr)
+	}
+	if leavesRoot(nil, fs.ErrNotExist) {
+		t.Errorf("leavesRoot(nil, ErrNotExist) = true, want false")
 	}
 }
