@@ -1,8 +1,12 @@
 package server
 
 import (
+	"errors"
+	"io"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -53,4 +57,59 @@ func TestCheckingTheSettingsLeavesTheLogOutputAlone(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Errorf("Validate() looked for settings in the log output: %v", err)
 	}
+}
+
+func TestValidateConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			for range 10 {
+				valid := &Server{
+					Port:        5000,
+					Path:        dir,
+					PathPrefix:  "/files/",
+					ETagMaxSize: "5M",
+					LogOutput:   io.Discard,
+				}
+				if err := valid.Validate(); err != nil {
+					t.Errorf("Validate() on valid config = %v, want nil", err)
+					return
+				}
+
+				invalid := &Server{
+					Port:        0,
+					Path:        dir,
+					PathPrefix:  "bad",
+					ETagMaxSize: "5M",
+					LogOutput:   io.Discard,
+				}
+				err := invalid.Validate()
+				var merr *MultiError
+				if !errors.As(err, &merr) {
+					t.Errorf("Validate() on invalid config = %v, want *MultiError", err)
+					return
+				}
+				var fields []string
+				for _, e := range merr.Errors {
+					var verr *ValidationError
+					if errors.As(e, &verr) {
+						fields = append(fields, verr.Field)
+					}
+				}
+				for _, want := range []string{"port", "pathprefix"} {
+					if !slices.Contains(fields, want) {
+						t.Errorf("Validate() invalid fields = %v, want %q", fields, want)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	close(start)
+	wg.Wait()
 }
