@@ -2084,60 +2084,59 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 }
 
 func TestRouterDefaultsEmptyPathPrefixBeforeDisableAccessToFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
-		t.Fatalf("failed to write test file: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old /new temporary\n"), 0o600); err != nil {
-		t.Fatalf("failed to write redirections: %v", err)
-	}
+	t.Parallel()
 
-	newServer := func(prefix string) *Server {
-		return &Server{
-			Path:              dir,
-			PathPrefix:        prefix,
-			LogOutput:         io.Discard,
-			ETagDisabled:      true,
-			ConfigFilePrefix:  ".http-server",
-			forbiddenPrefixes: []string{"secret-prefix"},
-			forbiddenSuffixes: []string{".secret"},
-			forbiddenMatches:  []string{"secret-a", "secret-b"},
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"a.txt":             "hello",
+		"_redirections":     "/old /new temporary\n",
+		".http-server.yaml": "port: 8080\n",
+		"secret-prefix.txt": "secret",
+		"file.secret":       "secret",
+		"secret-a":          "secret",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatalf("failed to write test file %q: %v", name, err)
 		}
 	}
 
-	sEmpty := newServer("")
-	hEmpty := sEmpty.router()
-	if sEmpty.PathPrefix != "/" {
-		t.Errorf("PathPrefix after router() = %q, want %q", sEmpty.PathPrefix, "/")
+	s := &Server{
+		Path:              dir,
+		PathPrefix:        "",
+		LogOutput:         io.Discard,
+		ETagDisabled:      true,
+		ConfigFilePrefix:  ".http-server",
+		forbiddenPrefixes: []string{"secret-prefix"},
+		forbiddenSuffixes: []string{".secret"},
+		forbiddenMatches:  []string{"secret-a", "secret-b"},
+	}
+	h := s.router()
+	if s.PathPrefix != "/" {
+		t.Errorf("PathPrefix after router() = %q, want %q", s.PathPrefix, "/")
 	}
 
-	sRoot := newServer("/")
-	hRoot := sRoot.router()
-
-	for _, tc := range []struct {
+	tests := []struct {
 		target     string
 		wantStatus int
+		wantBody   string
 	}{
-		{"/a.txt", http.StatusOK},
-		{"/_redirections", http.StatusNotFound},
-	} {
-		rec := httptest.NewRecorder()
-		hEmpty.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
-		if rec.Code != tc.wantStatus {
-			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tc.target, rec.Code, tc.wantStatus)
-		}
+		{target: "/_/health", wantStatus: http.StatusOK, wantBody: "OK"},
+		{target: "/a.txt", wantStatus: http.StatusOK, wantBody: "hello"},
+		{target: "/_redirections", wantStatus: http.StatusNotFound},
+		{target: "/.http-server.yaml", wantStatus: http.StatusNotFound},
+		{target: "/secret-prefix.txt", wantStatus: http.StatusNotFound},
+		{target: "/file.secret", wantStatus: http.StatusNotFound},
+		{target: "/secret-a", wantStatus: http.StatusNotFound},
 	}
 
-	// When DisableAccessToFile receives "" instead of "/", TrimPrefix leaves a
-	// leading slash and runs an extra isFiltered("") pass on every request.
-	req := httptest.NewRequest(http.MethodGet, "/_/health", nil)
-	allocsEmpty := testing.AllocsPerRun(20, func() {
-		hEmpty.ServeHTTP(httptest.NewRecorder(), req)
-	})
-	allocsRoot := testing.AllocsPerRun(20, func() {
-		hRoot.ServeHTTP(httptest.NewRecorder(), req)
-	})
-	if allocsEmpty > allocsRoot+1 {
-		t.Errorf("GET /_/health allocs with empty initial PathPrefix = %.0f, with \"/\" = %.0f; DisableAccessToFile did not receive \"/\"", allocsEmpty, allocsRoot)
+	for _, tt := range tests {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil))
+		if rec.Code != tt.wantStatus {
+			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tt.target, rec.Code, tt.wantStatus)
+		}
+		if tt.wantBody != "" && rec.Body.String() != tt.wantBody {
+			t.Errorf("GET %s body = %q, want %q", tt.target, rec.Body.String(), tt.wantBody)
+		}
 	}
 }

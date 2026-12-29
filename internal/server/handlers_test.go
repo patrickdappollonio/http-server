@@ -410,3 +410,56 @@ func TestWalkDisableDirectoryListServesCustomNotFoundPage(t *testing.T) {
 		})
 	}
 }
+
+func TestTrackingResponseWriterMarksStarted(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("connection reset by peer")
+
+	tests := []struct {
+		name        string
+		action      func(w *trackingResponseWriter)
+		wantStarted bool
+	}{
+		{
+			name:        "1xx informational header does not mark started",
+			action:      func(w *trackingResponseWriter) { w.WriteHeader(http.StatusEarlyHints) },
+			wantStarted: false,
+		},
+		{
+			name:        "100 continue header does not mark started",
+			action:      func(w *trackingResponseWriter) { w.WriteHeader(http.StatusContinue) },
+			wantStarted: false,
+		},
+		{
+			name:        "200 header marks started",
+			action:      func(w *trackingResponseWriter) { w.WriteHeader(http.StatusOK) },
+			wantStarted: true,
+		},
+		{
+			name:        "404 header marks started",
+			action:      func(w *trackingResponseWriter) { w.WriteHeader(http.StatusNotFound) },
+			wantStarted: true,
+		},
+		{
+			name:        "failed write still marks started",
+			action:      func(w *trackingResponseWriter) { _, _ = w.Write([]byte("hi")) },
+			wantStarted: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			inner := &failingResponseWriter{failAfter: 0, writeErr: writeErr}
+			tw := &trackingResponseWriter{ResponseWriter: inner}
+
+			tt.action(tw)
+
+			if tw.started != tt.wantStarted {
+				t.Errorf("trackingResponseWriter.started = %v, want %v", tw.started, tt.wantStarted)
+			}
+		})
+	}
+}
