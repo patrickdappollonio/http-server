@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -2022,5 +2023,64 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 				t.Errorf("%s %s log leaked %q", tt.method, req.URL.Path, tt.wantLogAbsent)
 			}
 		})
+	}
+}
+
+func TestRouterDefaultsEmptyPathPrefixBeforeDisableAccessToFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatalf("failed to write test file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_redirections"), []byte("/old /new temporary\n"), 0o600); err != nil {
+		t.Fatalf("failed to write redirections: %v", err)
+	}
+
+	newServer := func(prefix string) *Server {
+		return &Server{
+			Path:              dir,
+			PathPrefix:        prefix,
+			LogOutput:         io.Discard,
+			ETagDisabled:      true,
+			ConfigFilePrefix:  ".http-server",
+			forbiddenPrefixes: []string{"secret-prefix"},
+			forbiddenSuffixes: []string{".secret"},
+			forbiddenMatches:  []string{"secret-a", "secret-b"},
+		}
+	}
+
+	sEmpty := newServer("")
+	hEmpty := sEmpty.router()
+	if sEmpty.PathPrefix != "/" {
+		t.Errorf("PathPrefix after router() = %q, want %q", sEmpty.PathPrefix, "/")
+	}
+
+	sRoot := newServer("/")
+	hRoot := sRoot.router()
+
+	for _, tc := range []struct {
+		target     string
+		wantStatus int
+	}{
+		{"/a.txt", http.StatusOK},
+		{"/_redirections", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		hEmpty.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if rec.Code != tc.wantStatus {
+			t.Errorf("GET %s with empty initial PathPrefix = %d, want %d", tc.target, rec.Code, tc.wantStatus)
+		}
+	}
+
+	// When DisableAccessToFile receives "" instead of "/", TrimPrefix leaves a
+	// leading slash and runs an extra isFiltered("") pass on every request.
+	req := httptest.NewRequest(http.MethodGet, "/_/health", nil)
+	allocsEmpty := testing.AllocsPerRun(20, func() {
+		hEmpty.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	allocsRoot := testing.AllocsPerRun(20, func() {
+		hRoot.ServeHTTP(httptest.NewRecorder(), req)
+	})
+	if allocsEmpty > allocsRoot+1 {
+		t.Errorf("GET /_/health allocs with empty initial PathPrefix = %.0f, with \"/\" = %.0f; DisableAccessToFile did not receive \"/\"", allocsEmpty, allocsRoot)
 	}
 }

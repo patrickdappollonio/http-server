@@ -60,3 +60,34 @@ func TestSettingIsSensitiveUnlessMarkedHarmless(t *testing.T) {
 		})
 	}
 }
+
+func TestValidationErrorMinMaxMessages(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  *ValidationError
+		want string
+	}{
+		{
+			name: "min validation reports lower bound",
+			err:  &ValidationError{Field: "port", Tag: "min", Param: "1", Value: -1},
+			want: `Parameter "port" is invalid: value must be bigger than or equal to 1 (for numbers) or at least 1 characters (for text)`,
+		},
+		{
+			name: "max validation reports upper bound",
+			err:  &ValidationError{Field: "title", Tag: "max", Param: "100", Value: "too-long"},
+			want: `Parameter "title" is invalid: value must be less than or equal to 100 (for numbers) or at most 100 characters (for text)`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := tt.err.Error(); got != tt.want {
+				t.Errorf("ValidationError.Error() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
