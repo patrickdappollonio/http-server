@@ -12,6 +12,10 @@ import (
 )
 
 func (s *Server) router() http.Handler {
+	if s.PathPrefix == "" {
+		s.PathPrefix = "/"
+	}
+
 	r := chi.NewRouter()
 
 	// Allow logging all request to our custom logger
@@ -85,11 +89,6 @@ func (s *Server) router() http.Handler {
 	// Check if the request is against a URL ending on a known
 	// index file, and if so, redirect to the directory
 	r.Use(middlewares.RedirectIndexes(http.StatusMovedPermanently))
-
-	// Handle emptiness of path prefix
-	if s.PathPrefix == "" {
-		s.PathPrefix = "/"
-	}
 
 	// Create a route based on a path prefix, prevalidated that
 	// the prefix is a valid prefix, and including any potential
