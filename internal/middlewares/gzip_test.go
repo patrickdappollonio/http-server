@@ -92,30 +92,52 @@ func TestGzipHeadDiscardsBody(t *testing.T) {
 	smallHTML := []byte("<html><body>directory</body></html>")
 	largeHTML := bytes.Repeat([]byte("<li>directory-entry</li>"), 150)
 	incompressible := bytes.Repeat([]byte("\x89PNG"), 600)
+	boundaryBody := bytes.Repeat([]byte("a"), 2048)
+	notFoundBody := []byte("404 not found")
 
 	tests := []struct {
-		name           string
-		contentType    string
-		body           []byte
-		acceptEncoding string
-		withEtag       bool
-		wantEncoding   string
+		name              string
+		statusCode        int
+		contentType       string
+		contentLength     string
+		body              []byte
+		acceptEncoding    string
+		withEtag          bool
+		wantEncoding      string
+		wantContentType   string
+		wantContentLength string
 	}{
-		{name: "small generated page with gzip", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip", withEtag: true},
-		{name: "small generated page with zstd", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "zstd", withEtag: true},
-		{name: "small generated page without compression", contentType: "text/html; charset=utf-8", body: smallHTML, withEtag: true},
-		{name: "large generated page with gzip", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "gzip", withEtag: true, wantEncoding: "gzip"},
-		{name: "large generated page with zstd", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "zstd", withEtag: true, wantEncoding: "zstd"},
-		{name: "large generated page without compression", contentType: "text/html; charset=utf-8", body: largeHTML, withEtag: true},
-		{name: "incompressible generated page with gzip", contentType: "image/png", body: incompressible, acceptEncoding: "gzip"},
-		{name: "chunked generated page without etag", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip"},
+		{name: "small generated page with gzip", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip", withEtag: true, wantContentType: "text/html; charset=utf-8", wantContentLength: "35"},
+		{name: "small generated page with zstd", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "zstd", withEtag: true, wantContentType: "text/html; charset=utf-8", wantContentLength: "35"},
+		{name: "small generated page without compression", contentType: "text/html; charset=utf-8", body: smallHTML, withEtag: true, wantContentType: "text/html; charset=utf-8", wantContentLength: "35"},
+		{name: "large generated page with gzip", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "gzip", withEtag: true, wantEncoding: "gzip", wantContentType: "text/html; charset=utf-8"},
+		{name: "large generated page with zstd", contentType: "text/html; charset=utf-8", body: largeHTML, acceptEncoding: "zstd", withEtag: true, wantEncoding: "zstd", wantContentType: "text/html; charset=utf-8"},
+		{name: "large generated page without compression", contentType: "text/html; charset=utf-8", body: largeHTML, withEtag: true, wantContentType: "text/html; charset=utf-8"},
+		{name: "incompressible generated page with gzip", contentType: "image/png", body: incompressible, acceptEncoding: "gzip", wantContentType: "image/png"},
+		{name: "chunked generated page without etag", contentType: "text/html; charset=utf-8", body: smallHTML, acceptEncoding: "gzip", wantContentType: "text/html; charset=utf-8", wantContentLength: "35"},
+		{name: "uncompressed buffer-boundary page sets Content-Length", contentType: "image/png", body: boundaryBody, acceptEncoding: "gzip", wantContentType: "image/png", wantContentLength: "2048"},
+		{name: "error body without Content-Type with gzip", statusCode: http.StatusNotFound, body: notFoundBody, acceptEncoding: "gzip", wantContentType: "text/plain; charset=utf-8", wantContentLength: "13"},
+		{name: "error body without Content-Type with zstd", statusCode: http.StatusNotFound, body: notFoundBody, acceptEncoding: "zstd", wantContentType: "text/plain; charset=utf-8", wantContentLength: "13"},
+		{name: "error body without Content-Type without compression", statusCode: http.StatusNotFound, body: notFoundBody, wantContentType: "text/plain; charset=utf-8", wantContentLength: "13"},
+		{name: "explicit Content-Length smaller than minSize is preserved", contentType: "text/plain; charset=utf-8", contentLength: "5", body: []byte("hello"), acceptEncoding: "gzip", wantContentType: "text/plain; charset=utf-8", wantContentLength: "5"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			wantStatus := tt.statusCode
+			if wantStatus == 0 {
+				wantStatus = http.StatusOK
+			}
+
 			var logged bytes.Buffer
 			inner := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", tt.contentType)
+				if tt.contentType != "" {
+					w.Header().Set("Content-Type", tt.contentType)
+				}
+				if tt.contentLength != "" {
+					w.Header().Set("Content-Length", tt.contentLength)
+				}
+				w.WriteHeader(wantStatus)
 				_, _ = w.Write(tt.body)
 			}))
 			if tt.withEtag {
@@ -131,8 +153,8 @@ func TestGzipHeadDiscardsBody(t *testing.T) {
 
 			handler.ServeHTTP(rr, req)
 
-			if rr.Code != http.StatusOK {
-				t.Fatalf("HEAD /dir/ status = %d, want 200", rr.Code)
+			if rr.Code != wantStatus {
+				t.Fatalf("HEAD /dir/ status = %d, want %d", rr.Code, wantStatus)
 			}
 			if rr.Body.Len() != 0 {
 				t.Errorf("HEAD /dir/ body length = %d, want 0", rr.Body.Len())
@@ -140,7 +162,13 @@ func TestGzipHeadDiscardsBody(t *testing.T) {
 			if got := rr.Header().Get("Content-Encoding"); got != tt.wantEncoding {
 				t.Errorf("HEAD /dir/ Content-Encoding = %q, want %q", got, tt.wantEncoding)
 			}
-			wantLog := `HEAD "/dir/" (200; 0 bytes)`
+			if got := rr.Header().Get("Content-Type"); got != tt.wantContentType {
+				t.Errorf("HEAD /dir/ Content-Type = %q, want %q", got, tt.wantContentType)
+			}
+			if got := rr.Header().Get("Content-Length"); got != tt.wantContentLength {
+				t.Errorf("HEAD /dir/ Content-Length = %q, want %q", got, tt.wantContentLength)
+			}
+			wantLog := `HEAD "/dir/" (` + strconv.Itoa(wantStatus) + `; 0 bytes)`
 			if got := strings.TrimSpace(logged.String()); got != wantLog {
 				t.Errorf("HEAD /dir/ log = %q, want %q", got, wantLog)
 			}
