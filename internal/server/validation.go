@@ -83,14 +83,6 @@ func (s *Server) Validate() error {
 		}
 	}
 
-	// Validate custom 404 page
-	if s.CustomNotFoundPage != "" {
-		// A served folder that can't be looked up has a check of its own below
-		if _, _, err := s.resolveNotFoundPage(); err != nil && !errors.Is(err, errServedFolder) {
-			return &SettingError{Setting: "custom-404", Value: s.CustomNotFoundPage, Problem: s.notFoundPageProblem(err)}
-		}
-	}
-
 	// Validate max size for ETag
 	if s.ETagMaxSize == "" {
 		return errors.New("etag max size is required: set it with --etag-max-size")
@@ -151,6 +143,15 @@ func (s *Server) Validate() error {
 		return err
 	}
 
+	s.notFoundPage = nil
+	if s.CustomNotFoundPage != "" {
+		page, err := s.loadNotFoundPage()
+		if err != nil {
+			return &SettingError{Setting: "custom-404", Value: s.CustomNotFoundPage, Problem: s.notFoundPageProblem(err)}
+		}
+		s.notFoundPage = page
+	}
+
 	// Check that visitors can get the custom CSS file
 	if s.CustomCSS != "" {
 		// Requests are also refused for a hidden name before links are followed
@@ -186,6 +187,10 @@ func (s *Server) notFoundPageProblem(err error) string {
 
 	if errors.Is(err, errOutside) {
 		return "a link in the served folder leads to a file outside the served folder: copy the file into it, or give the path of the file itself"
+	}
+
+	if errors.Is(err, errOtherRoot) {
+		return err.Error()
 	}
 
 	if errors.Is(err, errUnsure) {

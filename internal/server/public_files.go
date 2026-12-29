@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,6 +18,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
+
+	"github.com/patrickdappollonio/http-server/internal/middlewares"
 )
 
 // A path that goes through more links than maxLinks, the limit Linux has, or
@@ -424,6 +428,134 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 		return nil, errPrivate
 	}
 	return info, nil
+}
+
+type notFoundPage struct {
+	body        []byte
+	modTime     time.Time
+	contentType string
+	etag        string
+}
+
+// loadNotFoundPage checks the custom 404 page and reads it into memory.
+func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
+	served, err := fullPath(s.Path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve served path %q: %w", s.Path, err)
+	}
+	page, err := fullPath(s.CustomNotFoundPage)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve custom 404 path %q: %w", s.CustomNotFoundPage, err)
+	}
+
+	return lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (*notFoundPage, error) {
+		links := linkTargets{}
+		location, boundary, releasePage, err := evalSetting(links, page, false)
+		if err != nil {
+			releasePage()
+			return nil, err
+		}
+		defer releasePage()
+
+		if s.isFiltered(filepath.Base(page)) || s.isFiltered(filepath.Base(location)) {
+			return nil, errPrivate
+		}
+		if err := s.checkPublicFile(os.Lstat(location)); err != nil {
+			return nil, err
+		}
+
+		// Clone links so links only on the way to the served folder aren't checked
+		// against the custom 404 page.
+		root, _, releaseRoot, err := evalSetting(maps.Clone(links), served, true)
+		if err != nil {
+			releaseRoot()
+			return nil, err
+		}
+		defer releaseRoot()
+
+		folder, err := os.Stat(root)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // caller formats with setting context
+		}
+
+		at, isInside := pathInFolder(root, folder, filepath.Dir(location))
+		inside := filepath.Join(at, filepath.Base(location))
+		if !isInside || s.hasFiltered(inside) {
+			for link, entry := range links {
+				if entry.target == "" {
+					continue
+				}
+				if _, held := pathInFolder(root, folder, filepath.Dir(link)); held {
+					if isInside {
+						return nil, errPrivate
+					}
+					return nil, errOutside
+				}
+			}
+		}
+
+		var f *os.File
+		switch {
+		case isInside:
+			f, err = useInside(root, inside, s.openFileIn)
+		case boundary != "":
+			rel, relErr := filepath.Rel(boundary, location)
+			if relErr != nil || !filepath.IsLocal(rel) {
+				return nil, errOtherRoot
+			}
+			f, err = useInside(boundary, rel, s.openFileIn)
+		default:
+			f, err = s.openChecked(os.Lstat, func(name string) (*os.File, error) {
+				return openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(name, flag, 0) })
+			}, location)
+		}
+		if err != nil {
+			return nil, withPath(err, location)
+		}
+		defer f.Close()
+
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, withPath(err, location)
+		}
+		body, err := io.ReadAll(f)
+		if err != nil {
+			return nil, withPath(err, location)
+		}
+
+		statusCode := cmp.Or(s.CustomNotFoundStatusCode, http.StatusNotFound)
+		var etag string
+		if s.hasETag(statusCode, int64(len(body))) {
+			etag = middlewares.EtagOf(body)
+		}
+
+		return &notFoundPage{
+			body:        body,
+			modTime:     fi.ModTime(),
+			contentType: cmp.Or(detectContentType(s.CustomNotFoundPage, body), "application/octet-stream"),
+			etag:        etag,
+		}, nil
+	})
+}
+
+// pathInFolder returns the relative path of folder inside root (or false if not inside),
+// matching by file identity as well as path for mounts and case-insensitive file systems.
+func pathInFolder(root string, rootInfo os.FileInfo, folder string) (string, bool) {
+	for above := folder; ; above = filepath.Dir(above) {
+		found := above == root
+		if !found {
+			named, err := os.Lstat(above)
+			found = err == nil && os.SameFile(named, rootInfo)
+		}
+		if found {
+			if inside, err := filepath.Rel(above, folder); err == nil {
+				return inside, true
+			}
+		}
+		if above == filepath.Dir(above) {
+			return "", false
+		}
+	}
 }
 
 // resolveNotFoundPage returns where the custom 404 page leads to: the served

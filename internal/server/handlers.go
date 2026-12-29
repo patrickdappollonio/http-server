@@ -101,30 +101,33 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.serveFile(0, f, currentPath, w, r)
+	s.serveFile(f, currentPath, w, r)
 }
 
-// serveNotFound answers with the custom "not found" page, if there is one.
+// serveNotFound answers with the custom "not found" page loaded at startup or reload, if any.
 func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
-	if s.CustomNotFoundPage == "" {
+	if s.notFoundPage == nil {
 		httpErrorf(http.StatusNotFound, w, "404 not found")
 		return
 	}
 
-	statusCode := s.CustomNotFoundStatusCode
-	if statusCode == 0 {
-		statusCode = http.StatusNotFound
-	}
+	page := s.notFoundPage
+	statusCode := cmp.Or(s.CustomNotFoundStatusCode, http.StatusNotFound)
 
-	f, err := s.openNotFoundPage()
-	if err != nil {
-		s.printRequestWarningf(r, "unable to open custom 404 page %q: %s", s.CustomNotFoundPage, err)
-		httpErrorf(http.StatusNotFound, w, "404 not found")
-		return
+	if fileutil.ShouldForceDownload(s.CustomNotFoundPage, s.ForceDownloadExtensions, s.SkipForceDownloadFiles) {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(s.CustomNotFoundPage)))
 	}
-	defer f.Close()
+	if page.etag != "" {
+		w.Header().Set("ETag", page.etag)
+	}
+	w.Header().Set("Content-Type", page.contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(page.body)))
+	w.Header().Set("Last-Modified", page.modTime.UTC().Format(http.TimeFormat))
+	w.WriteHeader(statusCode)
 
-	s.serveFile(statusCode, f, s.CustomNotFoundPage, w, r)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(page.body)
+	}
 }
 
 // printRequestWarningf prints a warning about r, with the tokens of r hidden in
@@ -279,7 +282,7 @@ func (s *Server) serveMarkdownText(f *os.File, location string, w http.ResponseW
 		return
 	}
 
-	s.serveFile(0, f, location, w, r)
+	s.serveFile(f, location, w, r)
 }
 
 // FileInfo represents a file's metadata for JSON output
@@ -304,7 +307,7 @@ func (s *Server) serveIndex(name, indexPath string, w http.ResponseWriter, r *ht
 	}
 	defer f.Close()
 
-	s.serveFile(0, f, indexPath, w, r)
+	s.serveFile(f, indexPath, w, r)
 	return true
 }
 
@@ -461,24 +464,49 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	s.servePage(content, page, w, r)
 }
 
-// serveFile serves a file with the appropriate headers, including support
-// for ETag and Last-Modified headers, as well as range requests.
-// If the status code is not 0, the whole file is sent with that status code,
-// whatever part or version of it the request asks for. The name and type sent
-// come from location, the path the file was requested by.
-func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.ResponseWriter, r *http.Request) {
+// detectContentType determines the Content-Type header value for location from its
+// extension, up to sniffSize bytes of sample, and detected text charset.
+func detectContentType(location string, sample []byte) string {
+	contentType := ctype.GetContentTypeForFilename(filepath.Base(location))
+	if len(sample) > sniffSize {
+		sample = sample[:sniffSize]
+	}
+
+	if contentType == "" && len(sample) > 0 {
+		if local := http.DetectContentType(sample); local != "application/octet-stream" {
+			contentType = local
+		}
+	}
+
+	charset := ""
+	if len(sample) > 0 && contentType != "" && !strings.HasPrefix(contentType, "application/octet-stream") {
+		if utf8.Valid(sample) {
+			charset = "utf-8"
+		} else {
+			res, err := chardet.NewTextDetector().DetectBest(sample)
+			if err == nil && res.Confidence > 50 && res.Charset != "" {
+				charset = res.Charset
+			}
+		}
+	}
+
+	if contentType != "" && charset != "" && contentType != "application/octet-stream" && !strings.Contains(contentType, "charset=") {
+		contentType += "; charset=" + charset
+	}
+
+	return contentType
+}
+
+// serveFile serves a file with ETag, Last-Modified, and range support.
+// The name and type sent come from location, the path the file was requested by.
+func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
 		s.serveReadError(err, location, w, r)
 		return
 	}
 
-	var contentType string
-	if local := ctype.GetContentTypeForFilename(filepath.Base(location)); local != "" {
-		contentType = local
-	}
-
-	tagged := s.hasETag(statusCode, fi.Size())
+	tagged := s.hasETag(0, fi.Size())
 	data := make([]byte, sniffSize)
 
 	// Several ranges are read by a goroutine that can outlive this call, so
@@ -514,32 +542,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		}
 	}()
 
-	// Only detect content type if we have content to examine
-	if contentType == "" && n > 0 {
-		if local := http.DetectContentType(data[:n]); local != "application/octet-stream" {
-			contentType = local
-		}
-	}
-
-	// Only attempt charset detection if we have content to examine
-	charset := ""
-	if n > 0 && contentType != "" && !strings.HasPrefix(contentType, "application/octet-stream") {
-		if utf8.Valid(data[:n]) {
-			charset = "utf-8"
-		} else {
-			res, err := chardet.NewTextDetector().DetectBest(data[:n])
-			if err == nil && res.Confidence > 50 && res.Charset != "" {
-				charset = res.Charset
-			}
-		}
-	}
-
-	if contentType != "" {
-		// Add charset for text-based content types only
-		if charset != "" && contentType != "application/octet-stream" {
-			contentType += "; charset=" + charset
-		}
-
+	if contentType := detectContentType(location, data[:n]); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
 
@@ -559,21 +562,7 @@ func (s *Server) serveFile(statusCode int, f *os.File, location string, w http.R
 		w.Header().Set("ETag", etag)
 	}
 
-	// Check if the caller changed the status code, if not, simply call
-	// the appropriate handler/
-	if statusCode == 0 {
-		http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), content)
-		return
-	}
-
-	w.Header().Set("Content-Type", cmp.Or(contentType, "application/octet-stream"))
-	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-	w.Header().Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-	w.WriteHeader(statusCode)
-
-	if r.Method != http.MethodHead {
-		io.CopyN(w, content, fi.Size())
-	}
+	http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), content)
 }
 
 const (

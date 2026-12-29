@@ -27,6 +27,7 @@ type Server struct {
 	// Custom NOTFOUND setting
 	CustomNotFoundPage       string `flagName:"custom-404" sensitive:"false"`
 	CustomNotFoundStatusCode int    `flagName:"custom-404-code" sensitive:"true" validate:"omitempty,httpstatus"`
+	notFoundPage             *notFoundPage
 
 	// Basic auth settings
 	Username string `flagName:"username" sensitive:"true" validate:"omitempty,excluded_with=JWTSigningKey"`
