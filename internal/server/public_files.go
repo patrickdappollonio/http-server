@@ -85,7 +85,7 @@ func (s *Server) resolvePublic(name string) (string, string, string, func(), err
 		return "", "", "", noopRelease, fmt.Errorf("unable to generate absolute path for %q: %w", s.Path, err)
 	}
 
-	root, boundary, release, err := evalSetting(nil, served, true)
+	root, boundary, release, err := evalSetting(served, true)
 	if err != nil {
 		release()
 		if errors.Is(err, errOtherRoot) {
@@ -308,7 +308,7 @@ func metLink(folder *os.Root, err error) bool {
 
 var (
 	rootEscapeOnce sync.Once
-	rootEscapeErr  error
+	errRootEscape  error
 )
 
 // leavesRoot returns true if err is what root answers for a path leading out
@@ -322,10 +322,10 @@ func leavesRoot(root *os.Root, err error) bool {
 		var refusal *fs.PathError
 		_, absolute := root.Lstat(string(filepath.Separator))
 		if errors.As(absolute, &refusal) {
-			rootEscapeErr = refusal.Err
+			errRootEscape = refusal.Err
 		}
 	})
-	return rootEscapeErr != nil && errors.Is(err, rootEscapeErr)
+	return errRootEscape != nil && errors.Is(err, errRootEscape)
 }
 
 // statPublic describes the file or folder that name leads to.
@@ -677,6 +677,7 @@ func pathInFolder(root string, rootInfo os.FileInfo, folder, folderBoundary stri
 	}
 }
 
+//nolint:ireturn // os.FileInfo is what stat calls return
 func lstatMaybeBoundary(folderBoundary, above string) (os.FileInfo, error) {
 	if folderBoundary != "" {
 		if rel, err := filepath.Rel(folderBoundary, above); err == nil && filepath.IsLocal(rel) {
@@ -785,7 +786,7 @@ func resolveRulesFile(servedPath string) (fileTarget, func(), error) {
 	if err != nil {
 		return fileTarget{}, noopRelease, err
 	}
-	root, boundary, release, err := evalSetting(nil, served, false)
+	root, boundary, release, err := evalSetting(served, false)
 	if err != nil {
 		release()
 		return fileTarget{}, noopRelease, err
@@ -1368,8 +1369,8 @@ func fullPath(location string) (string, error) {
 
 // evalSetting resolves location and returns the resolved path, any other-process
 // root boundary it entered, and a release function for pinned /proc descriptors.
-func evalSetting(links linkTargets, location string, pinNew bool) (string, string, func(), error) {
-	resolved, boundary, _, release, err := evalSettingWith(links, location, nil, pinOptions{pinLocal: pinNew, persist: pinNew})
+func evalSetting(location string, pinNew bool) (string, string, func(), error) {
+	resolved, boundary, _, release, err := evalSettingWith(nil, location, nil, pinOptions{pinLocal: pinNew, persist: pinNew})
 	return resolved, boundary, release, err
 }
 

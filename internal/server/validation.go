@@ -226,7 +226,7 @@ func OtherRootProblem(location string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	_, _, release, err := evalSetting(nil, served, false)
+	_, _, release, err := evalSetting(served, false)
 	release()
 	if errors.Is(err, errOtherRoot) {
 		return err.Error(), true
@@ -240,7 +240,7 @@ func (s *Server) validateServedFolder() error {
 	served, err := fullPath(s.Path)
 	if err == nil {
 		_, err = lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (struct{}, error) {
-			root, boundary, release, err := evalSetting(nil, served, true)
+			root, boundary, release, err := evalSetting(served, true)
 			if err != nil {
 				release()
 				return struct{}{}, err

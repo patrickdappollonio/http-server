@@ -48,7 +48,7 @@ func (s *Server) readRedirectionsFile() ([]byte, *LoadedFile, error) {
 	}
 
 	result, err := lookAgain(func(err error) bool { return errors.Is(err, errReplaced) }, func() (loadedContent, error) {
-		root, boundary, release, err := evalSetting(nil, served, true)
+		root, boundary, release, err := evalSetting(served, true)
 		if err != nil {
 			return loadedContent{}, err
 		}

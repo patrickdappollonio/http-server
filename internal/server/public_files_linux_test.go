@@ -1790,7 +1790,7 @@ func TestFolderOfAContainerThatEndsAsTheServerStartsIsNotTakenFromThisOne(t *tes
 			servers.Go(func() {
 				for {
 					keptLinks.Clear()
-					root, _, release, err := evalSetting(nil, path, true)
+					root, _, release, err := evalSetting(path, true)
 					release()
 					if err == nil && root == served {
 						t.Errorf("the path of the folder of that container led to %q in round %d, a folder of this one", root, round)
@@ -2899,7 +2899,7 @@ func TestCustomNotFoundPageInServedProcRoot(t *testing.T) {
 
 	t.Run("page borrows served pin instead of rereading keptLinks", func(t *testing.T) {
 		pagePath := filepath.Join(proc1, "404.html")
-		_, _, release, err := evalSetting(nil, proc3, true)
+		_, _, release, err := evalSetting(proc3, true)
 		if err != nil {
 			t.Fatal(err)
 		}
