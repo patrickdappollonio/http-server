@@ -826,25 +826,48 @@ func TestRedirectionsLinkInsideAnotherProcessRootIsRefused(t *testing.T) {
 	})
 }
 
-// Loading _redirections at startup and on reload must work when the served
-// folder and _redirections are readable under another process's root even if
-// that root or an ancestor folder above the served folder is execute-only.
+// Loading, stating, and opening _redirections at startup and on reload must
+// work when the served folder and _redirections are readable under another
+// process's root even if that root or any ancestor (including the immediate
+// parent of a linked rules file) is execute-only.
 func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing.T) {
 	tests := []struct {
-		name     string
-		relSite  string
-		lockPath func(container string) string
+		name       string
+		relSite    string
+		linkTarget string
+		relRules   string
+		lockPath   func(container string) string
 	}{
 		{
-			name:    "execute-only ancestor above served folder",
-			relSite: "/restricted/site",
+			name:     "execute-only ancestor above served folder",
+			relSite:  "/restricted/site",
+			relRules: "/restricted/site/_redirections",
 			lockPath: func(container string) string {
 				return filepath.Join(container, "restricted")
 			},
 		},
 		{
-			name:    "execute-only container root",
-			relSite: "/site",
+			name:     "execute-only container root",
+			relSite:  "/site",
+			relRules: "/site/_redirections",
+			lockPath: func(container string) string {
+				return container
+			},
+		},
+		{
+			name:       "redirections link into execute-only parent folder",
+			relSite:    "/restricted/site",
+			linkTarget: "../rules",
+			relRules:   "/restricted/rules",
+			lockPath: func(container string) string {
+				return filepath.Join(container, "restricted")
+			},
+		},
+		{
+			name:       "redirections link into execute-only container root",
+			relSite:    "/site",
+			linkTarget: "../rules",
+			relRules:   "/rules",
 			lockPath: func(container string) string {
 				return container
 			},
@@ -855,10 +878,16 @@ func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing
 		t.Run(tt.name, func(t *testing.T) {
 			container := t.TempDir()
 			siteDir := filepath.Join(container, filepath.FromSlash(tt.relSite))
-			writeFiles(t, siteDir, map[string]string{
-				"page.txt":      "page",
-				"_redirections": "/old /first temporary\n",
-			})
+			rulesFile := filepath.Join(container, filepath.FromSlash(tt.relRules))
+			writeFiles(t, siteDir, map[string]string{"page.txt": "page"})
+			writeFiles(t, filepath.Dir(rulesFile), map[string]string{filepath.Base(rulesFile): "/old /first temporary\n"})
+			if tt.linkTarget != "" {
+				link(t, tt.linkTarget, siteDir, "_redirections")
+			}
+			rulesInfo, err := os.Stat(rulesFile)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			pid, _ := otherRoot(t, container)
 			locked := tt.lockPath(container)
@@ -896,7 +925,33 @@ func TestRedirectionsLoadUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testing
 				t.Errorf("GET /old after startup = %d to %q, want /first", got.status, got.header.Get("Location"))
 			}
 
-			writeFiles(t, siteDir, map[string]string{"_redirections": "/old /second temporary\n"})
+			target := privatePath{location: servedPath, rulesDir: true}
+			statInfo, err := statPrivatePath(target)
+			if err != nil {
+				t.Errorf("statPrivatePath(%q) = %v, want nil", servedPath, err)
+			} else if !os.SameFile(statInfo, rulesInfo) {
+				t.Errorf("statPrivatePath(%q) returned unexpected file identity", servedPath)
+			}
+
+			opened, err := openPrivatePath(target, nil)
+			if err != nil {
+				t.Errorf("openPrivatePath(%q) = %v, want nil", servedPath, err)
+			} else if opened == nil {
+				t.Errorf("openPrivatePath(%q) = nil, want loaded rules file", servedPath)
+			} else {
+				t.Cleanup(func() {
+					if opened.file != nil {
+						opened.file.Close()
+					}
+				})
+				if !os.SameFile(opened.info, rulesInfo) {
+					t.Errorf("openPrivatePath(%q) returned unexpected file identity", servedPath)
+				}
+			}
+
+			if err := os.WriteFile(rulesFile, []byte("/old /second temporary\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			earlier := len(logged.String())
 			site.reload(load, nil)
 			if text := logged.String()[earlier:]; !strings.Contains(text, "Reload applied") {
@@ -931,6 +986,22 @@ func TestCustomNotFoundPageUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testi
 			name:    "execute-only container root",
 			relSite: "/site",
 			relPage: "/pages/404.html",
+			lockPath: func(container string) string {
+				return container
+			},
+		},
+		{
+			name:    "execute-only immediate parent of custom 404 page",
+			relSite: "/site",
+			relPage: "/restricted/404.html",
+			lockPath: func(container string) string {
+				return filepath.Join(container, "restricted")
+			},
+		},
+		{
+			name:    "custom 404 page directly in execute-only container root",
+			relSite: "/site",
+			relPage: "/404.html",
 			lockPath: func(container string) string {
 				return container
 			},
@@ -990,6 +1061,183 @@ func TestCustomNotFoundPageUnderExecuteOnlyAncestorInAnotherProcessRoot(t *testi
 			}
 			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "second page" {
 				t.Errorf("GET /missing after reload = %d %q, want 404 %q", got.status, got.body, "second page")
+			}
+		})
+	}
+}
+
+// Swapping an ancestor directory inside another process's root with a full-path
+// symlink to a host directory must never cause custom-404 or _redirections
+// loading, stating, or opening to read or match host files.
+func TestSwappingAncestorInAnotherProcessRootNeverOpensHostFiles(t *testing.T) {
+	t.Run("custom 404 page outside served folder", func(t *testing.T) {
+		const containerBody, hostSecret = "container 404", "host secret 404"
+
+		hostDir := t.TempDir()
+		writeFiles(t, hostDir, map[string]string{"404.html": hostSecret})
+
+		container := t.TempDir()
+		writeFiles(t, container, map[string]string{
+			"site/page.txt":      "page",
+			"pages/sub/404.html": containerBody,
+		})
+		link(t, hostDir, filepath.Join(container, "pages"), "sub.link")
+
+		pid, _ := otherRoot(t, container)
+		servedPath := fmt.Sprintf("/proc/%d/root/site", pid)
+		customPage := fmt.Sprintf("/proc/%d/root/pages/sub/404.html", pid)
+
+		keepExchanging(t, filepath.Join(container, "pages", "sub"), filepath.Join(container, "pages", "sub.link"))
+
+		var successes atomic.Int64
+		var wg sync.WaitGroup
+		deadline := time.Now().Add(3 * time.Second)
+		for range 4 {
+			wg.Go(func() {
+				s := &Server{
+					Path:               servedPath,
+					CustomNotFoundPage: customPage,
+					ETagMaxSize:        "5M",
+					LogOutput:          io.Discard,
+				}
+				for i := 0; !t.Failed() && (i < 150 || (successes.Load() == 0 && time.Now().Before(deadline))); i++ {
+					page, err := s.loadNotFoundPage()
+					if err != nil {
+						if strings.Contains(err.Error(), hostSecret) {
+							t.Errorf("loadNotFoundPage() error leaked host content: %v", err)
+							return
+						}
+						continue
+					}
+					if string(page.body) != containerBody {
+						t.Errorf("loadNotFoundPage() body = %q, want %q", string(page.body), containerBody)
+						return
+					}
+					successes.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+
+		if !t.Failed() && successes.Load() == 0 {
+			t.Error("loadNotFoundPage() succeeded 0 times during concurrent ancestor swaps")
+		}
+	})
+
+	redirectionsTests := []struct {
+		name  string
+		setup func(t *testing.T, container, hostDir string) (relSite, swapDir, swapLink, containerRules, hostRules string)
+	}{
+		{
+			name: "redirections inside served folder",
+			setup: func(t *testing.T, container, hostDir string) (string, string, string, string, string) {
+				t.Helper()
+				writeFiles(t, hostDir, map[string]string{
+					"site/page.txt":      "page",
+					"site/_redirections": "/old /host-secret temporary\n",
+				})
+				writeFiles(t, container, map[string]string{
+					"a/sub/site/page.txt":      "page",
+					"a/sub/site/_redirections": "/old /container temporary\n",
+				})
+				link(t, hostDir, filepath.Join(container, "a"), "sub.link")
+				return "/a/sub/site",
+					filepath.Join(container, "a", "sub"),
+					filepath.Join(container, "a", "sub.link"),
+					filepath.Join(container, "a", "sub", "site", "_redirections"),
+					filepath.Join(hostDir, "site", "_redirections")
+			},
+		},
+		{
+			name: "redirections linked into sibling folder",
+			setup: func(t *testing.T, container, hostDir string) (string, string, string, string, string) {
+				t.Helper()
+				writeFiles(t, hostDir, map[string]string{
+					"rules": "/old /host-secret temporary\n",
+				})
+				writeFiles(t, container, map[string]string{
+					"site/page.txt":    "page",
+					"shared/sub/rules": "/old /container temporary\n",
+				})
+				link(t, "../shared/sub/rules", filepath.Join(container, "site"), "_redirections")
+				link(t, hostDir, filepath.Join(container, "shared"), "sub.link")
+				return "/site",
+					filepath.Join(container, "shared", "sub"),
+					filepath.Join(container, "shared", "sub.link"),
+					filepath.Join(container, "shared", "sub", "rules"),
+					filepath.Join(hostDir, "rules")
+			},
+		},
+	}
+
+	for _, tt := range redirectionsTests {
+		t.Run(tt.name, func(t *testing.T) {
+			const containerRulesBody = "/old /container temporary\n"
+
+			hostDir := t.TempDir()
+			container := t.TempDir()
+			relSite, swapDir, swapLink, containerRules, hostRules := tt.setup(t, container, hostDir)
+			containerInfo, err := os.Stat(containerRules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostInfo, err := os.Stat(hostRules)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			pid, _ := otherRoot(t, container)
+			servedPath := fmt.Sprintf("/proc/%d/root%s", pid, relSite)
+			keepExchanging(t, swapDir, swapLink)
+
+			var readOK, statOK, openOK atomic.Int64
+			var wg sync.WaitGroup
+			deadline := time.Now().Add(3 * time.Second)
+			target := privatePath{location: servedPath, rulesDir: true}
+
+			for range 4 {
+				wg.Go(func() {
+					s := &Server{Path: servedPath, ETagMaxSize: "5M", LogOutput: io.Discard}
+					for i := 0; !t.Failed() && (i < 150 || ((readOK.Load() == 0 || statOK.Load() == 0 || openOK.Load() == 0) && time.Now().Before(deadline))); i++ {
+						data, loaded, err := s.readRedirectionsFile()
+						if loaded != nil && loaded.file != nil {
+							loaded.file.Close()
+						}
+						if err == nil && loaded != nil {
+							if string(data) != containerRulesBody {
+								t.Errorf("readRedirectionsFile() body = %q, want %q", string(data), containerRulesBody)
+								return
+							}
+							readOK.Add(1)
+						}
+
+						info, err := statPrivatePath(target)
+						if err == nil {
+							if os.SameFile(info, hostInfo) || !os.SameFile(info, containerInfo) {
+								t.Errorf("statPrivatePath() matched host or unexpected file")
+								return
+							}
+							statOK.Add(1)
+						}
+
+						opened, err := openPrivatePath(target, nil)
+						if opened != nil && opened.file != nil {
+							opened.file.Close()
+						}
+						if err == nil && opened != nil {
+							if os.SameFile(opened.info, hostInfo) || !os.SameFile(opened.info, containerInfo) {
+								t.Errorf("openPrivatePath() opened host or unexpected file")
+								return
+							}
+							openOK.Add(1)
+						}
+					}
+				})
+			}
+			wg.Wait()
+
+			if !t.Failed() && (readOK.Load() == 0 || statOK.Load() == 0 || openOK.Load() == 0) {
+				t.Errorf("operations succeeded read=%d stat=%d open=%d, want >0 for each", readOK.Load(), statOK.Load(), openOK.Load())
 			}
 		})
 	}
