@@ -368,6 +368,9 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	)
 	for _, f := range list {
 		fi, err := dir.Lstat(f.Name())
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			s.printRequestWarningf(r, "unable to stat file %q: %s", f.Name(), err)
 			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
