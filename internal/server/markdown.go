@@ -272,6 +272,8 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 	return s.renderMarkdownFile(f)
 }
 
+var bannerLineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
 // generateBannerMarkdown generates the markdown needed to render the banner
 // in the directory listing page.
 func (s *Server) generateBannerMarkdown() (string, error) {
@@ -294,7 +296,7 @@ func (s *Server) generateBannerMarkdown() (string, error) {
 	md := goldmark.New(goldmark.WithParser(srvParser))
 
 	var buf bytes.Buffer
-	if err := md.Convert([]byte(strings.ReplaceAll(s.BannerMarkdown, "\n", "")), &buf); err != nil {
+	if err := md.Convert([]byte(bannerLineBreaks.Replace(s.BannerMarkdown)), &buf); err != nil {
 		return "", fmt.Errorf("unable to render banner markdown: %w", err)
 	}
 
