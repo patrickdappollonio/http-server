@@ -28,7 +28,9 @@ type routerSite struct {
 func startRouterSite(t *testing.T, s *Server, files map[string]string) *routerSite {
 	t.Helper()
 
-	s.Path = t.TempDir()
+	if s.Path == "" {
+		s.Path = t.TempDir()
+	}
 	for name, content := range files {
 		location := filepath.Join(s.Path, name)
 		if err := os.MkdirAll(filepath.Dir(location), 0o755); err != nil {
@@ -45,6 +47,13 @@ func startRouterSite(t *testing.T, s *Server, files map[string]string) *routerSi
 		s.PathPrefix = "/"
 	}
 	s.etagMaxSizeBytes = 1 << 20
+	if s.CustomNotFoundPage != "" {
+		s.Port = 5000
+		s.ETagMaxSize = "1M"
+		if err := s.Validate(); err != nil {
+			t.Fatalf("failed to validate server: %v", err)
+		}
+	}
 
 	if err := s.LoadRedirectionsIfEnabled(); err != nil {
 		t.Fatalf("failed to load redirections: %v", err)
@@ -1594,15 +1603,19 @@ func TestCacheControlBehindLogin(t *testing.T) {
 					headers = append(headers, "Authorization: Basic YWxpY2U6cGFzcw==")
 				}
 			}
-			site := startRouterSite(t, s, files)
 			if tt.custom404 {
+				s.Path = t.TempDir()
 				s.CustomNotFoundPage = filepath.Join(s.Path, "404.html")
 			}
+			site := startRouterSite(t, s, files)
 
 			res := site.get(t, tt.target, headers...)
 
 			if res.StatusCode != tt.wantStatus {
 				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, tt.wantStatus)
+			}
+			if tt.custom404 && res.Header.Get("Content-Length") != "4" {
+				t.Errorf("GET %s Content-Length = %q, want %q for the custom 404 page", tt.target, res.Header.Get("Content-Length"), "4")
 			}
 			if got := strings.Join(res.Header.Values("Cache-Control"), "; "); got != tt.want {
 				t.Errorf("GET %s has Cache-Control %q, want %q", tt.target, got, tt.want)

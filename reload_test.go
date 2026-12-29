@@ -1182,3 +1182,118 @@ func TestReloadLetsGoOfDeletedSettingsAndRules(t *testing.T) {
 		t.Errorf("the program holds %q open, want the old settings file that still has a name too", s.openFiles(t))
 	}
 }
+
+func TestReloadReadsTheCustomNotFoundPageAgain(t *testing.T) {
+	bin := loggingBuild(t)
+
+	t.Run("configured in the settings file", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{
+			".http-server.yaml":           "path: site\ncustom-404: pages/404.html\n",
+			"site/page.txt":               "page",
+			"pages/404.html":              "first custom page",
+			"pages/folder/file.txt":       "inside",
+			"pages/.http-server-404.html": "hidden",
+			"outside.html":                "outside secret",
+		}, nil)
+
+		wantNotFoundBody := func(when string, status int, want string) settingsResponse {
+			t.Helper()
+			got := s.visit(t, "/missing", "")
+			if got.Status != status || got.Body != want {
+				t.Errorf("%s: GET /missing = %d %q, want %d %q", when, got.Status, got.Body, status, want)
+			}
+			return got
+		}
+
+		wantNotFoundBody("at startup", http.StatusNotFound, "first custom page")
+
+		// Edits and deletions after startup do not change 404 responses until SIGUSR1.
+		s.write(t, "pages/404.html", "second custom page")
+		wantNotFoundBody("after editing on disk", http.StatusNotFound, "first custom page")
+
+		if err := os.Remove(filepath.Join(s.dir, "pages", "404.html")); err != nil {
+			t.Fatal(err)
+		}
+		wantNotFoundBody("after deleting on disk", http.StatusNotFound, "first custom page")
+
+		// A reload when the custom 404 file is missing is rejected and keeps the loaded page.
+		s.reload(t, reloadRejected)
+		wantNotFoundBody("after rejected reload for missing file", http.StatusNotFound, "first custom page")
+
+		// Once restored, SIGUSR1 loads the updated page.
+		s.write(t, "pages/404.html", "second custom page")
+		s.reload(t, reloadApplied)
+		wantNotFoundBody("after applied reload", http.StatusNotFound, "second custom page")
+
+		// Rejected reloads for invalid custom 404 targets keep serving the loaded page.
+		s.link(t, "../outside.html", "site/escape.html")
+		pipePath := filepath.Join(s.dir, "pages", "pipe.html")
+		if err := syscall.Mkfifo(pipePath, 0o644); err != nil {
+			t.Fatalf("failed to create named pipe: %v", err)
+		}
+		t.Cleanup(func() {
+			if w, err := os.OpenFile(pipePath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				w.Close()
+			}
+		})
+
+		for _, tc := range []struct {
+			name string
+			page string
+		}{
+			{"a folder", "pages/folder"},
+			{"a hidden name", "pages/.http-server-404.html"},
+			{"the settings file", ".http-server.yaml"},
+			{"a link inside the served folder pointing outside", "site/escape.html"},
+			{"a named pipe", "pages/pipe.html"},
+		} {
+			s.write(t, ".http-server.yaml", "path: site\ncustom-404: "+tc.page+"\n")
+			s.reload(t, reloadRejected)
+			wantNotFoundBody("after rejected reload for "+tc.name, http.StatusNotFound, "second custom page")
+		}
+
+		// Reloading with a new status code, content, and force-download-extensions updates all headers.
+		s.write(t, "pages/404.html", "third custom page")
+		s.write(t, ".http-server.yaml", "path: site\ncustom-404: pages/404.html\ncustom-404-code: 200\nforce-download-extensions: [html]\n")
+		s.reload(t, reloadApplied)
+
+		got := wantNotFoundBody("after reload with status 200", http.StatusOK, "third custom page")
+		if got.Header.Get("ETag") == "" {
+			t.Error("GET /missing after reload with status 200 has no ETag, want one")
+		}
+		if want := `attachment; filename="404.html"`; got.Header.Get("Content-Disposition") != want {
+			t.Errorf("GET /missing Content-Disposition = %q, want %q", got.Header.Get("Content-Disposition"), want)
+		}
+	})
+
+	t.Run("configured on the command line", func(t *testing.T) {
+		s := reloadStart(t, bin, map[string]string{
+			"site/page.txt": "page",
+			"pages/v1.html": "version one",
+			"pages/v2.html": "version two",
+		}, nil, "--path", "site", "--custom-404", "pages/v1.html")
+
+		if got := s.visit(t, "/missing", ""); got.Status != http.StatusNotFound || got.Body != "version one" {
+			t.Fatalf("GET /missing at startup = %d %q, want 404 %q", got.Status, got.Body, "version one")
+		}
+
+		// Swapping the path to a symlink pointing elsewhere does not change responses before SIGUSR1.
+		s.link(t, "v2.html", "pages/v1.html")
+		if got := s.visit(t, "/missing", ""); got.Status != http.StatusNotFound || got.Body != "version one" {
+			t.Errorf("GET /missing after symlink swap before reload = %d %q, want 404 %q", got.Status, got.Body, "version one")
+		}
+
+		s.reload(t, reloadApplied)
+		if got := s.visit(t, "/missing", ""); got.Status != http.StatusNotFound || got.Body != "version two" {
+			t.Errorf("GET /missing after reload = %d %q, want 404 %q", got.Status, got.Body, "version two")
+		}
+
+		if err := os.Remove(filepath.Join(s.dir, "pages", "v1.html")); err != nil {
+			t.Fatal(err)
+		}
+		s.reload(t, reloadRejected)
+		if got := s.visit(t, "/missing", ""); got.Status != http.StatusNotFound || got.Body != "version two" {
+			t.Errorf("GET /missing after rejected reload = %d %q, want 404 %q", got.Status, got.Body, "version two")
+		}
+	})
+}

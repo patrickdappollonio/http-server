@@ -657,6 +657,56 @@ func TestFullPathLinksAndStepsPastAnotherProcessRootAreRefused(t *testing.T) {
 				}
 			})
 		}
+
+		custom404Tests := []struct {
+			name  string
+			setup func(t *testing.T, container, hostPrivate string) string
+		}{
+			{
+				name: "custom 404 via full-path link to a server file",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					link(t, filepath.Join(hostPrivate, "key.txt"), container, "404.html")
+					return "/404.html"
+				},
+			},
+			{
+				name: "custom 404 via relative link stepping back past the container root",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					link(t, climbToHost(filepath.Join(hostPrivate, "key.txt")), container, "404.html")
+					return "/404.html"
+				},
+			},
+			{
+				name: "custom 404 stepping back past the container root directly",
+				setup: func(t *testing.T, container, hostPrivate string) string {
+					writeFiles(t, filepath.Join(container, "sub"), map[string]string{"a.txt": "a"})
+					return "/sub/" + climbToHost(filepath.Join(hostPrivate, "key.txt"))
+				},
+			},
+		}
+
+		for _, tt := range custom404Tests {
+			t.Run(tt.name, func(t *testing.T) {
+				hostPrivate := filepath.Join(t.TempDir(), "private")
+				writeFiles(t, hostPrivate, map[string]string{"key.txt": secret})
+				container := t.TempDir()
+				writeFiles(t, filepath.Join(container, "site"), map[string]string{"page.txt": "page"})
+				rel := tt.setup(t, container, hostPrivate)
+				pid, _ := otherRoot(t, container)
+
+				s := &Server{
+					Path:               fmt.Sprintf("/proc/%d/root/site", pid),
+					CustomNotFoundPage: fmt.Sprintf("/proc/%d/root%s", pid, rel),
+					Port:               5000,
+					ETagMaxSize:        "5M",
+					LogOutput:          io.Discard,
+				}
+				err := s.Validate()
+				if err == nil || !strings.Contains(err.Error(), `"custom-404"`) || !strings.Contains(err.Error(), "another process") {
+					t.Errorf("Validate() = %v, want a custom-404 error refusing the escape past another process's root", err)
+				}
+			})
+		}
 	})
 
 	t.Run("while running", func(t *testing.T) {
@@ -710,8 +760,8 @@ func TestFullPathLinksAndStepsPastAnotherProcessRootAreRefused(t *testing.T) {
 				}
 				tt.replace(t, container, hostPrivate)
 
-				if got := get(t, addr, "/key.txt"); got.status != http.StatusNotFound || got.body != "404 not found" {
-					t.Errorf("GET /key.txt = %d %q, want 404 %q", got.status, got.body, "404 not found")
+				if got := get(t, addr, "/key.txt"); got.status != http.StatusNotFound || got.body != "our 404" {
+					t.Errorf("GET /key.txt = %d %q, want 404 %q", got.status, got.body, "our 404")
 				}
 				if got := get(t, addr, "/?output=plain-list"); got.status != http.StatusNotFound || strings.Contains(got.body, "key.txt") {
 					t.Errorf("GET /?output=plain-list = %d %q, want 404 without listing", got.status, got.body)
@@ -1496,7 +1546,11 @@ func TestFolderOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *testing.T) {
 				if got := get(t, addr, "/page.txt"); got.status == http.StatusOK || strings.Contains(got.body, "container") {
 					t.Errorf("GET /page.txt %s = %d %q, want a 404 or an error", when, got.status, got.body)
 				}
-				if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "page") {
+				if tt.page {
+					if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "our page") || (got.status == http.StatusNotFound && got.body != "their page") {
+						t.Errorf("GET /missing %s = %d %q, want 404 with %q or an error without host content", when, got.status, got.body, "their page")
+					}
+				} else if got := get(t, addr, "/missing"); got.status < http.StatusBadRequest || strings.Contains(got.body, "page") {
 					t.Errorf("GET /missing %s = %d %q, want the plain 404 or an error", when, got.status, got.body)
 				}
 			}
@@ -1709,8 +1763,8 @@ func TestCustomNotFoundPageOfAProcessThatEndedIsNotTakenFromOneWithItsNumber(t *
 	stop()
 	waitingAs(t, pid, filepath.Join(parent, "private"))
 
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing after another process got the number = %d %q, want the plain 404", got.status, got.body)
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing after another process got the number = %d %q, want 404 with the startup custom page", got.status, got.body)
 	}
 }
 
@@ -1737,8 +1791,8 @@ func TestCustomNotFoundPageByAnotherPathOfTheServedFolderStaysPublic(t *testing.
 	}
 	link(t, "../private.html", served, "404.html")
 
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the startup custom page", got.status, got.body)
 	}
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "outside the served folder") {
 		t.Errorf("Validate() = %v, want an error that a link leads outside the served folder", err)
@@ -2070,10 +2124,10 @@ func TestCustomNotFoundPageOnAnotherFileSystemFollowsItsLinks(t *testing.T) {
 	link(t, "..data/404.html", volume, "404.html")
 	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(volume, "404.html")})
 
-	for _, version := range []struct{ folder, want string }{{"..v1", "first page"}, {"..v2", "second page"}} {
-		relink(t, version.folder, volume, "..data")
-		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != version.want {
-			t.Errorf("GET /missing with %s = %d %q, want 404 with %q", version.folder, got.status, got.body, version.want)
+	for _, version := range []string{"..v1", "..v2"} {
+		relink(t, version, volume, "..data")
+		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
+			t.Errorf("GET /missing with %s = %d %q, want 404 with %q", version, got.status, got.body, "first page")
 		}
 	}
 }

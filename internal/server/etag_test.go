@@ -589,10 +589,10 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 		{name: "file made shorter", target: "/file.txt", size: 1 << 20, change: shorten},
 		{name: "file made shorter for a visitor with an older compressed copy", target: "/file.txt", size: 1 << 20, known: `"0-gzip"`, change: shorten},
 		{name: "file above the ETag limit made shorter", target: "/file.txt", size: 6 << 20, change: shorten},
-		{name: "custom 404 page made shorter", target: "/missing", size: 1 << 20, change: shorten},
-		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten},
+		{name: "custom 404 page made shorter", target: "/missing", size: 1 << 20, change: shorten, complete: true},
+		{name: "custom 404 page sent as found made shorter", target: "/missing", size: 1 << 20, status: http.StatusOK, change: shorten, complete: true},
 		{name: "file rewritten in place", target: "/file.txt", size: 1 << 20, change: rewrite},
-		{name: "custom 404 page sent as found rewritten in place", target: "/missing", size: 1 << 20, status: http.StatusOK, change: rewrite},
+		{name: "custom 404 page sent as found rewritten in place", target: "/missing", size: 1 << 20, status: http.StatusOK, change: rewrite, complete: true},
 		{
 			name: "file with a token and a line break in its path made shorter", target: "/docs/" + token + "/new%0Aline.txt?token=" + token, file: "docs/" + token + "/new\nline.txt",
 			logged: `/docs/REDACTED/new\nline.txt?token=REDACTED`, named: "docs/REDACTED/new\nline.txt", size: 1 << 20, change: shorten,
@@ -677,12 +677,19 @@ func TestFileChangedWhileSentFailsTheDownload(t *testing.T) {
 					}
 
 					if tt.complete {
-						etag := etagOf(content)
-						if coding == "gzip" || coding == "zstd" {
-							etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
+						wantStatus := http.StatusOK
+						if tt.target == "/missing" && tt.status == 0 {
+							wantStatus = http.StatusNotFound
 						}
-						if err != nil || got.status != http.StatusOK || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
-							t.Errorf("the download = %d with ETag %q, %d bytes and error %v, want 200 with ETag %q and the %d bytes the file had", got.status, got.header.Get("ETag"), len(got.body), err, etag, len(content))
+						var etag string
+						if wantStatus == http.StatusOK {
+							etag = etagOf(content)
+							if coding == "gzip" || coding == "zstd" {
+								etag = strings.TrimSuffix(etag, `"`) + "-" + coding + `"`
+							}
+						}
+						if err != nil || got.status != wantStatus || got.header.Get("ETag") != etag || decoded(t, coding, got.body) != content {
+							t.Errorf("the download = %d with ETag %q, %d bytes and error %v, want %d with ETag %q and the %d bytes the file had", got.status, got.header.Get("ETag"), len(got.body), err, wantStatus, etag, len(content))
 						}
 						return
 					}

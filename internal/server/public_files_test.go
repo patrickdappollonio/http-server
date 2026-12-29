@@ -786,8 +786,8 @@ func TestCustomNotFoundPage(t *testing.T) {
 			}
 
 			relink(t, filepath.ToSlash(choose(t, served)), filepath.Dir(served), "404.html")
-			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-				t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing = %d %q, want 404 with the startup custom page", got.status, got.body)
 			}
 		})
 	}
@@ -998,32 +998,37 @@ func TestUnreadableFileAnswersWithoutDetails(t *testing.T) {
 	}
 
 	served := newSite(t, map[string]string{"page.txt": "page"})
-	for name, tt := range map[string]struct {
-		server *Server
-		target string
-	}{
-		"a requested file":    {&Server{Path: folder}, "/mem"},
-		"the custom 404 page": {&Server{Path: served, CustomNotFoundPage: folder + "/mem"}, "/missing"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var logged serverLog
-			tt.server.LogOutput = &logged
-			addr := startSite(t, tt.server)
+	t.Run("a requested file", func(t *testing.T) {
+		var logged serverLog
+		addr := startSite(t, &Server{Path: folder, LogOutput: &logged})
 
-			got := get(t, addr, tt.target)
-			if got.status != http.StatusInternalServerError {
-				t.Errorf("GET %s status = %d, want 500", tt.target, got.status)
+		got := get(t, addr, "/mem")
+		if got.status != http.StatusInternalServerError {
+			t.Errorf("GET /mem status = %d, want 500", got.status)
+		}
+		for _, detail := range []string{"/proc", "input/output error"} {
+			if strings.Contains(got.body, detail) {
+				t.Errorf("GET /mem = %q, want no mention of %q", got.body, detail)
 			}
-			for _, detail := range []string{"/proc", "input/output error"} {
-				if strings.Contains(got.body, detail) {
-					t.Errorf("GET %s = %q, want no mention of %q", tt.target, got.body, detail)
-				}
-				if !strings.Contains(logged.String(), detail) {
-					t.Errorf("GET %s logged %q, want it to mention %q", tt.target, logged.String(), detail)
-				}
+			if !strings.Contains(logged.String(), detail) {
+				t.Errorf("GET /mem logged %q, want it to mention %q", logged.String(), detail)
 			}
-		})
-	}
+		}
+	})
+
+	t.Run("the custom 404 page", func(t *testing.T) {
+		s := &Server{
+			Path:               served,
+			CustomNotFoundPage: folder + "/mem",
+			Port:               5000,
+			ETagMaxSize:        "5M",
+			LogOutput:          io.Discard,
+		}
+		err := s.Validate()
+		if err == nil || !strings.Contains(err.Error(), `"custom-404"`) || !strings.Contains(err.Error(), "input/output error") {
+			t.Errorf("Validate() with unreadable custom 404 page = %v, want a custom-404 error mentioning input/output error", err)
+		}
+	})
 }
 
 func TestListingWithAFolderNamedLikeAReadme(t *testing.T) {
@@ -1512,21 +1517,22 @@ func TestCustomNotFoundPageTheServerCannotReadIsNamedInTheLog(t *testing.T) {
 	parent := filepath.Dir(served)
 	writeFiles(t, parent, map[string]string{"404.html": "custom page"})
 	page := filepath.Join(parent, "404.html")
-	var logged serverLog
-	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: page, LogOutput: &logged})
+	s := &Server{Path: served, CustomNotFoundPage: page}
+	addr := startSite(t, s)
 
 	if err := os.Chmod(page, 0o000); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { os.Chmod(page, 0o644) })
 	if _, err := os.ReadFile(page); err == nil {
 		t.Skip("this user can read a file whatever its mode")
 	}
 
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the startup custom page", got.status, got.body)
 	}
-	if !strings.Contains(logged.String(), string(filepath.Separator)+"404.html: permission denied") {
-		t.Errorf("the log has %q, want it to name the page and the missing permission", logged.String())
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), string(filepath.Separator)+"404.html: permission denied") {
+		t.Errorf("Validate() = %v, want an error naming the page and permission denied", err)
 	}
 }
 
@@ -1583,19 +1589,19 @@ func TestCustomNotFoundPageBehindALinkInTheServedFolderStaysPublic(t *testing.T)
 			}
 			link(t, tt.linkTo, served, tt.replaced)
 
-			for _, target := range []string{"/missing", tt.own} {
-				if got := get(t, addr, target); got.status != http.StatusNotFound || got.body != "404 not found" {
-					t.Errorf("GET %s = %d %q, want the plain 404", target, got.status, got.body)
-				}
+			if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET /missing = %d %q, want 404 with the startup custom page", got.status, got.body)
 			}
-			if !strings.Contains(logged.String(), "unable to open custom 404 page") {
-				t.Errorf("the log has %q, want a warning about the custom 404 page", logged.String())
+			if got := get(t, addr, tt.own); got.status != http.StatusNotFound || got.body != "custom page" {
+				t.Errorf("GET %s = %d %q, want 404 with the startup custom page", tt.own, got.status, got.body)
 			}
 
 			if err := s.Validate(); err == nil || !strings.Contains(err.Error(), `"custom-404" setting cannot be used`) {
 				t.Errorf("Validate() = %v, want an error about the custom 404 page", err)
 			} else if tt.linkTo != ".http-server.d" && !strings.Contains(err.Error(), "outside the served folder") {
 				t.Errorf("Validate() = %q, want it to say that a link leads outside the served folder", err)
+			} else if tt.linkTo == ".http-server.d" && !strings.Contains(err.Error(), "hidden from visitors") {
+				t.Errorf("Validate() = %q, want it to say that the file is hidden from visitors", err)
 			}
 		})
 	}
@@ -1618,17 +1624,23 @@ func TestCustomNotFoundPageOutsideTheServedFolderFollowsLinks(t *testing.T) {
 		CustomNotFoundPage: filepath.Join(parent, "current", "errors", "404.html"),
 	})
 
-	wantPage := func(want string) {
+	wantPage := func(addr, want string) {
 		t.Helper()
 		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != want {
 			t.Errorf("GET /missing = %d %q, want 404 with %q", got.status, got.body, want)
 		}
 	}
-	wantPage("first page")
+	wantPage(addr, "first page")
 	relink(t, "v2", parent, "current")
-	wantPage("second page")
+	wantPage(addr, "first page")
 	writeFiles(t, parent, map[string]string{"shared/two/404.html": "changed page"})
-	wantPage("changed page")
+	wantPage(addr, "first page")
+
+	reloaded := startSite(t, &Server{
+		Path:               filepath.Join(parent, "current", "site"),
+		CustomNotFoundPage: filepath.Join(parent, "current", "errors", "404.html"),
+	})
+	wantPage(reloaded, "changed page")
 }
 
 // The link that --path names lies in the folder it leads to, and the page is
@@ -1706,18 +1718,31 @@ func TestCustomNotFoundPageWhileTheServedFolderIsMissing(t *testing.T) {
 }
 
 // The page is a file of the served folder, which Kubernetes switches to a new
-// version by re-pointing a link in it.
+// version by re-pointing a link in it. Without a reload, 404 responses stay at
+// the copy read at startup even after the link changes or the old file is gone.
 func TestCustomNotFoundPageInAServedMountShowsItsNewVersion(t *testing.T) {
 	served := newSite(t, map[string]string{"..v1/404.html": "first page", "..v2/404.html": "second page"})
 	link(t, "..v1", served, "..data")
 	link(t, "..data/404.html", served, "404.html")
 	addr := startSite(t, &Server{Path: served, CustomNotFoundPage: filepath.Join(served, "404.html")})
 
-	for _, version := range []struct{ folder, want string }{{"..v1", "first page"}, {"..v2", "second page"}} {
-		relink(t, version.folder, served, "..data")
-		if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != version.want {
-			t.Errorf("GET /missing with %s = %d %q, want 404 with %q", version.folder, got.status, got.body, version.want)
-		}
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
+		t.Fatalf("GET /missing = %d %q, want 404 with %q", got.status, got.body, "first page")
+	}
+
+	relink(t, "..v2", served, "..data")
+	if err := os.RemoveAll(filepath.Join(served, "..v1")); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
+		t.Errorf("GET /missing after swap = %d %q, want 404 with %q", got.status, got.body, "first page")
+	}
+
+	if err := os.Remove(filepath.Join(served, "404.html")); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "first page" {
+		t.Errorf("GET /missing after deleting page = %d %q, want 404 with %q", got.status, got.body, "first page")
 	}
 }
 
@@ -1792,6 +1817,7 @@ func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 		wantLength string
 	}{
 		{name: "a page", file: "404.html", content: page, wantType: "text/html; charset=utf-8", wantLength: "12000"},
+		{name: "a sniffed HTML page", file: "404-sniffed", content: "<h1>custom page</h1>\n", wantType: "text/html; charset=utf-8", wantLength: "21"},
 		{name: "a page of an unknown type", file: "404", content: strings.Repeat("\x00\x01", 3000), wantType: "application/octet-stream", wantLength: "6000"},
 		{name: "an empty page", file: "404", wantType: "application/octet-stream", wantLength: "0"},
 	}
@@ -1873,4 +1899,22 @@ func TestCustomNotFoundPageIsSentWhole(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("force-download-extensions sets Content-Disposition", func(t *testing.T) {
+		served := newSite(t, map[string]string{"page.txt": "page"})
+		writeFiles(t, filepath.Dir(served), map[string]string{"404.html": "custom page"})
+		addr := startSite(t, &Server{
+			Path:                    served,
+			CustomNotFoundPage:      filepath.Join(filepath.Dir(served), "404.html"),
+			ForceDownloadExtensions: []string{"html"},
+		})
+
+		got := get(t, addr, "/missing")
+		if got.status != http.StatusNotFound || got.body != "custom page" {
+			t.Fatalf("GET /missing = %d %q, want 404 with %q", got.status, got.body, "custom page")
+		}
+		if want := `attachment; filename="404.html"`; got.header.Get("Content-Disposition") != want {
+			t.Errorf("GET /missing Content-Disposition = %q, want %q", got.header.Get("Content-Disposition"), want)
+		}
+	})
 }

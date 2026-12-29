@@ -101,8 +101,8 @@ func TestCustomNotFoundPageIsNotAPipe(t *testing.T) {
 	}
 
 	relink(t, "pipe.html", parent, "404.html")
-	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "404 not found" {
-		t.Errorf("GET /missing = %d %q, want the plain 404", got.status, got.body)
+	if got := get(t, addr, "/missing"); got.status != http.StatusNotFound || got.body != "custom page" {
+		t.Errorf("GET /missing = %d %q, want 404 with the startup custom page", got.status, got.body)
 	}
 }
 
