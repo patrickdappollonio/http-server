@@ -272,17 +272,8 @@ type trackingWriter struct {
 }
 
 func (t *trackingWriter) Write(p []byte) (int, error) {
-	if len(p) > 0 {
-		t.started = true
-	}
+	t.started = true
 	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
-}
-
-func (t *trackingWriter) WriteString(s string) (int, error) {
-	if len(s) > 0 {
-		t.started = true
-	}
-	return io.WriteString(t.w, s) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
 // sizedHash is a hash that counts what is written to it.
@@ -714,6 +705,9 @@ func (c *steadyContent) check() error {
 	for waited := time.Duration(0); ; waited += growCheck {
 		now, err := c.f.Stat()
 		if err != nil {
+			if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+				err = pathErr.Err
+			}
 			return fmt.Errorf("failed to stat file: %w", err)
 		}
 
