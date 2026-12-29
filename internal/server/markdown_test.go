@@ -2,6 +2,8 @@ package server
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -503,6 +505,9 @@ func TestMarkdownOverALimitIsServedAsText(t *testing.T) {
 			if strings.Contains(got.body, `class="markdown-body"`) {
 				t.Errorf("GET /folder/ shows the README, want only the files")
 			}
+			if got := got.header.Get("Cache-Control"); got != cacheControl {
+				t.Errorf("GET /folder/ Cache-Control = %q, want %q", got, cacheControl)
+			}
 			wantLimitWarnings(t, logged.String(), tt.reason, 2)
 		})
 	}
@@ -680,9 +685,10 @@ func wantLimitWarnings(t *testing.T, logged, reason string, want int) {
 	if len(warnings) != want {
 		t.Errorf("the log has %d warnings, want %d: %q", len(warnings), want, warnings)
 	}
+	wantPath := filepath.Join("folder", "README.md")
 	for _, line := range warnings {
-		if !strings.Contains(line, "README.md") || !strings.Contains(line, reason) {
-			t.Errorf("the log says %q, want README.md and %q in it", line, reason)
+		if !strings.Contains(line, wantPath) || !strings.Contains(line, reason) || strings.Contains(line, "/proc/self/fd/") {
+			t.Errorf("the log says %q, want %q and %q without /proc/self/fd/ in it", line, wantPath, reason)
 		}
 	}
 }
@@ -831,5 +837,294 @@ func TestBannerLineBreaksSeparateWords(t *testing.T) {
 				t.Errorf("GET / body still contains carriage return: %q", got.body)
 			}
 		})
+	}
+}
+
+func TestMarkdownBusyErrorIsNotReusedByOverlappingRequests(t *testing.T) {
+	t.Run("turn wait timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			oldQuickTurns := quickTurns
+			quickTurns = make(chan struct{}, 1)
+			quickTurns <- struct{}{}
+			defer func() { quickTurns = oldQuickTurns }()
+
+			source := []byte("# busy turn wait\n")
+			settings := markdownSettings{maxBytes: 128 << 10}
+			version := versionOf(source, settings)
+			defer deleteVersion(version)
+
+			firstErr := make(chan error, 1)
+			go func() {
+				_, release, err := markdownPageOf(source, settings)
+				release()
+				firstErr <- err
+			}()
+			synctest.Wait()
+
+			drawnPages.Lock()
+			firstPage := drawnPages.byVersion[version]
+			if firstPage != nil {
+				// Simulate an overlapping request still holding firstPage across keep returning.
+				firstPage.users++
+			}
+			drawnPages.Unlock()
+			if firstPage == nil {
+				t.Fatal("first request did not register a page while waiting for a turn")
+			}
+
+			time.Sleep(maxTurnWait)
+			synctest.Wait()
+			if err := <-firstErr; !errors.Is(err, errServerBusy) {
+				t.Fatalf("first markdownPageOf error = %v, want %v", err, errServerBusy)
+			}
+
+			<-quickTurns
+			content, release, err := markdownPageOf(source, settings)
+			if err != nil {
+				t.Errorf("overlapping markdownPageOf after errServerBusy = %v, want nil", err)
+			} else if !strings.Contains(string(content), "busy turn wait") {
+				t.Errorf("rendered page = %q, want heading text", content)
+			}
+
+			drawnPages.Lock()
+			secondPage := drawnPages.byVersion[version]
+			firstPage.users--
+			firstPage.drop(version)
+			afterDrop := drawnPages.byVersion[version]
+			drawnPages.Unlock()
+
+			if err == nil && secondPage != nil && afterDrop != secondPage {
+				t.Errorf("dropping old busy page removed replacement entry: got %p, want %p", afterDrop, secondPage)
+			}
+			release()
+			time.Sleep(pageLife + time.Second)
+		})
+	})
+
+	t.Run("oversized page while cache is full", func(t *testing.T) {
+		source := []byte("# busy cache full\n")
+		settings := markdownSettings{maxBytes: 128 << 10}
+		version := versionOf(source, settings)
+		blockerVersion := versionOf([]byte("# blocker\n"), settings)
+		defer deleteVersion(version)
+		defer deleteVersion(blockerVersion)
+
+		blockerSize := int64(maxHeldInFiles+1) * settings.maxBytes
+		firstPage := &markdownPage{
+			draw:  func() ([]byte, error) { return nil, errServerBusy },
+			users: 1,
+		}
+		drawnPages.Lock()
+		drawnPages.byVersion[blockerVersion] = &markdownPage{size: blockerSize, users: 1}
+		drawnPages.size += blockerSize
+		drawnPages.byVersion[version] = firstPage
+		drawnPages.Unlock()
+
+		keepErr := firstPage.keep(version, ordinaryPage+1, nil)
+		if !errors.Is(keepErr, errServerBusy) {
+			t.Fatalf("keep error = %v, want %v", keepErr, errServerBusy)
+		}
+
+		drawnPages.Lock()
+		if blocker := drawnPages.byVersion[blockerVersion]; blocker != nil {
+			blocker.users--
+			blocker.drop(blockerVersion)
+		}
+		drawnPages.Unlock()
+
+		content, release, err := markdownPageOf(source, settings)
+		defer release()
+		if err != nil {
+			t.Errorf("overlapping markdownPageOf after full-cache errServerBusy = %v, want nil", err)
+		} else if !strings.Contains(string(content), "busy cache full") {
+			t.Errorf("rendered page = %q, want heading text", content)
+		}
+
+		drawnPages.Lock()
+		firstPage.users--
+		firstPage.drop(version)
+		drawnPages.Unlock()
+	})
+}
+
+func TestMarkdownPanicDoesNotPoisonVersion(t *testing.T) {
+	source := []byte("# panic recovery\n")
+	settings := markdownSettings{maxBytes: 128 << 10}
+	version := versionOf(source, settings)
+	defer deleteVersion(version)
+
+	panicked := make(chan any, 1)
+	drawnPages.Lock()
+	drawnPages.byVersion[version] = &markdownPage{
+		draw: func() ([]byte, error) { panic("boom") },
+	}
+	drawnPages.Unlock()
+
+	func() {
+		defer func() { panicked <- recover() }()
+		_, release, _ := markdownPageOf(source, settings)
+		release()
+	}()
+	if got := <-panicked; got != "boom" {
+		t.Fatalf("first call recovered %v, want %q", got, "boom")
+	}
+
+	var (
+		content []byte
+		release func()
+		err     error
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("second markdownPageOf after panic panicked again: %v", r)
+			}
+		}()
+		content, release, err = markdownPageOf(source, settings)
+	}()
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		t.Fatalf("second markdownPageOf after panic error = %v, want nil", err)
+	}
+	if !strings.Contains(string(content), "panic recovery") {
+		t.Errorf("second markdownPageOf content = %q, want heading text", content)
+	}
+}
+
+func TestMarkdownStaleTimerDoesNotEvictNewEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		source := []byte("# stale timer\n")
+		settings := markdownSettings{maxBytes: 128 << 10}
+		version := versionOf(source, settings)
+		defer deleteVersion(version)
+
+		_, release1, err := markdownPageOf(source, settings)
+		if err != nil {
+			t.Fatalf("first markdownPageOf error = %v, want nil", err)
+		}
+		release1()
+
+		time.Sleep(pageLife / 2)
+		drawnPages.Lock()
+		firstPage := drawnPages.byVersion[version]
+		if firstPage != nil {
+			firstPage.drop(version)
+		}
+		drawnPages.Unlock()
+
+		_, release2, err := markdownPageOf(source, settings)
+		if err != nil {
+			t.Fatalf("second markdownPageOf error = %v, want nil", err)
+		}
+		release2()
+
+		drawnPages.Lock()
+		secondPage := drawnPages.byVersion[version]
+		drawnPages.Unlock()
+		if secondPage == nil || secondPage == firstPage {
+			t.Fatalf("second page = %p (first = %p), want a distinct cached page", secondPage, firstPage)
+		}
+
+		// Advance past firstPage's expiration but before secondPage's expiration.
+		time.Sleep(pageLife/2 + 5*time.Second)
+		drawnPages.Lock()
+		kept := drawnPages.byVersion[version]
+		drawnPages.Unlock()
+		if kept != secondPage {
+			t.Errorf("page at old timer expiry = %p, want %p", kept, secondPage)
+		}
+
+		// Advance past secondPage's expiration so its own timer still cleans it up.
+		time.Sleep(pageLife / 2)
+		drawnPages.Lock()
+		expired := drawnPages.byVersion[version]
+		drawnPages.Unlock()
+		if expired != nil {
+			t.Errorf("page after new timer expiry = %p, want nil", expired)
+		}
+	})
+}
+
+func TestMarkdownBusySetsNoStore(t *testing.T) {
+	for _, target := range []string{"/folder/README.md", "/folder/"} {
+		t.Run(target, func(t *testing.T) {
+			var logged serverLog
+			s := &Server{
+				Path:      newSite(t, map[string]string{"folder/README.md": "# busy " + target + "\n", "folder/notes.txt": "notes"}),
+				LogOutput: &logged,
+			}
+			startSite(t, s)
+			site := s.router()
+
+			synctest.Test(t, func(t *testing.T) {
+				oldQuickTurns := quickTurns
+				quickTurns = make(chan struct{}, 1)
+				quickTurns <- struct{}{}
+				defer func() { quickTurns = oldQuickTurns }()
+
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					site.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+					close(done)
+				}()
+				synctest.Wait()
+
+				time.Sleep(maxTurnWait)
+				synctest.Wait()
+				<-done
+
+				if rec.Code != http.StatusOK {
+					t.Errorf("GET %s status = %d, want 200", target, rec.Code)
+				}
+				if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+					t.Errorf("GET %s Cache-Control = %q, want %q", target, got, "no-store")
+				}
+				wantLimitWarnings(t, logged.String(), "busy", 1)
+			})
+		})
+	}
+}
+
+func TestMarkdownReadErrorIncludesServedPath(t *testing.T) {
+	var logged serverLog
+	s := &Server{Path: t.TempDir(), PathPrefix: "/", LogOutput: &logged, markdownMaxBytes: 128 << 10}
+	var err error
+	s.templates, err = s.generateTemplates()
+	if err != nil {
+		t.Fatalf("generateTemplates error = %v", err)
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "fd-*.md")
+	if err != nil {
+		t.Fatalf("CreateTemp error = %v", err)
+	}
+	f.Close()
+
+	location := filepath.Join(s.Path, "docs", "guide.md")
+	rec := httptest.NewRecorder()
+	s.serveMarkdown(f, location, rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/docs/guide.md", nil))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("serveMarkdown status = %d, want 500", rec.Code)
+	}
+	got := logged.String()
+	if !strings.Contains(got, location) || strings.Contains(got, "/proc/self/fd/") {
+		t.Errorf("serveMarkdown logged %q, want served path %q without /proc/self/fd/", got, location)
+	}
+}
+
+func versionOf(source []byte, settings markdownSettings) markdownVersion {
+	return markdownVersion{markdownSettings: settings, content: sha256.Sum256(source)}
+}
+
+func deleteVersion(version markdownVersion) {
+	drawnPages.Lock()
+	defer drawnPages.Unlock()
+	if page := drawnPages.byVersion[version]; page != nil {
+		page.users = 0
+		page.drop(version)
 	}
 }

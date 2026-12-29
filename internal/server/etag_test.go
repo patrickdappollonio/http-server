@@ -966,3 +966,52 @@ func startDownloadOver(t *testing.T, proto, addr, target string, headers ...stri
 		return visit{status: resp.StatusCode, header: resp.Header, body: string(body)}, err
 	}
 }
+
+type closeOnFirstWriteResponse struct {
+	header http.Header
+	status int
+	file   *os.File
+	closed bool
+}
+
+func (w *closeOnFirstWriteResponse) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *closeOnFirstWriteResponse) WriteHeader(code int) {
+	w.status = code
+}
+
+func (w *closeOnFirstWriteResponse) Write(p []byte) (int, error) {
+	if !w.closed {
+		w.closed = true
+		_ = w.file.Close()
+	}
+	return len(p), nil
+}
+
+func TestServeFileLogsNonChangeReadError(t *testing.T) {
+	var logged serverLog
+	s := &Server{
+		Path:         newSite(t, map[string]string{"large.txt": strings.Repeat("a", 64<<10)}),
+		ETagDisabled: true,
+		LogOutput:    &logged,
+	}
+	location := filepath.Join(s.Path, "large.txt")
+	f, err := os.Open(location)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v", location, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+
+	w := &closeOnFirstWriteResponse{file: f}
+	s.serveFile(f, location, w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/large.txt", nil))
+
+	got := logged.String()
+	if !strings.Contains(got, "[WARNING]") || !strings.Contains(got, location) || !strings.Contains(got, "file already closed") {
+		t.Errorf("serveFile logged %q, want warning with %q and %q", got, location, "file already closed")
+	}
+}
