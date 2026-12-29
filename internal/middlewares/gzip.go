@@ -35,9 +35,11 @@ func Gzip(next http.Handler) http.Handler {
 		}
 
 		if r.Method == http.MethodHead {
+			answer := &headAnswer{ResponseWriter: w}
 			compressHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				next.ServeHTTP(&headWriter{ResponseWriter: w}, r)
-			}))(&headAnswer{ResponseWriter: w}, asGet(r))
+			}))(answer, asGet(r))
+			answer.finish()
 			return
 		}
 
@@ -156,14 +158,70 @@ func (w *headWriter) WriteHeader(statusCode int) {
 	}
 }
 
-// headAnswer discards body writes for HEAD requests.
+const (
+	// maxInferredContentLength matches bufferBeforeChunkingSize in net/http.
+	maxInferredContentLength = 2048
+	// maxSniffBytes is the prefix length http.DetectContentType inspects.
+	maxSniffBytes = 512
+)
+
+// headAnswer discards body writes for HEAD requests while preserving the
+// Content-Length and Content-Type that net/http infers for small, plain answers.
 type headAnswer struct {
 	http.ResponseWriter
+	statusCode  int
+	written     int64
+	wroteHeader bool
+	sniff       []byte
+}
+
+// WriteHeader implements the http.ResponseWriter interface.
+func (w *headAnswer) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = statusCode
 }
 
 // Write implements the http.ResponseWriter interface.
 func (w *headAnswer) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.written <= maxInferredContentLength {
+		w.written += int64(len(p))
+	}
+	if len(w.sniff) < maxSniffBytes && len(p) > 0 {
+		h := w.Header()
+		if _, hasType := h["Content-Type"]; !hasType && h.Get("Content-Length") == "" {
+			w.sniff = append(w.sniff, p[:min(len(p), maxSniffBytes-len(w.sniff))]...)
+		}
+	}
 	return len(p), nil
+}
+
+func (w *headAnswer) finish() {
+	if !w.wroteHeader {
+		return
+	}
+	if w.written > 0 && w.statusCode != http.StatusNoContent && w.statusCode != http.StatusNotModified &&
+		(w.statusCode < 100 || w.statusCode >= 200) {
+		h := w.Header()
+		if _, hasType := h["Content-Type"]; !hasType && len(w.sniff) > 0 && h.Get("Content-Encoding") == "" {
+			h.Set("Content-Type", http.DetectContentType(w.sniff))
+		}
+		if w.written <= maxInferredContentLength &&
+			h.Get("Content-Length") == "" && h.Get("Content-Encoding") == "" &&
+			h.Get("Transfer-Encoding") == "" && len(h.Values("Trailer")) == 0 {
+			h.Set("Content-Length", strconv.FormatInt(w.written, 10))
+		}
+	}
+	w.ResponseWriter.WriteHeader(w.statusCode)
 }
 
 // lengthWriter counts down what an answer still owes to its Content-Length.
