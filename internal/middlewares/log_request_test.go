@@ -106,6 +106,16 @@ func TestLogRequestLine(t *testing.T) {
 			want:     `GET "/a" -- 201`,
 			wantCode: http.StatusCreated,
 		},
+		{
+			name:   "101 switching protocols kept after second WriteHeader",
+			target: "/a",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			want:     `GET "/a" -- 101`,
+			wantCode: http.StatusSwitchingProtocols,
+		},
 	}
 
 	for _, tt := range tests {
@@ -127,6 +137,79 @@ func TestLogRequestLine(t *testing.T) {
 			}
 			if tt.wantCode != 0 && rr.Code != tt.wantCode {
 				t.Errorf("response status = %d, want %d", rr.Code, tt.wantCode)
+			}
+		})
+	}
+}
+
+func TestLogRequestInformationalStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		handle   func(http.ResponseWriter)
+		wantCode int
+		wantLog  string
+	}{
+		{
+			name: "103 early hints followed by 201 created",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+			},
+			wantCode: http.StatusCreated,
+			wantLog:  `GET "/a" -- 201`,
+		},
+		{
+			name: "103 early hints followed by implicit 200 body",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				_, _ = w.Write([]byte("ok"))
+			},
+			wantCode: http.StatusOK,
+			wantLog:  `GET "/a" -- 200`,
+		},
+		{
+			name: "103 early hints followed by 201 and ignored 500",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			wantCode: http.StatusCreated,
+			wantLog:  `GET "/a" -- 201`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			done := make(chan struct{})
+			logged := LogRequest(&out, `{http_method} "{url}" -- {status_code}`)(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					tt.handle(w)
+				}),
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				logged.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/a", nil)
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext: %v", err)
+			}
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET /a: %v", err)
+			}
+			defer resp.Body.Close()
+			<-done
+
+			if resp.StatusCode != tt.wantCode {
+				t.Errorf("response status = %d, want %d", resp.StatusCode, tt.wantCode)
+			}
+			if got := strings.TrimSuffix(out.String(), "\n"); got != tt.wantLog {
+				t.Errorf("request line = %q, want %q", got, tt.wantLog)
 			}
 		})
 	}
@@ -217,6 +300,19 @@ func TestTokensAlsoFromCachingAndMerging(t *testing.T) {
 					t.Errorf("100 calls to %s allocated %d MiB, want at most %d MiB", tc.name, got, wantAtMostMiB)
 				}
 			})
+		}
+	})
+
+	t.Run("HideInPath reuses cached path tokens when path matches AlsoFrom", func(t *testing.T) {
+		samePath := "/" + tokB + "/token=" + tokA
+		tokens := &Tokens{
+			path:          samePath,
+			pathNamed:     []string{tokB},
+			pathNamedDone: true,
+		}
+
+		if got := tokens.HideInPath(samePath); got != "/REDACTED/token="+tokA {
+			t.Errorf("HideInPath(%q) = %q, want %q", samePath, got, "/REDACTED/token="+tokA)
 		}
 	})
 
