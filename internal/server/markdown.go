@@ -113,8 +113,20 @@ func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), e
 		drawnPages.nextID++
 		page = &markdownPage{id: drawnPages.nextID}
 		page.draw = sync.OnceValues(func() ([]byte, error) {
+			completed := false
+			defer func() {
+				if !completed {
+					drawnPages.Lock()
+					if drawnPages.byVersion[version] == page {
+						delete(drawnPages.byVersion, version)
+					}
+					drawnPages.Unlock()
+				}
+			}()
 			content, err := settings.drawInTurn(source)
-			return content, page.keep(version, int64(len(content)), err)
+			err = page.keep(version, int64(len(content)), err)
+			completed = true
+			return content, err
 		})
 		drawnPages.byVersion[version] = page
 	}
@@ -253,9 +265,8 @@ func (s *Server) renderMarkdownFile(f *os.File, location string) ([]byte, func()
 	return page, release, err
 }
 
-// findAndGenerateMarkdown generates the markdown needed to render the content
-// in the directory listing page, like markdownPageOf
-func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInfo) ([]byte, func(), error) {
+// findAndGenerateMarkdown renders a directory's index markdown file, naming the served path in errors.
+func (s *Server) findAndGenerateMarkdown(pathLocation, requestedPath string, files []os.FileInfo) ([]byte, func(), error) {
 	// Check if markdown is enabled or not, if not, don't bother running
 	// the rest of the code
 	if s.DisableMarkdown {
@@ -282,8 +293,8 @@ func (s *Server) findAndGenerateMarkdown(pathLocation string, files []os.FileInf
 		return nil, func() {}, nil
 	}
 
-	location := filepath.Join(pathLocation, foundFilename)
-	f, err := s.openPublic(location)
+	f, err := s.openPublic(filepath.Join(pathLocation, foundFilename))
+	location := filepath.Join(requestedPath, foundFilename)
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("unable to open markdown file %q: %w", location, err)
 	}

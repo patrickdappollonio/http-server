@@ -272,8 +272,17 @@ type trackingWriter struct {
 }
 
 func (t *trackingWriter) Write(p []byte) (int, error) {
-	t.started = true
+	if len(p) > 0 {
+		t.started = true
+	}
 	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
+}
+
+func (t *trackingWriter) WriteString(s string) (int, error) {
+	if len(s) > 0 {
+		t.started = true
+	}
+	return io.WriteString(t.w, s) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
 // sizedHash is a hash that counts what is written to it.
@@ -445,7 +454,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	}
 
 	// Find if among the files there's a markdown readme
-	page, release, err := s.findAndGenerateMarkdown(name, files)
+	page, release, err := s.findAndGenerateMarkdown(name, requestedPath, files)
 	defer release()
 	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -705,7 +714,7 @@ func (c *steadyContent) check() error {
 	for waited := time.Duration(0); ; waited += growCheck {
 		now, err := c.f.Stat()
 		if err != nil {
-			return fmt.Errorf("failed to stat file %q: %w", c.f.Name(), err)
+			return fmt.Errorf("failed to stat file: %w", err)
 		}
 
 		size, modified := c.info.Size(), !now.ModTime().Equal(c.info.ModTime())
