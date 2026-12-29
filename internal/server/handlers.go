@@ -497,7 +497,7 @@ func detectContentType(location string, sample []byte) string {
 	}
 
 	charset := ""
-	if len(sample) > 0 && isTextContentType(contentType) && !strings.Contains(contentType, "charset=") {
+	if len(sample) > 0 && ctype.IsText(contentType) && !strings.Contains(contentType, "charset=") {
 		if utf8.Valid(sample) {
 			charset = "utf-8"
 		} else {
@@ -513,41 +513,6 @@ func detectContentType(location string, sample []byte) string {
 	}
 
 	return contentType
-}
-
-func isTextContentType(contentType string) bool {
-	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
-	mediaType = strings.TrimSpace(mediaType)
-	if strings.HasPrefix(mediaType, "text/") {
-		return true
-	}
-	if strings.HasSuffix(mediaType, "+xml") || strings.HasSuffix(mediaType, "+json") {
-		return true
-	}
-	switch mediaType {
-	case "application/json",
-		"application/json5",
-		"application/xml",
-		"application/xml-dtd",
-		"application/javascript",
-		"application/x-javascript",
-		"application/ecmascript",
-		"application/yaml",
-		"application/x-yaml",
-		"application/toml",
-		"application/sql",
-		"application/x-sh",
-		"application/x-shellscript",
-		"application/x-perl",
-		"application/x-ruby",
-		"application/dart",
-		"application/x-tex",
-		"application/x-bibtex",
-		"application/x-subrip":
-		return true
-	default:
-		return false
-	}
 }
 
 // serveFile serves a file with ETag, Last-Modified, and range support.

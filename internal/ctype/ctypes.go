@@ -1,6 +1,9 @@
 package ctype
 
-import "strings"
+import (
+	"mime"
+	"strings"
+)
 
 var ctypes = []struct {
 	Extension   []string
@@ -218,4 +221,43 @@ func GetContentTypeForFilename(name string) string {
 	}
 
 	return ""
+}
+
+// IsText reports whether contentType is a textual media type.
+// Malformed media types return false.
+func IsText(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	if strings.HasPrefix(mediaType, "text/") ||
+		strings.HasSuffix(mediaType, "+xml") ||
+		strings.HasSuffix(mediaType, "+json") {
+		return true
+	}
+	switch mediaType {
+	case "application/json",
+		"application/json5",
+		"application/xml",
+		"application/xml-dtd",
+		"application/javascript",
+		"application/x-javascript",
+		"application/ecmascript",
+		"application/yaml",
+		"application/x-yaml",
+		"application/toml",
+		"application/sql",
+		"application/x-sh",
+		"application/x-shellscript",
+		"application/x-perl",
+		"application/x-ruby",
+		"application/dart",
+		"application/x-tex",
+		"application/x-bibtex",
+		"application/x-subrip",
+		"application/x-pem-file":
+		return true
+	default:
+		return false
+	}
 }
