@@ -2169,3 +2169,207 @@ func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
 		}
 	})
 }
+
+type stubFileInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+func (s stubFileInfo) Name() string       { return s.name }
+func (s stubFileInfo) Size() int64        { return 0 }
+func (s stubFileInfo) Mode() fs.FileMode  { return s.mode }
+func (s stubFileInfo) ModTime() time.Time { return time.Time{} }
+func (s stubFileInfo) IsDir() bool        { return s.mode.IsDir() }
+func (s stubFileInfo) Sys() any           { return nil }
+
+type mockDirHandle struct {
+	lstatFn    func(name string) (os.FileInfo, error)
+	openFileFn func(name string, flag int, perm os.FileMode) (*os.File, error)
+}
+
+func (m *mockDirHandle) Lstat(name string) (os.FileInfo, error) {
+	if m.lstatFn == nil {
+		return nil, errors.New("mockDirHandle.Lstat: lstatFn not implemented")
+	}
+	return m.lstatFn(name)
+}
+
+func (m *mockDirHandle) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if m.openFileFn == nil {
+		return nil, errors.New("mockDirHandle.OpenFile: openFileFn not implemented")
+	}
+	return m.openFileFn(name, flag, perm)
+}
+
+type mockReadlinkDirHandle struct {
+	mockDirHandle
+	readlinkFn func(name string) (string, error)
+}
+
+func (m *mockReadlinkDirHandle) Readlink(name string) (string, error) {
+	if m.readlinkFn == nil {
+		return "", errors.New("mockReadlinkDirHandle.Readlink: readlinkFn not implemented")
+	}
+	return m.readlinkFn(name)
+}
+
+func TestLstatNoJunction(t *testing.T) {
+	t.Parallel()
+
+	notALinkErr := errors.New("not a reparse link")
+
+	t.Run("lstatNoJunction", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name        string
+			info        os.FileInfo
+			lstatErr    error
+			nilReadlink bool
+			readlinkErr error
+			wantErr     error
+		}{
+			{
+				name:    "rejects irregular directory junction when readlink succeeds",
+				info:    stubFileInfo{name: "junction", mode: fs.ModeIrregular},
+				wantErr: errReplaced,
+			},
+			{
+				name:        "preserves irregular cloud file when readlink fails",
+				info:        stubFileInfo{name: "cloud.txt", mode: fs.ModeIrregular},
+				readlinkErr: notALinkErr,
+			},
+			{
+				name:        "preserves irregular file when readlink is nil",
+				info:        stubFileInfo{name: "cloud.txt", mode: fs.ModeIrregular},
+				nilReadlink: true,
+			},
+			{
+				name: "returns regular file without calling readlink",
+				info: stubFileInfo{name: "page.txt", mode: 0o644},
+			},
+			{
+				name:     "propagates lstat error without calling readlink",
+				lstatErr: fs.ErrNotExist,
+				wantErr:  fs.ErrNotExist,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				var readlink func(string) (string, error)
+				if !tt.nilReadlink {
+					readlink = func(name string) (string, error) {
+						if tt.lstatErr != nil || (tt.info != nil && tt.info.Mode()&fs.ModeIrregular == 0) {
+							t.Errorf("readlink(%q) called unexpectedly", name)
+						}
+						if tt.readlinkErr != nil {
+							return "", tt.readlinkErr
+						}
+						return "target", nil
+					}
+				}
+
+				got, err := lstatNoJunction(func(string) (os.FileInfo, error) {
+					return tt.info, tt.lstatErr
+				}, readlink, "entry")
+
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("lstatNoJunction() error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.wantErr == nil && got != tt.info {
+					t.Errorf("lstatNoJunction() info = %v, want %v", got, tt.info)
+				}
+				if tt.wantErr != nil && got != nil {
+					t.Errorf("lstatNoJunction() info = %v, want nil on error", got)
+				}
+			})
+		}
+	})
+
+	t.Run("lstatDirHandle", func(t *testing.T) {
+		t.Parallel()
+
+		irregular := stubFileInfo{name: "entry", mode: fs.ModeIrregular}
+
+		t.Run("dirHandle with Readlink rejects junction", func(t *testing.T) {
+			t.Parallel()
+			h := &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+				},
+				readlinkFn: func(string) (string, error) { return "target", nil },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if !errors.Is(err, errReplaced) {
+				t.Errorf("lstatDirHandle() error = %v, want %v", err, errReplaced)
+			}
+			if got != nil {
+				t.Errorf("lstatDirHandle() info = %v, want nil", got)
+			}
+		})
+
+		t.Run("dirHandle with Readlink preserves cloud file", func(t *testing.T) {
+			t.Parallel()
+			h := &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+				},
+				readlinkFn: func(string) (string, error) { return "", notALinkErr },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if err != nil {
+				t.Fatalf("lstatDirHandle() error = %v, want nil", err)
+			}
+			if got != irregular {
+				t.Errorf("lstatDirHandle() info = %v, want %v", got, irregular)
+			}
+		})
+
+		t.Run("dirHandle without Readlink preserves irregular file", func(t *testing.T) {
+			t.Parallel()
+			h := &mockDirHandle{
+				lstatFn: func(string) (os.FileInfo, error) { return irregular, nil },
+			}
+			got, err := lstatDirHandle(h, "entry")
+			if err != nil {
+				t.Fatalf("lstatDirHandle() error = %v, want nil", err)
+			}
+			if got != irregular {
+				t.Errorf("lstatDirHandle() info = %v, want %v", got, irregular)
+			}
+		})
+	})
+
+	t.Run("dirHandle callers reject irregular junctions before opening", func(t *testing.T) {
+		t.Parallel()
+
+		newJunctionHandle := func() *mockReadlinkDirHandle {
+			return &mockReadlinkDirHandle{
+				mockDirHandle: mockDirHandle{
+					lstatFn: func(string) (os.FileInfo, error) {
+						return stubFileInfo{name: "junction", mode: fs.ModeIrregular}, nil
+					},
+				},
+				readlinkFn: func(string) (string, error) { return "target", nil },
+			}
+		}
+
+		s := &Server{}
+		if f, err := s.openFileAt(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("openFileAt(junction) error = %v, want %v", err, errReplaced)
+		}
+
+		if res, err := readLoadedRegularFile(newJunctionHandle(), "junction"); !errors.Is(err, errReplaced) {
+			if res.loaded != nil && res.loaded.file != nil {
+				res.loaded.file.Close()
+			}
+			t.Errorf("readLoadedRegularFile(junction) error = %v, want %v", err, errReplaced)
+		}
+	})
+}
