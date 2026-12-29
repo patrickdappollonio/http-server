@@ -832,9 +832,10 @@ func TestCustomNotFoundPage(t *testing.T) {
 		t.Cleanup(ts.Close)
 		addr := ts.Listener.Addr().String()
 
+		writeFiles(t, parent, map[string]string{"pages/other-404.html": "other custom page"})
 		link(t, "page.txt", served, ".http-server-link")
-		link(t, "pages/404.html", parent, "_redirects")
-		link(t, "pages/404.html", parent, "_redirections")
+		link(t, "pages/other-404.html", parent, "_redirects")
+		link(t, "pages/other-404.html", parent, "_redirections")
 		sep := string(filepath.Separator)
 
 		for _, page := range []string{
