@@ -685,7 +685,8 @@ func wantLimitWarnings(t *testing.T, logged, reason string, want int) {
 	if len(warnings) != want {
 		t.Errorf("the log has %d warnings, want %d: %q", len(warnings), want, warnings)
 	}
-	wantPath := filepath.Join("folder", "README.md")
+	quoted := strconv.Quote(filepath.Join("folder", "README.md"))
+	wantPath := quoted[1 : len(quoted)-1]
 	for _, line := range warnings {
 		if !strings.Contains(line, wantPath) || !strings.Contains(line, reason) || strings.Contains(line, "/proc/self/fd/") {
 			t.Errorf("the log says %q, want %q and %q without /proc/self/fd/ in it", line, wantPath, reason)
@@ -830,11 +831,28 @@ func TestBannerLineBreaksSeparateWords(t *testing.T) {
 			if got.status != http.StatusOK {
 				t.Fatalf("GET / = %d, want 200", got.status)
 			}
-			if !strings.Contains(got.body, tt.want) {
-				t.Errorf("GET / body missing %q\nbody: %s", tt.want, got.body)
+			_, afterSection, ok := strings.Cut(got.body, `<section id="banner">`)
+			if !ok {
+				t.Fatalf("GET / body missing banner section\nbody: %s", got.body)
 			}
-			if strings.Contains(got.body, "\r") {
-				t.Errorf("GET / body still contains carriage return: %q", got.body)
+			section, _, ok := strings.Cut(afterSection, "</section>")
+			if !ok {
+				t.Fatalf("GET / body missing closing banner section\nbody: %s", got.body)
+			}
+			_, afterContainer, ok := strings.Cut(section, `<div class="container">`)
+			if !ok {
+				t.Fatalf("GET / banner section missing container div: %q", section)
+			}
+			container, _, ok := strings.Cut(afterContainer, "</div>")
+			if !ok {
+				t.Fatalf("GET / banner section missing closing container div: %q", section)
+			}
+			renderedBanner := strings.TrimSpace(container)
+			if renderedBanner != tt.want {
+				t.Errorf("GET / banner = %q, want %q", renderedBanner, tt.want)
+			}
+			if strings.Contains(renderedBanner, "\r") {
+				t.Errorf("GET / banner still contains carriage return: %q", renderedBanner)
 			}
 		})
 	}
@@ -1263,8 +1281,9 @@ func TestMarkdownReadErrorIncludesServedPath(t *testing.T) {
 		t.Errorf("serveMarkdown status = %d, want 500", rec.Code)
 	}
 	got := logged.String()
-	if !strings.Contains(got, location) || strings.Contains(got, "/proc/self/fd/") {
-		t.Errorf("serveMarkdown logged %q, want served path %q without /proc/self/fd/", got, location)
+	wantLocation := strconv.Quote(location)
+	if !strings.Contains(got, wantLocation) || strings.Contains(got, "/proc/self/fd/") {
+		t.Errorf("serveMarkdown logged %q, want served path %q without /proc/self/fd/", got, wantLocation)
 	}
 }
 
