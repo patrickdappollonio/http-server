@@ -223,6 +223,9 @@ func useInside[T any](served, inside string, fn func(folder *os.Root, base strin
 	return useInRoot(folder, inside, fn)
 }
 
+// useInRoot walks inside within folder and closes it on return, giving fn an
+// *os.Root for OS-level root confinement rather than a dirHandle.
+//
 //nolint:ireturn // returns whatever type the caller's function makes
 func useInRoot[T any](folder *os.Root, inside string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
 	var zero T
