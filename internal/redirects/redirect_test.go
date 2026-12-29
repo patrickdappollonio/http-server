@@ -2,6 +2,7 @@ package redirects
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,13 +12,18 @@ import (
 )
 
 func TestRedirectionEngine(t *testing.T) {
+	const signedToken = "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJlLXNlY3JldA"
+	tooManyParams := strings.Repeat("&", 10_000)
+
 	tests := []struct {
 		name                 string
 		rules                string
 		visitedPath          string
+		keepTokenOnSite      bool
 		expectHittingHandler bool
 		expectStatusCode     int
 		expectLocation       string
+		expectLog            string
 		expectError          bool
 	}{
 		{
@@ -650,6 +656,33 @@ func TestRedirectionEngine(t *testing.T) {
 			expectStatusCode: http.StatusFound,
 			expectLocation:   "https://www.example.com/a.b/c@d",
 		},
+		{
+			name:             "token parameter among too many parameters, sent again under another name, is dropped and redacted",
+			rules:            "/go?! https://example.test/x temporary",
+			visitedPath:      "/go?session=" + signedToken + "&token=" + signedToken + tooManyParams,
+			keepTokenOnSite:  true,
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://example.test/x",
+			expectLog:        `REDIR "/go?session=REDACTED&token=REDACTED` + tooManyParams + `" -> "https://example.test/x" (status: 302)` + "\n",
+		},
+		{
+			name:             "token parameter among too many parameters, captured from the path, is dropped and redacted",
+			rules:            "/go/:splat https://example.test/:splat temporary",
+			visitedPath:      "/go/" + signedToken + "?token=" + signedToken + tooManyParams,
+			keepTokenOnSite:  true,
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "https://example.test/",
+			expectLog:        `REDIR "/go/REDACTED?token=REDACTED` + tooManyParams + `" -> "https://example.test/" (status: 302)` + "\n",
+		},
+		{
+			name:             "token parameter among too many parameters on this site is redacted in redirect log",
+			rules:            "/old?! /new temporary",
+			visitedPath:      "/old?copy=" + signedToken + "&token=" + signedToken + tooManyParams,
+			keepTokenOnSite:  true,
+			expectStatusCode: http.StatusFound,
+			expectLocation:   "/new?copy=" + signedToken + "&token=" + signedToken,
+			expectLog:        `REDIR "/old?copy=REDACTED&token=REDACTED` + tooManyParams + `" -> "/new?copy=REDACTED&token=REDACTED" (status: 302)` + "\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -666,8 +699,20 @@ func TestRedirectionEngine(t *testing.T) {
 				t.Fatalf("not expecting error, got: %v", err)
 			}
 
+			if tt.keepTokenOnSite {
+				if err := redirector.KeepTokenOnSite(); err != nil {
+					t.Fatalf("KeepTokenOnSite() error = %v, want nil", err)
+				}
+			}
+
+			var logOut bytes.Buffer
+			var logger io.Writer = os.Stderr
+			if tt.expectLog != "" {
+				logger = &logOut
+			}
+
 			handlerHit := false
-			handler := redirector.Middleware(os.Stderr)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := redirector.Middleware(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !tt.expectHittingHandler {
 					t.Fatalf("not expecting hitting the handler, it should've redirected: URL requested: %q", r.URL.String())
 				}
@@ -695,6 +740,10 @@ func TestRedirectionEngine(t *testing.T) {
 
 			if loc := rec.Header().Get("Location"); loc != tt.expectLocation {
 				t.Fatalf("expected location %q, got %q", tt.expectLocation, loc)
+			}
+
+			if tt.expectLog != "" && logOut.String() != tt.expectLog {
+				t.Errorf("Middleware() logged %q, want %q", logOut.String(), tt.expectLog)
 			}
 		})
 	}

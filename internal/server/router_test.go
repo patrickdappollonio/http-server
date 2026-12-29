@@ -751,12 +751,13 @@ func TestRedirectLogHidesToken(t *testing.T) {
 	const temporary = " (status: 302)\n"
 
 	tests := []struct {
-		name   string
-		rule   string
-		target string
-		header string
-		noJWT  bool
-		want   string
+		name       string
+		rule       string
+		target     string
+		header     string
+		noJWT      bool
+		wantStatus int
+		want       string
 	}{
 		{
 			name:   "kept on this site",
@@ -809,10 +810,11 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			want:   `REDIR "/s/REDACTED?token=REDACTED&%74oken=REDACTED&copy=REDACTED" -> "/files/REDACTED?token=REDACTED&token=REDACTED&copy=REDACTED"` + temporary,
 		},
 		{
-			name:   "token parameter among too many parameters is rejected before redirect logging",
-			rule:   "/old?! /new temporary",
-			target: "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
-			want:   "",
+			name:       "token parameter among too many parameters is rejected before redirect logging",
+			rule:       "/old?! /new temporary",
+			target:     "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
+			wantStatus: http.StatusBadRequest,
+			want:       "",
 		},
 		{
 			name:   "token parameter without JWT",
@@ -891,9 +893,16 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			if tt.header != "" {
 				headers = append(headers, tt.header)
 			}
-			site.get(t, tt.target, headers...)
+			res := site.get(t, tt.target, headers...)
 			site.Close()
 
+			wantStatus := tt.wantStatus
+			if wantStatus == 0 {
+				wantStatus = http.StatusFound
+			}
+			if res.StatusCode != wantStatus {
+				t.Errorf("GET %s answered %d, want %d", tt.target, res.StatusCode, wantStatus)
+			}
 			got, _, _ := strings.Cut(site.log.String(), "GET ")
 			if got != tt.want {
 				t.Errorf("GET %s logged %q, want %q", tt.target, got, tt.want)
