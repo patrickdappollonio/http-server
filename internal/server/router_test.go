@@ -814,7 +814,7 @@ func TestRedirectLogHidesToken(t *testing.T) {
 			rule:       "/old?! /new temporary",
 			target:     "/old?copy=" + token + "&token=" + token + strings.Repeat("&", 10_000),
 			wantStatus: http.StatusBadRequest,
-			want:       "",
+			want:       "[WARNING] >>> rejected request to \"/old\": too many query parameters\n",
 		},
 		{
 			name:   "token parameter without JWT",
@@ -1958,6 +1958,7 @@ func TestContentTypeCharset(t *testing.T) {
 func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 	t.Parallel()
 
+	token := logEscapeToken(t, jwt.MapClaims{"sub": "alice"})
 	atLimit := strings.Repeat("a=1&", 9999) + "a=1"
 	aboveLimit := strings.Repeat("a=1&", 10005) + "secret=val"
 	belowLimit := strings.Repeat("a=1&", 9998) + "a=1"
@@ -1968,6 +1969,7 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 		target          string
 		wantStatus      int
 		wantBody        string
+		wantWarning     string
 		wantLogContains string
 		wantLogAbsent   string
 	}{
@@ -1977,6 +1979,7 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			target:          "/old?" + atLimit,
 			wantStatus:      http.StatusBadRequest,
 			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/old": too many query parameters`,
 			wantLogContains: `GET "/old" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "a=1",
 		},
@@ -1986,14 +1989,26 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			target:          "/a.txt?" + aboveLimit,
 			wantStatus:      http.StatusBadRequest,
 			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/a.txt": too many query parameters`,
 			wantLogContains: `GET "/a.txt" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "secret=val",
+		},
+		{
+			name:            "GET above 10000 query parameters hides token in path warning",
+			method:          http.MethodGet,
+			target:          "/" + token + "/a.txt?token=" + token + "&" + atLimit,
+			wantStatus:      http.StatusBadRequest,
+			wantBody:        "too many query parameters",
+			wantWarning:     `rejected request to "/REDACTED/a.txt": too many query parameters`,
+			wantLogContains: `GET "/REDACTED/a.txt" -- HTTP/1.1 400 Bad Request`,
+			wantLogAbsent:   token,
 		},
 		{
 			name:            "HEAD at 10000 query parameters returns 400 and omits query from log",
 			method:          http.MethodHead,
 			target:          "/a.txt?" + atLimit,
 			wantStatus:      http.StatusBadRequest,
+			wantWarning:     `rejected request to "/a.txt": too many query parameters`,
 			wantLogContains: `HEAD "/a.txt" -- HTTP/1.1 400 Bad Request`,
 			wantLogAbsent:   "a=1",
 		},
@@ -2051,6 +2066,18 @@ func TestRouterRejectsTooManyQueryParameters(t *testing.T) {
 			}
 			if tt.wantLogAbsent != "" && strings.Contains(out.String(), tt.wantLogAbsent) {
 				t.Errorf("%s %s log leaked %q", tt.method, req.URL.Path, tt.wantLogAbsent)
+			}
+			var warnings []string
+			for line := range strings.SplitSeq(out.String(), "\n") {
+				if warning, ok := strings.CutPrefix(line, "[WARNING] >>> "); ok {
+					warnings = append(warnings, warning)
+				}
+			}
+			if tt.wantWarning == "" && len(warnings) != 0 {
+				t.Errorf("%s %s logged warnings %q, want none", tt.method, req.URL.Path, warnings)
+			}
+			if tt.wantWarning != "" && (len(warnings) != 1 || warnings[0] != tt.wantWarning) {
+				t.Errorf("%s %s logged warnings %q, want [%q]", tt.method, req.URL.Path, warnings, tt.wantWarning)
 			}
 		})
 	}
