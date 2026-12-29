@@ -9,6 +9,9 @@ jobs:
     name: Release Application
     if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-releases
+      queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -32,6 +35,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          git fetch --tags --force
           names="$(scripts/release-tags.sh "$TAG")"
           if printf '%s\n' "$names" | grep -qx latest; then
             echo "MAKE_LATEST=true" >> "$GITHUB_ENV"
