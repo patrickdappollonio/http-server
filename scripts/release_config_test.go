@@ -33,6 +33,7 @@ type job struct {
 
 type step struct {
 	Name string            `yaml:"name"`
+	Uses string            `yaml:"uses"`
 	Run  string            `yaml:"run"`
 	Env  map[string]string `yaml:"env"`
 }
@@ -137,7 +138,8 @@ func TestSharedTagsStep(t *testing.T) {
 func TestPublishedImageName(t *testing.T) {
 	var goreleaser struct {
 		Dockers []struct {
-			ImageTemplates []string `yaml:"image_templates"`
+			ImageTemplates     []string `yaml:"image_templates"`
+			BuildFlagTemplates []string `yaml:"build_flag_templates"`
 		} `yaml:"dockers"`
 		Manifests []struct {
 			NameTemplate string `yaml:"name_template"`
@@ -174,7 +176,7 @@ func TestPublishedImageName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// GoReleaser cannot run here; its name templates are Go templates.
-			fields := map[string]string{"Tag": tt.tag, "Major": tt.major, "Version": tt.version, "RawVersion": tt.rawVersion}
+			fields := map[string]string{"ProjectName": "http-server", "Tag": tt.tag, "Major": tt.major, "Version": tt.version, "RawVersion": tt.rawVersion}
 			render := func(text string) string {
 				tmpl, err := template.New("name").Option("missingkey=error").Parse(text)
 				if err != nil {
@@ -188,9 +190,15 @@ func TestPublishedImageName(t *testing.T) {
 			}
 
 			var platforms []string
+			var descriptions []string
 			for _, d := range goreleaser.Dockers {
 				for _, text := range d.ImageTemplates {
 					platforms = append(platforms, render(text))
+				}
+				for _, text := range d.BuildFlagTemplates {
+					if strings.HasPrefix(text, "--label=org.opencontainers.image.description=") {
+						descriptions = append(descriptions, render(text))
+					}
 				}
 			}
 
@@ -207,6 +215,160 @@ func TestPublishedImageName(t *testing.T) {
 			}
 			if copied := published + ":" + tt.tag; copied != tt.want {
 				t.Errorf("shared tags of %s are copied from %q, want %q", tt.tag, copied, tt.want)
+			}
+			wantReleaseURL := "https://github.com/patrickdappollonio/http-server/releases/tag/" + tt.tag
+			if len(descriptions) != len(goreleaser.Dockers) {
+				t.Fatalf("found %d description labels across %d docker builds", len(descriptions), len(goreleaser.Dockers))
+			}
+			for _, desc := range descriptions {
+				if !strings.HasSuffix(desc, " "+wantReleaseURL) {
+					t.Errorf("releasing %s sets description %q, want release notes URL %q", tt.tag, desc, wantReleaseURL)
+				}
+			}
+		})
+	}
+}
+
+func TestReleaseLatestBadge(t *testing.T) {
+	var release workflow
+	readYAML(t, ".github/workflows/releasing.yaml", &release)
+
+	goreleaserJob := release.Jobs["goreleaser"]
+	decideIdx := slices.IndexFunc(goreleaserJob.Steps, func(s step) bool {
+		return strings.Contains(s.Run, "MAKE_LATEST")
+	})
+	if decideIdx < 0 {
+		t.Fatal(`releasing.yaml has no step setting MAKE_LATEST in the goreleaser job`)
+	}
+	releaseIdx := slices.IndexFunc(goreleaserJob.Steps, func(s step) bool {
+		return strings.HasPrefix(s.Uses, "goreleaser/goreleaser-action")
+	})
+	if releaseIdx < 0 {
+		t.Fatal(`releasing.yaml has no goreleaser-action step in the goreleaser job`)
+	}
+	if decideIdx >= releaseIdx {
+		t.Errorf("MAKE_LATEST step index = %d, must precede goreleaser-action step index %d", decideIdx, releaseIdx)
+	}
+
+	decide := goreleaserJob.Steps[decideIdx]
+	if got, want := decide.Env["TAG"], "${{ github.ref_name }}"; got != want {
+		t.Errorf("MAKE_LATEST step TAG env = %q, want %q", got, want)
+	}
+
+	scripts, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stepTests := []struct {
+		name     string
+		tag      string
+		existing []string
+		gitFails bool
+		wantFail bool
+		wantEnv  string
+	}{
+		{
+			name:     "newest stable release sets MAKE_LATEST=true",
+			tag:      "v3.7.4",
+			existing: []string{"v2.11.7", "v3.7.3"},
+			wantEnv:  "MAKE_LATEST=true",
+		},
+		{
+			name:     "older backport sets MAKE_LATEST=false",
+			tag:      "v2.11.7",
+			existing: []string{"v3.7.4", "v2.11.6"},
+			wantEnv:  "MAKE_LATEST=false",
+		},
+		{
+			name:     "pre-release newer than stable sets MAKE_LATEST=false",
+			tag:      "v4.0.0-rc.1",
+			existing: []string{"v3.7.4"},
+			wantEnv:  "MAKE_LATEST=false",
+		},
+		{
+			name:     "newest stable beside a higher pre-release sets MAKE_LATEST=true",
+			tag:      "v3.7.5",
+			existing: []string{"v3.7.4", "v4.0.0-rc.1"},
+			wantEnv:  "MAKE_LATEST=true",
+		},
+		{
+			name:     "fails when the tags cannot be listed",
+			tag:      "v1.0.0",
+			gitFails: true,
+			wantFail: true,
+		},
+	}
+
+	for _, tt := range stepTests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := repoWith(t, append(tt.existing, tt.tag)...)
+			if err := os.Symlink(scripts, filepath.Join(dir, "scripts")); err != nil {
+				t.Fatal(err)
+			}
+
+			envFile := filepath.Join(t.TempDir(), "github_env")
+			cmd := exec.Command("bash", "-e", "-c", decide.Run)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GITHUB_ENV="+envFile, "TAG="+tt.tag)
+			if tt.gitFails {
+				cmd.Env = append(cmd.Env, "GIT_DIR="+filepath.Join(t.TempDir(), "missing"))
+			}
+
+			out, err := cmd.CombinedOutput()
+			if failed := err != nil; failed != tt.wantFail {
+				t.Fatalf("step failed = %t (%v), want %t; output:\n%s", failed, err, tt.wantFail, out)
+			}
+			if tt.wantFail {
+				return
+			}
+
+			raw, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatalf("failed to read GITHUB_ENV: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if !slices.Contains(lines, tt.wantEnv) {
+				t.Errorf("GITHUB_ENV = %q, want %q", lines, tt.wantEnv)
+			}
+		})
+	}
+
+	var goreleaser struct {
+		Release struct {
+			Prerelease string `yaml:"prerelease"`
+			MakeLatest string `yaml:"make_latest"`
+		} `yaml:"release"`
+	}
+	readYAML(t, ".goreleaser.yml", &goreleaser)
+
+	if goreleaser.Release.Prerelease != "auto" {
+		t.Errorf("goreleaser release.prerelease = %q, want %q", goreleaser.Release.Prerelease, "auto")
+	}
+
+	tmpl, err := template.New("make_latest").Option("missingkey=error").Parse(goreleaser.Release.MakeLatest)
+	if err != nil {
+		t.Fatalf("failed to parse release.make_latest %q: %v", goreleaser.Release.MakeLatest, err)
+	}
+
+	templateTests := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "MAKE_LATEST=true marks release latest", env: map[string]string{"MAKE_LATEST": "true"}, want: "true"},
+		{name: "MAKE_LATEST=false leaves latest badge alone", env: map[string]string{"MAKE_LATEST": "false"}, want: "false"},
+		{name: "unset MAKE_LATEST leaves latest badge alone", env: map[string]string{}, want: "false"},
+	}
+
+	for _, tt := range templateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			var rendered strings.Builder
+			if err := tmpl.Execute(&rendered, map[string]any{"Env": tt.env}); err != nil {
+				t.Fatalf("failed to render release.make_latest %q: %v", goreleaser.Release.MakeLatest, err)
+			}
+			if got := strings.TrimSpace(rendered.String()); got != tt.want {
+				t.Errorf("release.make_latest rendered %q, want %q", got, tt.want)
 			}
 		})
 	}
