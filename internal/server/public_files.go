@@ -402,7 +402,18 @@ func statIn(boundary, location string) (os.FileInfo, error) {
 
 // openFileIn opens the file called base in folder, unless it is a link.
 func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
-	return s.openFileAt(folder, base)
+	return s.openChecked(func(name string) (os.FileInfo, error) {
+		info, err := folder.Lstat(name)
+		if err == nil && runtime.GOOS == "windows" && info.Mode()&fs.ModeIrregular != 0 {
+			// Windows reports directory junctions as irregular; cloud files fail Readlink.
+			if _, linkErr := folder.Readlink(name); linkErr == nil {
+				return nil, errReplaced
+			}
+		}
+		return info, err //nolint:wrapcheck // the error already names the path
+	}, func(name string) (*os.File, error) {
+		return openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
+	}, base)
 }
 
 func (s *Server) openFileAt(folder dirHandle, base string) (*os.File, error) {
@@ -505,7 +516,7 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if info.Mode()&fs.ModeSymlink != 0 {
 		return nil, errReplaced
 	}
-	if !info.IsDir() && !isRegular(info) {
+	if !info.IsDir() && !IsContentFile(info) {
 		return nil, errIrregular
 	}
 	if isAnyOf(info, s.privateFiles()) {
@@ -656,9 +667,9 @@ func lstatMaybeBoundary(folderBoundary, above string) (os.FileInfo, error) {
 	return os.Lstat(above) //nolint:wrapcheck // caller only checks os.SameFile
 }
 
-// isRegular returns true for files with stored content, unlike pipes and
-// devices. Go reports some of them on Windows, like cloud files, as irregular.
-func isRegular(info os.FileInfo) bool {
+// IsContentFile reports whether info describes a file with stored contents,
+// unlike a folder, a pipe, or a device. Go reports Windows cloud files as irregular.
+func IsContentFile(info fs.FileInfo) bool {
 	return info.Mode().Type()&^fs.ModeIrregular == 0
 }
 
@@ -687,7 +698,7 @@ func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // the error already names the path
 	}
-	if !isRegular(found) {
+	if !IsContentFile(found) {
 		return nil, nil, errIrregular
 	}
 
@@ -719,7 +730,7 @@ func openMatchingFile(location string, found os.FileInfo) (*os.File, error) {
 	}
 
 	opened, err := f.Stat()
-	if err == nil && !isRegular(opened) {
+	if err == nil && !IsContentFile(opened) {
 		err = errIrregular
 	}
 	if err == nil && !os.SameFile(found, opened) {
@@ -804,7 +815,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 	if !target.rulesDir {
 		// Opening a named pipe waits for a writer, so look at the file first.
 		info, err := os.Stat(target.location)
-		if err != nil || !isRegular(info) || hasFile(info) {
+		if err != nil || !IsContentFile(info) || hasFile(info) {
 			return nil, err //nolint:wrapcheck // caller ignores errors
 		}
 		f, err := openMatchingFile(target.location, info)
@@ -829,7 +840,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 			if found.Mode()&fs.ModeSymlink != 0 {
 				return nil, errReplaced
 			}
-			if !isRegular(found) {
+			if !IsContentFile(found) {
 				return nil, errIrregular
 			}
 			if hasFile(found) {
@@ -840,7 +851,7 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 				return nil, err //nolint:wrapcheck // caller ignores errors
 			}
 			opened, err := f.Stat()
-			if err == nil && !isRegular(opened) {
+			if err == nil && !IsContentFile(opened) {
 				err = errIrregular
 			}
 			if err == nil && !os.SameFile(found, opened) {
@@ -1273,10 +1284,6 @@ func readsAsElsewhere(folder, link, text string) bool {
 	there, err := mountOf(link)
 	return err != nil || there != here || !isSameFile(link, text)
 }
-
-// oPath is O_PATH of Linux, which opens a file only to refer to it. The syscall
-// package does not have it for every processor.
-const oPath = 0x200000
 
 // pathOf returns a path that leads to what f has open, on Linux, whatever its
 // own path leads to by now.

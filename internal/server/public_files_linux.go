@@ -9,7 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+const oPath = unix.O_PATH
 
 type boundaryDir struct {
 	fd int

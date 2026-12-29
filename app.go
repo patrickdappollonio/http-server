@@ -293,7 +293,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 
 	// Reading a pipe or a device would wait for data that may never come
-	if !hasContents(info) {
+	if !server.IsContentFile(info) {
 		return "", nil, nil, fmt.Errorf("settings file %q is not a regular file", path)
 	}
 
@@ -339,12 +339,6 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 // statSettingsFile describes the settings file. A test replaces it to describe
 // kinds of file that only another system has.
 var statSettingsFile = os.Stat
-
-// hasContents reports whether info describes a file with stored contents, unlike
-// a folder, a pipe or a device. Go reports cloud files on Windows as irregular.
-func hasContents(info fs.FileInfo) bool {
-	return info.Mode().Type()&^fs.ModeIrregular == 0
-}
 
 // invalidYAML describes a parse error of the settings file without quoting it.
 // The YAML library can give a line far from the mistake, before or after it.

@@ -105,7 +105,7 @@ func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error)
 	if found.Mode()&fs.ModeSymlink != 0 {
 		return loadedContent{}, errReplaced
 	}
-	if !isRegular(found) {
+	if !IsContentFile(found) {
 		return loadedContent{}, errIrregular
 	}
 
@@ -115,7 +115,7 @@ func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error)
 	}
 
 	opened, err := f.Stat()
-	if err == nil && !isRegular(opened) {
+	if err == nil && !IsContentFile(opened) {
 		err = errIrregular
 	}
 	if err == nil && !os.SameFile(found, opened) {
