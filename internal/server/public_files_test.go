@@ -2137,6 +2137,7 @@ func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
 	t.Run("evalSettingWith with borrowed pins does not read or overwrite keptLinks", func(t *testing.T) {
 		target := t.TempDir()
 		keptPin := newTestPinnedLink(t, "/kept")
+		t.Cleanup(keptLinks.Clear)
 		keptLinks.slot(target).replace(nil, map[string]*pinnedLink{target: keptPin})
 
 		_, _, _, release, err := evalSettingWith(nil, target, nil, pinOptions{
@@ -2163,6 +2164,7 @@ func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
 		key := filepath.Join(t.TempDir(), "setting")
 		borrowedPin := newTestPinnedLink(t, "/borrowed")
 		ownedPin := newTestPinnedLink(t, "/owned")
+		t.Cleanup(keptLinks.Clear)
 
 		lookup := &pinLookup{
 			key:      key,
