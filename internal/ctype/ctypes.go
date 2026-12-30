@@ -1,5 +1,10 @@
 package ctype
 
+import (
+	"mime"
+	"strings"
+)
+
 var ctypes = []struct {
 	Extension   []string
 	ExactNames  []string
@@ -198,6 +203,8 @@ var ctypes = []struct {
 	{[]string{".wasm"}, nil, "application/wasm"},
 }
 
+// GetContentTypeForFilename returns the content type of a file by its exact
+// name or its extension in any letter case, or an empty string.
 func GetContentTypeForFilename(name string) string {
 	for _, ct := range ctypes {
 		for _, internalName := range ct.ExactNames {
@@ -207,11 +214,50 @@ func GetContentTypeForFilename(name string) string {
 		}
 
 		for _, ext := range ct.Extension {
-			if len(name) >= len(ext) && name[len(name)-len(ext):] == ext {
+			if len(name) >= len(ext) && strings.EqualFold(name[len(name)-len(ext):], ext) {
 				return ct.ContentType
 			}
 		}
 	}
 
 	return ""
+}
+
+// IsText reports whether contentType is a textual media type.
+// Malformed media types return false.
+func IsText(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	if strings.HasPrefix(mediaType, "text/") ||
+		strings.HasSuffix(mediaType, "+xml") ||
+		strings.HasSuffix(mediaType, "+json") {
+		return true
+	}
+	switch mediaType {
+	case "application/json",
+		"application/json5",
+		"application/xml",
+		"application/xml-dtd",
+		"application/javascript",
+		"application/x-javascript",
+		"application/ecmascript",
+		"application/yaml",
+		"application/x-yaml",
+		"application/toml",
+		"application/sql",
+		"application/x-sh",
+		"application/x-shellscript",
+		"application/x-perl",
+		"application/x-ruby",
+		"application/dart",
+		"application/x-tex",
+		"application/x-bibtex",
+		"application/x-subrip",
+		"application/x-pem-file":
+		return true
+	default:
+		return false
+	}
 }

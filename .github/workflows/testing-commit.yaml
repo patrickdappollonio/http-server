@@ -2,6 +2,9 @@ name: Testing push
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   test-app:
     name: Test Application

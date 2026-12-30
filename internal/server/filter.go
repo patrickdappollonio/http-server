@@ -1,7 +1,9 @@
 package server
 
 import (
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // forbiddenMatches is a list of filenames that are forbidden to be served.
@@ -9,6 +11,7 @@ import (
 // served.
 var forbiddenMatches = []string{
 	"_redirects",
+	redirectionsPath,
 }
 
 // forbiddenPrefixes and forbiddenSuffixes are a list of prefixes that are
@@ -19,45 +22,44 @@ var (
 	forbiddenSuffixes = []string{}
 )
 
-// isFiltered returns true if the filename is forbidden to be served.
+// foldCase makes names that differ only in letter case equal. Going through
+// upper case covers letters with two lower case forms, such as "s" and "ſ".
+func foldCase(name string) string {
+	hasUpper := false
+	for i := range len(name) {
+		b := name[i]
+		if b >= utf8.RuneSelf {
+			return strings.ToLower(strings.ToUpper(name))
+		}
+		if 'A' <= b && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return name
+	}
+	return strings.ToLower(name)
+}
+
+// isFiltered returns true if the filename is forbidden to be served, in any
+// letter case.
 func (s *Server) isFiltered(filename string) bool {
-	// Adds the config prefix to the list of forbidden prefixes
-	allPrefixes := append(s.forbiddenPrefixes, s.ConfigFilePrefix)
+	folded := foldCase(filename)
 
-	// Adds the well known prefixes from this project
-	allPrefixes = append(allPrefixes, forbiddenPrefixes...)
-	allSuffixes := append(s.forbiddenSuffixes, forbiddenSuffixes...)
-	allMatches := append(s.forbiddenMatches, forbiddenMatches...)
-
-	for _, p := range allPrefixes {
-		if p == "" {
-			continue
-		}
-
-		if strings.HasPrefix(filename, p) {
-			return true
-		}
+	hasPrefix := func(p string) bool { return p != "" && strings.HasPrefix(folded, foldCase(p)) }
+	if hasPrefix(s.ConfigFilePrefix) ||
+		slices.ContainsFunc(s.forbiddenPrefixes, hasPrefix) ||
+		slices.ContainsFunc(forbiddenPrefixes, hasPrefix) {
+		return true
 	}
 
-	for _, s := range allSuffixes {
-		if s == "" {
-			continue
-		}
-
-		if strings.HasSuffix(filename, s) {
-			return true
-		}
+	hasSuffix := func(suffix string) bool { return suffix != "" && strings.HasSuffix(folded, foldCase(suffix)) }
+	if slices.ContainsFunc(s.forbiddenSuffixes, hasSuffix) ||
+		slices.ContainsFunc(forbiddenSuffixes, hasSuffix) {
+		return true
 	}
 
-	for _, m := range allMatches {
-		if m == "" {
-			continue
-		}
-
-		if filename == m {
-			return true
-		}
-	}
-
-	return false
+	matches := func(m string) bool { return m != "" && folded == foldCase(m) }
+	return slices.ContainsFunc(s.forbiddenMatches, matches) ||
+		slices.ContainsFunc(forbiddenMatches, matches)
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // startupPrefix is the prefix used for all startup messages
@@ -21,7 +22,7 @@ func (s *Server) PrintStartup() {
 	}
 
 	if s.DisableDirectoryList {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "Directory listing disabled (including markdown rendering)")
+		fmt.Fprintln(s.LogOutput, startupPrefix, "Directory listing disabled")
 	}
 
 	if s.CustomNotFoundPage != "" {
@@ -58,7 +59,7 @@ func (s *Server) PrintStartup() {
 		fmt.Fprintln(s.LogOutput, startupPrefix, "JWT authentication enabled with given key")
 
 		if s.ValidateTimedJWT {
-			fmt.Fprintln(s.LogOutput, startupPrefix, "JWT claims \"exp\" and \"nbf\" will be validated")
+			fmt.Fprintln(s.LogOutput, startupPrefix, "JWT tokens must carry the claims \"exp\" and \"iat\", which are checked along with \"nbf\", if present")
 		}
 	}
 
@@ -76,23 +77,36 @@ func (s *Server) PrintStartup() {
 
 	if s.DisableMarkdown {
 		fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering disabled")
-	}
+	} else {
+		if s.FullMarkdownRender {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "All markdown file rendering enabled")
+		} else {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering enabled for files named:", strings.Join(allowedIndexFiles, ", "))
+		}
 
-	if s.MarkdownBeforeDir {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering before directory listing enabled")
-	}
+		if s.MarkdownBeforeDir {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Markdown rendering before directory listing enabled")
+		}
 
-	if s.FullMarkdownRender {
-		fmt.Fprintln(s.LogOutput, startupPrefix, "All markdown file rendering enabled")
-	}
-
-	if !s.DisableRedirects {
-		if s.redirects != nil {
-			fmt.Fprintf(s.LogOutput, "%s Redirections enabled from %q (found %d redirections)\n", startupPrefix, s.getPathToRedirectionsFile(), len(s.redirects.Rules))
+		if s.MarkdownAllowHTML {
+			fmt.Fprintln(s.LogOutput, startupPrefix, "Raw HTML in rendered markdown enabled: everyone who can write those files must be trusted")
 		}
 	}
 
+	if s.redirects != nil {
+		s.printRedirections()
+	}
+
 	s.printWarnings()
+}
+
+func (s *Server) printRedirections() {
+	if s.redirects == nil {
+		fmt.Fprintln(s.LogOutput, startupPrefix, "No redirections in use")
+		return
+	}
+
+	fmt.Fprintf(s.LogOutput, "%s Redirections enabled from %q (found %d redirections)\n", startupPrefix, s.getPathToRedirectionsFile(), len(s.redirects.Rules))
 }
 
 // printWarning prints a warning message to the log output if the server

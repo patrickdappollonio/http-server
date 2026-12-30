@@ -7,7 +7,11 @@ on:
 jobs:
   goreleaser:
     name: Release Application
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-releases
+      queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -27,6 +31,17 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
+      - name: Decide whether release is latest
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --tags --force
+          names="$(scripts/release-tags.sh "$TAG")"
+          if printf '%s\n' "$names" | grep -qx latest; then
+            echo "MAKE_LATEST=true" >> "$GITHUB_ENV"
+          else
+            echo "MAKE_LATEST=false" >> "$GITHUB_ENV"
+          fi
       - name: Release application to Github
         uses: goreleaser/goreleaser-action@v7
         with:
@@ -35,3 +50,36 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Re-checks live tags before moving shared tags: concurrency queue: max runs
+  # jobs one at a time in no guaranteed order, queuing up to 100 waiting runs.
+  shared-tags:
+    name: Update shared image tags
+    needs: goreleaser
+    if: github.actor == 'patrickdappollonio' && github.triggering_actor == 'patrickdappollonio'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shared-image-tags
+      queue: max
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Fetch current tags
+        run: git fetch --tags --force
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry: "ghcr.io"
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move shared tags
+        env:
+          IMAGE: ghcr.io/patrickdappollonio/docker-http-server
+          TAG: ${{ github.ref_name }}
+        run: |
+          names="$(scripts/release-tags.sh "$TAG")"
+          for name in $names; do
+            docker buildx imagetools create --tag "$IMAGE:$name" "$IMAGE:$TAG"
+          done

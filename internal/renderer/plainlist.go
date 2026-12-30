@@ -25,11 +25,11 @@ func (r *PlainListRenderer) Render(_ Config, w http.ResponseWriter, files []os.F
 	var output strings.Builder
 
 	for _, file := range files {
-		name := file.Name()
+		output.WriteString(escapeControls(file.Name()))
 		if file.IsDir() {
-			name += "/"
+			output.WriteByte('/')
 		}
-		output.WriteString(name + "\n")
+		output.WriteByte('\n')
 	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

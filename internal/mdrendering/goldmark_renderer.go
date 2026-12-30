@@ -27,9 +27,8 @@ func (r *HTTPServerRendering) renderImageAlign(w util.BufWriter, source []byte, 
 	n := node.(*ast.Image)
 	w.WriteString("<img src=\"")
 
-	if r.Unsafe || !html.IsDangerousURL(n.Destination) {
-		u := util.URLEscape(n.Destination, true)
-
+	u := util.URLEscape(n.Destination, true)
+	if r.Unsafe || !html.IsDangerousURL(u) {
 		switch {
 		case bytes.HasSuffix(n.Destination, []byte(`#align-right`)):
 			w.Write(util.EscapeHTML(bytes.TrimSuffix(u, []byte(`#align-right`))))
@@ -47,8 +46,7 @@ func (r *HTTPServerRendering) renderImageAlign(w util.BufWriter, source []byte, 
 
 	w.WriteString(`" alt="`)
 
-	//nolint:staticcheck // skipping temporarily until we decide on keeping goldmark
-	w.Write(util.EscapeHTML(n.Text(source)))
+	writeText(w, source, n)
 	w.WriteString(`"`)
 	if n.Title != nil {
 		w.WriteString(` title="`)
@@ -61,6 +59,23 @@ func (r *HTTPServerRendering) renderImageAlign(w util.BufWriter, source []byte, 
 		w.WriteString(">")
 	}
 	return ast.WalkSkipChildren, nil
+}
+
+// writeText writes the text inside node. The Text method of a node copies it
+// once for every level of emphasis.
+func writeText(w util.BufWriter, source []byte, node ast.Node) {
+	ast.Walk(node, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering || n.HasChildren() {
+			return ast.WalkContinue, nil
+		}
+
+		//nolint:staticcheck // skipping temporarily until we decide on keeping goldmark
+		w.Write(util.EscapeHTML(n.Text(source)))
+		if line, ok := n.(*ast.Text); ok && line.SoftLineBreak() {
+			w.WriteByte('\n')
+		}
+		return ast.WalkContinue, nil
+	})
 }
 
 func (r *HTTPServerRendering) renderHeading(w util.BufWriter, _ []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {

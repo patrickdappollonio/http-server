@@ -2,22 +2,28 @@ package server
 
 import (
 	"fmt"
-	"log"
 	"net/http"
 	"path"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/klauspost/compress/gzhttp"
 	"github.com/patrickdappollonio/http-server/internal/middlewares"
 )
 
 func (s *Server) router() http.Handler {
+	if s.PathPrefix == "" {
+		s.PathPrefix = "/"
+	}
+
 	r := chi.NewRouter()
 
 	// Allow logging all request to our custom logger
 	r.Use(middlewares.LogRequest(s.LogOutput, logFormat, "token"))
+
+	r.Use(middlewares.NoSniff)
+
+	r.Use(s.rejectTooManyQueryParams)
 
 	// Recover the request in case of a panic
 	r.Use(middleware.Recoverer)
@@ -26,7 +32,7 @@ func (s *Server) router() http.Handler {
 	r.Use(middlewares.VerbsAllowed("GET", "HEAD"))
 
 	// Disable access to specific files
-	r.Use(middlewares.DisableAccessToFile(s.isFiltered, http.StatusNotFound))
+	r.Use(middlewares.DisableAccessToFile(s.PathPrefix, s.isFiltered, http.StatusNotFound))
 
 	// Enable basic authentication if needed
 	basicAuth := func(next http.Handler) http.Handler { return next }
@@ -34,6 +40,11 @@ func (s *Server) router() http.Handler {
 		basicAuth = middleware.BasicAuth("http-server", map[string]string{
 			s.Username: s.Password,
 		})
+	}
+
+	privateCache := func(next http.Handler) http.Handler { return next }
+	if s.IsBasicAuthEnabled() || s.JWTSigningKey != "" {
+		privateCache = middlewares.PrivateCache
 	}
 
 	// Check if JWT authentication is enabled
@@ -47,22 +58,22 @@ func (s *Server) router() http.Handler {
 		)
 	}
 
-	// Enable etag support for files smaller than
-	// 10 MB, and only if the feature is enabled
-	maxBodySize := s.etagMaxSizeBytes
-	r.Use(middlewares.Etag(!s.ETagDisabled, maxBodySize))
-
 	// Check if gzip is enabled
 	if s.GzipEnabled {
-		r.Use(func(h http.Handler) http.Handler {
-			log.Printf("Gzip enabled for all requests")
-			return gzhttp.GzipHandler(h)
-		})
+		r.Use(middlewares.Gzip)
 	}
+
+	// Registered after Gzip so Gzip can suffix ETag values on compressed responses.
+	maxBodySize := s.etagMaxSizeBytes
+	r.Use(middlewares.Etag(!s.ETagDisabled, maxBodySize))
 
 	// Enable CORS if needed
 	if s.CorsEnabled {
 		r.Use(middlewares.EnableCORS)
+	}
+
+	if s.JWTSigningKey != "" {
+		r.Use(middlewares.NoStoreTokenRedirects)
 	}
 
 	// Check if the redirect engine is enabled, and if so, load
@@ -75,16 +86,11 @@ func (s *Server) router() http.Handler {
 	// index file, and if so, redirect to the directory
 	r.Use(middlewares.RedirectIndexes(http.StatusMovedPermanently))
 
-	// Handle emptiness of path prefix
-	if s.PathPrefix == "" {
-		s.PathPrefix = "/"
-	}
-
 	// Create a route based on a path prefix, prevalidated that
 	// the prefix is a valid prefix, and including any potential
 	// authentication method
 	routePrefix := path.Join(s.PathPrefix, "*")
-	r.With(basicAuth, jwtAuth).HandleFunc(routePrefix, s.showOrRender)
+	r.With(privateCache, basicAuth, jwtAuth).HandleFunc(routePrefix, s.showOrRender)
 
 	// Create a route for static assets, including
 	// the cache buster randomized string so we can
@@ -111,4 +117,16 @@ func (s *Server) router() http.Handler {
 	}
 
 	return r
+}
+
+func (s *Server) rejectTooManyQueryParams(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if middlewares.HasTooManyQueryParams(r.URL.RawQuery) {
+			s.printRequestWarningf(r, "rejected request to %q: too many query parameters", r.URL.Path)
+			httpErrorf(http.StatusBadRequest, w, "too many query parameters")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
