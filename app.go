@@ -241,23 +241,10 @@ var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already de
 // readSettingsFile returns an empty path and nil error when no settings file
 // exists. Returned errors never quote file contents.
 func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
-	// Same names, in the same order, viper itself would try
-	names := make([]string, 0, len(viper.SupportedExts)+1)
-	for _, ext := range viper.SupportedExts {
-		names = append(names, configFilePrefix+"."+ext)
-	}
-	names = append(names, configFilePrefix)
-
-	found := slices.IndexFunc(names, func(name string) bool {
-		// Lstat doesn't follow links, so only a name that isn't there is skipped
-		_, err := os.Lstat(name)
-		return !errors.Is(err, fs.ErrNotExist)
-	})
-	if found < 0 {
+	name := findSettingsFile()
+	if name == "" {
 		return "", nil, nil, nil
 	}
-
-	name := names[found]
 
 	path, err := filepath.Abs(name)
 	if err != nil {
@@ -265,21 +252,22 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 
 	info, err := statSettingsFile(name)
+	if err != nil {
+		srv.SettingsFile = path
+
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
+		}
+
+		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
+	}
 
 	// Without an extension, it can be a folder that has nothing to do with the settings
-	if err == nil && name == configFilePrefix && info.IsDir() {
+	if name == configFilePrefix && info.IsDir() {
 		return "", nil, nil, nil
 	}
 
 	srv.SettingsFile = path
-
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, nil, fmt.Errorf("settings file %q is a link to a file that does not exist", path)
-	}
-
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("unable to read settings file %q: %w", path, withoutPath(err))
-	}
 
 	// Reading a pipe or a device would wait for data that may never come
 	if !server.IsContentFile(info) {
@@ -292,18 +280,44 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 	srv.LoadedSettings = loaded
 
+	contents, err := decodeSettingsYAML(v, path, data)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	return path, contents, data, nil
+}
+
+// findSettingsFile checks the same names, in the same order, viper itself would try.
+func findSettingsFile() string {
+	// Lstat doesn't follow links, so only a name that isn't there is skipped
+	for _, ext := range viper.SupportedExts {
+		name := configFilePrefix + "." + ext
+		if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+			return name
+		}
+	}
+
+	if _, err := os.Lstat(configFilePrefix); !errors.Is(err, fs.ErrNotExist) {
+		return configFilePrefix
+	}
+
+	return ""
+}
+
+func decodeSettingsYAML(v *viper.Viper, path string, data []byte) (*yaml.Node, error) {
 	var contents yaml.Node
 
 	documents := yaml.NewDecoder(bytes.NewReader(data))
 
-	err = documents.Decode(&contents)
+	err := documents.Decode(&contents)
 	if err == nil {
 		err = v.ReadConfig(bytes.NewReader(data))
 	}
 
 	// An empty file has no document to read
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", nil, nil, invalidYAML(path, &contents, err)
+		return nil, invalidYAML(path, &contents, err)
 	}
 
 	// Only the first document is loaded, so settings in the rest would be ignored
@@ -312,15 +326,15 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 
 		err := documents.Decode(&next)
 		if errors.Is(err, io.EOF) {
-			return path, &contents, data, nil
+			return &contents, nil
 		}
 
 		if err != nil {
-			return "", nil, nil, invalidYAML(path, &contents, err)
+			return nil, invalidYAML(path, &contents, err)
 		}
 
 		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
-			return "", nil, nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
+			return nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 	}
 }
@@ -397,9 +411,21 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 	problems = append(problems, joinedSettings(contents, text, known, settingsFile)...)
+	problems = append(problems, bindFlags(v, flags, contents, settingsFile)...)
+	problems = append(problems, flagValueProblems(flags)...)
+
+	// A login that could not be read would also look incomplete
+	if len(problems) == 0 {
+		problems = loginProblems(flags, usernameOnlyFromSystem(flags))
+	}
+
+	return errors.Join(problems...)
+}
+
+func bindFlags(v *viper.Viper, flags *pflag.FlagSet, contents *yaml.Node, settingsFile string) []error {
+	var problems []error
 
 	flags.VisitAll(func(f *pflag.Flag) {
-		// Skip those flags that don't need to be bound
 		if _, ok := ignoredFlags[f.Name]; ok {
 			return
 		}
@@ -426,6 +452,12 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
+	return problems
+}
+
+func flagValueProblems(flags *pflag.FlagSet) []error {
+	var problems []error
+
 	for _, name := range []string{etagSizeSetting, markdownSizeSetting} {
 		size := flags.Lookup(name)
 		if size == nil {
@@ -448,12 +480,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 		}
 	})
 
-	// A login that could not be read would also look incomplete
-	if len(problems) == 0 {
-		problems = loginProblems(flags, usernameOnlyFromSystem(flags))
-	}
-
-	return errors.Join(problems...)
+	return problems
 }
 
 const sourceAnnotation = "http-server-source"
@@ -470,16 +497,19 @@ func unusableValue(f *pflag.Flag, value, accepted string) error {
 	return &server.SettingError{Setting: f.Name, Value: value, Source: settingSource(f), Problem: accepted}
 }
 
+func changedSettingSource(flags *pflag.FlagSet, name string) string {
+	if f := flags.Lookup(name); f != nil && f.Changed {
+		return settingSource(f)
+	}
+
+	return ""
+}
+
 func withSources(flags *pflag.FlagSet, err error) error {
 	if invalid, ok := errors.AsType[*server.SettingError](err); ok {
 		// A default was not read from anywhere
-		if f := flags.Lookup(invalid.Setting); f != nil && f.Changed {
-			invalid.Source = settingSource(f)
-		}
-
-		if other := flags.Lookup(invalid.Other); other != nil && other.Changed {
-			invalid.OtherSource = settingSource(other)
-		}
+		invalid.Source = changedSettingSource(flags, invalid.Setting)
+		invalid.OtherSource = changedSettingSource(flags, invalid.Other)
 
 		return invalid
 	}
@@ -495,10 +525,13 @@ func withSources(flags *pflag.FlagSet, err error) error {
 			continue
 		}
 
-		if f := flags.Lookup(invalid.Field); f != nil {
-			if accepted := acceptedValue(f, invalid); accepted != "" {
-				found.Errors[i] = unusableValue(f, f.Value.String(), accepted)
-			}
+		f := flags.Lookup(invalid.Field)
+		if f == nil {
+			continue
+		}
+
+		if accepted := acceptedValue(f, invalid); accepted != "" {
+			found.Errors[i] = unusableValue(f, f.Value.String(), accepted)
 		}
 	}
 
@@ -621,19 +654,7 @@ func flagError(known []string, err error) error {
 	}
 
 	if invalid, ok := errors.AsType[*pflag.InvalidValueError](err); ok {
-		f := invalid.GetFlag()
-		msg := fmt.Sprintf("invalid value for the %q flag", "--"+f.Name)
-
-		if accepted := acceptedType(f); accepted != "" {
-			msg += ": " + accepted
-		}
-
-		// With one dash, -password is the -p flag with the value "assword"
-		if guess := intendedSetting(f.Shorthand+invalid.GetValue(), known); f.Shorthand != "" && guess != "" {
-			msg += fmt.Sprintf("; if you meant %q, write it with two dashes", "--"+guess)
-		}
-
-		return errors.New(msg)
+		return invalidValueFlagError(invalid, known)
 	}
 
 	var written string
@@ -653,6 +674,24 @@ func flagError(known []string, err error) error {
 	msg := "invalid flag: names longer than one letter are written with two dashes"
 	if guess := intendedSetting(written, known); guess != "" {
 		msg += fmt.Sprintf(", did you mean %q?", "--"+guess)
+	}
+
+	return errors.New(msg)
+}
+
+func invalidValueFlagError(invalid *pflag.InvalidValueError, known []string) error {
+	f := invalid.GetFlag()
+	msg := fmt.Sprintf("invalid value for the %q flag", "--"+f.Name)
+
+	if accepted := acceptedType(f); accepted != "" {
+		msg += ": " + accepted
+	}
+
+	// With one dash, -password is the -p flag with the value "assword"
+	if f.Shorthand != "" {
+		if guess := intendedSetting(f.Shorthand+invalid.GetValue(), known); guess != "" {
+			msg += fmt.Sprintf("; if you meant %q, write it with two dashes", "--"+guess)
+		}
 	}
 
 	return errors.New(msg)
@@ -906,7 +945,25 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 
 	lines := reLineEnd.Split(asUTF8(text), -1)
 	nodes := writtenNodes(contents)
+	named := mappingValueNodes(nodes)
 
+	for i, n := range nodes {
+		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
+			continue
+		}
+
+		first, last := scalarCheckRange(nodes, i, lines, named[n])
+		for number := first; number <= last; number++ {
+			if err := joinedSettingOnLine(lines[number-1], number, known, settingsFile); err != nil {
+				problems = append(problems, err)
+			}
+		}
+	}
+
+	return problems
+}
+
+func mappingValueNodes(nodes []*yaml.Node) map[*yaml.Node]bool {
 	named := map[*yaml.Node]bool{}
 	for _, n := range nodes {
 		if n.Kind != yaml.MappingNode {
@@ -918,48 +975,48 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 		}
 	}
 
-	for i, n := range nodes {
-		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
-			continue
-		}
+	return named
+}
 
-		// An item of a list can be the name of a setting, so only the value of a name
-		// is checked from the line it begins on
-		first := n.Line + 1
-		if named[n] && startsLine(lines, n) {
-			first = n.Line
-		}
+func scalarCheckRange(nodes []*yaml.Node, i int, lines []string, isMappingValue bool) (int, int) {
+	n := nodes[i]
 
-		// An unquoted value can go on until the next thing written in the file
-		last := len(lines)
-		if i+1 < len(nodes) {
-			last = min(last, nodes[i+1].Line)
-			if startsLine(lines, nodes[i+1]) {
-				last--
-			}
-		}
+	// An item of a list can be the name of a setting, so only the value of a name
+	// is checked from the line it begins on
+	first := n.Line + 1
+	if isMappingValue && startsLine(lines, n) {
+		first = n.Line
+	}
 
-		for number := first; number <= last; number++ {
-			written := strings.TrimLeftFunc(lines[number-1], looksBlank)
-
-			name, colon := settingAtStart(written, known)
-			if name == "" {
-				continue
-			}
-
-			mistake, advice := "without a colon after it", "add the colon"
-			if colon {
-				mistake, advice = "with no space after its colon", "add the space"
-			}
-
-			problems = append(problems, fmt.Errorf(
-				"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as text of the value of the setting above it: %s, or put that value in quotes if the line is part of its text",
-				number, settingsFile, name, mistake, advice,
-			))
+	// An unquoted value can go on until the next thing written in the file
+	last := len(lines)
+	if i+1 < len(nodes) {
+		last = min(last, nodes[i+1].Line)
+		if startsLine(lines, nodes[i+1]) {
+			last--
 		}
 	}
 
-	return problems
+	return first, last
+}
+
+func joinedSettingOnLine(line string, number int, known []string, settingsFile string) error {
+	written := strings.TrimLeftFunc(line, looksBlank)
+
+	name, colon := settingAtStart(written, known)
+	if name == "" {
+		return nil
+	}
+
+	mistake, advice := "without a colon after it", "add the colon"
+	if colon {
+		mistake, advice = "with no space after its colon", "add the space"
+	}
+
+	return fmt.Errorf(
+		"line %d of the settings file %q begins with the name of the %q setting, %s, so it is read as text of the value of the setting above it: %s, or put that value in quotes if the line is part of its text",
+		number, settingsFile, name, mistake, advice,
+	)
 }
 
 // asUTF8 returns text converted from UTF-16 when it begins with the byte order mark
@@ -1136,27 +1193,8 @@ type settingValue struct {
 // lookupSetting resolves an unset flag from deliberate environment variables,
 // the settings file, and finally USERNAME; errors never include the value.
 func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
-	var blank settingValue
-
-	for _, name := range settingEnvNames(f) {
-		if f.Name == usernameSetting && name == ambientUsernameVar {
-			continue
-		}
-
-		value, present := os.LookupEnv(name)
-		setting := settingValue{value, "the environment variable " + name, true}
-
-		if value != "" {
-			return setting, nil
-		}
-
-		if present && !blank.found && slices.Contains(loginSettings, f.Name) {
-			blank = setting
-		}
-	}
-
-	if blank.found {
-		return blank, nil
+	if setting := envSetting(f); setting.found {
+		return setting, nil
 	}
 
 	setting, err := fileSetting(v, f, contents, settingsFile)
@@ -1171,16 +1209,43 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsF
 	return settingValue{}, nil
 }
 
+func envSetting(f *pflag.Flag) settingValue {
+	var blank settingValue
+	isLogin := slices.Contains(loginSettings, f.Name)
+
+	for _, name := range settingEnvNames(f) {
+		if f.Name == usernameSetting && name == ambientUsernameVar {
+			continue
+		}
+
+		value, present := os.LookupEnv(name)
+		if !present {
+			continue
+		}
+
+		setting := settingValue{value, "the environment variable " + name, true}
+		if value != "" {
+			return setting
+		}
+
+		if !blank.found && isLogin {
+			blank = setting
+		}
+	}
+
+	return blank
+}
+
 func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	source := fmt.Sprintf("the settings file %q", settingsFile)
 
 	// viper says that a name without a value is not set
 	if !v.IsSet(f.Name) {
-		written := slices.ContainsFunc(topLevelEntries(contents), func(entry settingsEntry) bool {
+		written := slices.Contains(loginSettings, f.Name) && slices.ContainsFunc(topLevelEntries(contents), func(entry settingsEntry) bool {
 			return strings.EqualFold(entry.key.Value, f.Name)
 		})
 
-		return settingValue{source: source, found: written && slices.Contains(loginSettings, f.Name)}, nil
+		return settingValue{source: source, found: written}, nil
 	}
 
 	switch raw := v.Get(f.Name).(type) {
@@ -1189,29 +1254,8 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 			return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)
 		}
 
-		// Hand the items over in the comma separated form the flag reads
-		items := make([]string, 0, len(raw))
-		for _, item := range raw {
-			switch item.(type) {
-			case []any, map[string]any:
-				return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a list of single values", f.Name, source)
-			}
-
-			text := fmt.Sprint(item)
-			if item == nil || strings.TrimSpace(text) == "" {
-				return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s has an empty item", f.Name, source)
-			}
-
-			items = append(items, text)
-		}
-
-		var csvLine strings.Builder
-
-		w := csv.NewWriter(&csvLine)
-		_ = w.Write(items) // a strings.Builder never fails
-		w.Flush()
-
-		return settingValue{strings.TrimSuffix(csvLine.String(), "\n"), source, true}, nil
+		value, err := fileSliceSetting(f.Name, source, raw)
+		return settingValue{value, source, true}, err
 
 	case map[string]any:
 		return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
@@ -1220,6 +1264,32 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 	value := v.GetString(f.Name)
 
 	return settingValue{value, source, value != "" || slices.Contains(loginSettings, f.Name)}, nil
+}
+
+func fileSliceSetting(name, source string, raw []any) (string, error) {
+	// Hand the items over in the comma separated form the flag reads
+	items := make([]string, 0, len(raw))
+	for _, item := range raw {
+		switch item.(type) {
+		case []any, map[string]any:
+			return "", fmt.Errorf("the %q setting in %s must be a list of single values", name, source)
+		}
+
+		text := fmt.Sprint(item)
+		if item == nil || strings.TrimSpace(text) == "" {
+			return "", fmt.Errorf("the %q setting in %s has an empty item", name, source)
+		}
+
+		items = append(items, text)
+	}
+
+	var csvLine strings.Builder
+
+	w := csv.NewWriter(&csvLine)
+	_ = w.Write(items) // a strings.Builder never fails
+	w.Flush()
+
+	return strings.TrimSuffix(csvLine.String(), "\n"), nil
 }
 
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
