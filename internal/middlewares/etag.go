@@ -10,7 +10,7 @@ import (
 	"sync"
 )
 
-// EtagOf returns the ETag of content.
+// EtagOf returns the quoted SHA-1 ETag of content.
 func EtagOf(content []byte) string {
 	sum := sha1.Sum(content)
 	return FormatEtag(sum[:])
@@ -21,9 +21,8 @@ func FormatEtag(sum []byte) string {
 	return fmt.Sprintf(`"%x"`, sum)
 }
 
-// Etag returns a middleware that holds generated pages of up to maxBodySize in
-// memory to give them an ETag. Answers that come with a length or an ETag, even
-// an empty one, pass straight through, as does everything if enabled is false.
+// Etag buffers bodies up to maxBodySize in memory to add an ETag; responses with
+// Content-Length or ETag (even empty) pass through, and enabled=false is a no-op.
 func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 	if !enabled {
 		// Middleware is disabled; return the next handler as-is.
@@ -50,31 +49,24 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 
 			next.ServeHTTP(rw, r)
 
-			// For responses where headers have already been written, we do not alter the response.
 			if rw.headerWritten {
 				return
 			}
 
-			// Ensure the status code is set
 			if rw.statusCode == 0 {
 				rw.statusCode = http.StatusOK
 			}
 
-			// Without a buffer, the answer has no body
 			if rw.buf == nil {
 				rw.writeHeader()
 				return
 			}
 
-			// Only proceed if the status code is in the 200 range.
 			if rw.isSuccessful() && rw.buf.Len() > 0 {
-				// Set the ETag header.
 				etag := EtagOf(rw.buf.Bytes())
 				rw.Header().Set("ETag", etag)
 
-				// Check If-None-Match header.
 				if MatchesEtag(r.Header.Get("If-None-Match"), etag) {
-					// Return 304 Not Modified.
 					rw.statusCode = http.StatusNotModified
 					rw.Header().Del("Content-Type")
 					rw.writeHeader()
@@ -82,7 +74,6 @@ func Etag(enabled bool, maxBodySize int64) func(http.Handler) http.Handler {
 				}
 			}
 
-			// Write headers and buffered response.
 			rw.writeHeader()
 			_, _ = io.Copy(w, rw.buf)
 		})
@@ -106,14 +97,12 @@ func matchesEtag(known, etag string, allowWildcard bool) bool {
 	return false
 }
 
-// etagResponseWriter wraps http.ResponseWriter to keep the body of a generated
-// page up to a maximum size.
 type etagResponseWriter struct {
 	http.ResponseWriter
 	buffers       *sync.Pool
-	buf           *bytes.Buffer // nil until there is something to keep
+	buf           *bytes.Buffer
 	maxSize       int64
-	statusCode    int // 0 until a status code has been set
+	statusCode    int
 	headerWritten bool
 }
 
@@ -121,7 +110,6 @@ func (w *etagResponseWriter) isSuccessful() bool {
 	return w.statusCode >= 200 && w.statusCode < 300
 }
 
-// release gives the buffer back to the other requests.
 func (w *etagResponseWriter) release() {
 	if w.buf != nil {
 		w.buffers.Put(w.buf)
@@ -129,14 +117,12 @@ func (w *etagResponseWriter) release() {
 	}
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *etagResponseWriter) WriteHeader(statusCode int) {
 	if w.headerWritten {
 		return
 	}
 	w.statusCode = statusCode
 
-	// Answers that are not kept go out as they come
 	h := w.Header()
 	_, tagged := h["Etag"]
 	if w.buf == nil && (!w.isSuccessful() || tagged || h.Get("Content-Length") != "") {
@@ -144,13 +130,11 @@ func (w *etagResponseWriter) WriteHeader(statusCode int) {
 	}
 }
 
-// writeHeader writes the headers to the underlying ResponseWriter.
 func (w *etagResponseWriter) writeHeader() {
 	w.ResponseWriter.WriteHeader(w.statusCode)
 	w.headerWritten = true
 }
 
-// Write implements the http.ResponseWriter interface.
 func (w *etagResponseWriter) Write(p []byte) (int, error) {
 	if w.statusCode == 0 {
 		w.WriteHeader(http.StatusOK)
@@ -166,7 +150,6 @@ func (w *etagResponseWriter) Write(p []byte) (int, error) {
 			return w.buf.Write(p) //nolint:wrapcheck // passes the write on as it is
 		}
 
-		// The page is too large to keep: send what there is of it
 		w.writeHeader()
 		_, err := w.ResponseWriter.Write(w.buf.Bytes())
 		w.release()

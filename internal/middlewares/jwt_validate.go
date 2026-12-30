@@ -32,9 +32,8 @@ const TokenParam = "token"
 // accepted with some of them in its signature.
 var lineBreaks = strings.NewReplacer("\r", "", "\n", "")
 
-// RequestTokens returns every JWT token r carries: the values with the shape
-// of a signed token in its Authorization header and in its token parameters,
-// each as it was sent and without line breaks.
+// RequestTokens returns signed-JWT-shaped values from r's Authorization header
+// and token query parameters, each as sent and with line breaks stripped.
 func RequestTokens(r *http.Request) *Tokens {
 	candidates := []string{authorizationToken(r)}
 
@@ -65,8 +64,6 @@ func RequestTokens(r *http.Request) *Tokens {
 	return tokens
 }
 
-// hasTokenShape reports whether value has the shape of a signed JWT token:
-// three base64url parts joined by dots, the first a JSON object with an "alg".
 func hasTokenShape(value string) bool {
 	parts := strings.SplitN(value, ".", 4)
 	if len(parts) != 3 {
@@ -92,14 +89,11 @@ func hasTokenShape(value string) bool {
 // many members does not fill a map with them.
 type isAlg bool
 
-// UnmarshalText sets k from the name of a member.
 func (k *isAlg) UnmarshalText(name []byte) error {
 	*k = string(name) == "alg"
 	return nil
 }
 
-// bearerToken returns the JWT token in the Authorization header of r: what
-// follows the word Bearer, in any letter case, and a space, or all of it.
 func bearerToken(r *http.Request) string {
 	return withoutPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
@@ -110,8 +104,6 @@ func authorizationToken(r *http.Request) string {
 	return withoutPrefix(r.Header.Get("Authorization"), "Bearer")
 }
 
-// withoutPrefix returns value without prefix, in any letter case, that it may
-// start with.
 func withoutPrefix(value, prefix string) string {
 	if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
 		return value[len(prefix):]
@@ -129,9 +121,8 @@ func IsTokenParam(pair string) bool {
 	return err == nil && key == TokenParam
 }
 
-// ValidateJWTHS256 validates a JWT token using the HS256 algorithm,
-// the token can be passed in the "Authorization" header or in the
-// "token" query parameter.
+// ValidateJWTHS256 validates an HS256 JWT passed in the Authorization header
+// or the "token" query parameter.
 func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFunction func(string), jwtSigningKey string, validateTimedJWT bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -42,9 +42,8 @@ func New(content string) (*Engine, error) {
 	return &Engine{Rules: rules}, nil
 }
 
-// KeepTokenOnSite makes redirects that leave the site drop the JWT token of
-// the request. It returns an error if a rule captures the token parameter and
-// leaves the site.
+// KeepTokenOnSite makes off-site redirects drop request JWT tokens, returning
+// an error if any off-site rule captures the token query parameter.
 func (e *Engine) KeepTokenOnSite() error {
 	for _, rule := range e.Rules {
 		if rule.capturesToken() && !rule.staysOnSite() {
@@ -122,31 +121,23 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 	return "", 0, ErrNoMatchingRule
 }
 
-// staysOnSite reports whether the rule's destination starts with a single
-// slash, which keeps the visitor on this site.
 func (rule *RedirectRule) staysOnSite() bool {
 	return strings.HasPrefix(rule.To, "/") && !strings.HasPrefix(rule.To, "//")
 }
 
-// namesThisSite reports whether a browser reads destination as a path of this
-// site: it reads a backslash after the leading slash as a second slash.
+// Browsers treat a backslash after a leading slash as a second slash (off-site).
 func namesThisSite(destination string) bool {
 	rest, ok := strings.CutPrefix(destination, "/")
 	return ok && !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, `\`)
 }
 
-// capturesToken reports whether the rule captures the token query parameter.
 func (rule *RedirectRule) capturesToken() bool {
 	value := strings.ReplaceAll(rule.FromParams[middlewares.TokenParam], colonPlaceholder, ":")
 	return strings.HasPrefix(value, ":")
 }
 
-// droppedByBrowsers removes the characters that browsers drop from a URL
-// before they read it.
 var droppedByBrowsers = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
-// destinationWithoutTokens returns the destination with none of tokens in what
-// comes from the request: the captured values in params, and rawQuery.
 func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, rawQuery string, tokens *middlewares.Tokens) string {
 	withholdTokens(params, tokens)
 
@@ -164,7 +155,6 @@ func (rule *RedirectRule) destinationWithoutTokens(params map[string]string, raw
 	return rule.buildDestination(params, "")
 }
 
-// withholdTokens empties the captured values that hold one of tokens.
 func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 	for name, value := range params {
 		if tokens.In(value) {
@@ -173,8 +163,6 @@ func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 	}
 }
 
-// queryWithoutTokens returns rawQuery without the token parameter and without
-// the parameters that hold one of tokens.
 func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
@@ -187,16 +175,13 @@ func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
 	return strings.Join(kept, "&")
 }
 
-// holdsToken reports whether pair, a part of a raw query, holds one of tokens,
-// whole or split by characters that browsers drop.
 func holdsToken(pair string, tokens *middlewares.Tokens) bool {
 	return tokens.In(pair) ||
 		tokens.In(droppedByBrowsers.Replace(asSent(pair))) ||
 		tokens.In(droppedByBrowsers.Replace(middlewares.FullyDecoded(pair)))
 }
 
-// asSent returns pair, a part of a raw query, with the text of its key and value
-// that a redirect sends: what does not decode is sent as it is written.
+// asSent decodes pair the same way buildDestination does before sending a redirect.
 func asSent(pair string) string {
 	var text strings.Builder
 	for _, param := range parseQueryParamsPreserveOrder(pair) {
@@ -206,7 +191,6 @@ func asSent(pair string) string {
 	return text.String()
 }
 
-// parseRedirectRules parses the redirect file content into a slice of RedirectRule structs.
 func parseRedirectRules(content string) ([]RedirectRule, error) {
 	lines := strings.Split(content, "\n")
 	rules := make([]RedirectRule, 0, len(lines))
@@ -322,7 +306,8 @@ func parseQueryParameters(queryStr string) map[string]string {
 	return params
 }
 
-// Match checks if the request path and query parameters match the rule.
+// Match reports whether the request path and query parameters match the rule
+// without altering an off-site destination's host, returning captured params.
 func (rule *RedirectRule) Match(requestPath, requestRawQuery string) (map[string]string, bool) {
 	params := make(map[string]string)
 
@@ -351,8 +336,6 @@ var (
 	siteNamePart = regexp.MustCompile(`^[A-Za-z0-9-]*$`)
 )
 
-// keepsSite reports whether every value of params used in the site name of the
-// destination fits there, and together they don't leave it empty.
 func (rule *RedirectRule) keepsSite(params map[string]string) bool {
 	if rule.staysOnSite() {
 		return true
@@ -495,11 +478,9 @@ func queryParamsMatch(ruleParams map[string]string, requestQueryParams url.Value
 	return true
 }
 
-// placeholder is the text that stands for a captured value in a destination.
 type placeholder struct{ text, value string }
 
-// placeholders returns the placeholders of params, longest first, since ":id"
-// is also the start of ":idx".
+// Sorted longest first so ":idx" matches before its prefix ":id".
 func placeholders(params map[string]string) []placeholder {
 	found := make([]placeholder, 0, len(params)+1)
 	for name, value := range params {
@@ -513,8 +494,7 @@ func placeholders(params map[string]string) []placeholder {
 	return found
 }
 
-// fillIn replaces the placeholders in text with their values, each passed
-// through encode. It reads text once, so values are never expanded again.
+// Single-pass replacement ensures expanded values are not expanded again.
 func fillIn(text string, found []placeholder, encode func(string) string) string {
 	pairs := make([]string, 0, 2*len(found))
 	for _, p := range found {
@@ -529,8 +509,7 @@ var pathEncoder = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
 
 func asCaptured(value string) string { return value }
 
-// destinationWith returns the rule's destination with the values of params,
-// passed through inPath or inQuery. A value it begins with stays as captured.
+// A leading placeholder stays unencoded so a rule like ":url/:n" can expand a full URL.
 func (rule *RedirectRule) destinationWith(params map[string]string, inPath, inQuery func(string) string) string {
 	found := placeholders(params)
 	path, query, hasQuery := strings.Cut(rule.To, "?")
