@@ -92,32 +92,9 @@ func (s *Server) resolvePublic(name string) (string, string, string, func(), err
 	links := linkTargets{}
 	location, _, err := evalLinksFrom(links, root, boundary, name, nil, nil)
 	if err != nil {
-		if errors.Is(err, errOtherRoot) {
+		if classified := classifyPublicResolveError(root, name, links, err); classified != nil {
 			release()
-			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
-		}
-		if errors.Is(err, errLoop) {
-			release()
-			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, errLoop)
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			release()
-			return "", "", "", noopRelease, err
-		}
-		if isImpossible(name, err) {
-			release()
-			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errImpossible, err)
-		}
-
-		// Visitors must not learn what a link leads to, so this is a refusal too.
-		if links.followed() {
-			release()
-			if failed, ok := errors.AsType[*fs.PathError](err); ok {
-				if _, inside := fileInPath(root, failed.Path); !inside {
-					return "", "", "", noopRelease, fmt.Errorf("%w: %w", errOutside, err)
-				}
-			}
-			return "", "", "", noopRelease, fmt.Errorf("%w: %w", errNotPublic, err)
+			return "", "", "", noopRelease, classified
 		}
 
 		// The error can be about where a link leads that came after the look at
@@ -137,6 +114,29 @@ func (s *Server) resolvePublic(name string) (string, string, string, func(), err
 	}
 
 	return root, boundary, inside, release, nil
+}
+
+func classifyPublicResolveError(root, name string, links linkTargets, err error) error {
+	switch {
+	case errors.Is(err, errOtherRoot):
+		return fmt.Errorf("%w: %w", errOutside, err)
+	case errors.Is(err, errLoop):
+		return fmt.Errorf("%w: %w", errNotPublic, errLoop)
+	case errors.Is(err, fs.ErrNotExist):
+		return err
+	case isImpossible(name, err):
+		return fmt.Errorf("%w: %w", errImpossible, err)
+	case !links.followed():
+		return nil
+	}
+
+	// Visitors must not learn what a link leads to, so this is a refusal too.
+	if failed, ok := errors.AsType[*fs.PathError](err); ok {
+		if _, inside := fileInPath(root, failed.Path); !inside {
+			return fmt.Errorf("%w: %w", errOutside, err)
+		}
+	}
+	return fmt.Errorf("%w: %w", errNotPublic, err)
 }
 
 func (s *Server) hasFiltered(location string) bool {
@@ -259,19 +259,7 @@ func withPath(err error, location string) error {
 func openFolder(parent *os.Root, name string) (*os.Root, error) {
 	folder, err := parent.OpenRoot(name + asFolder)
 	if runtime.GOOS == "linux" && errors.Is(err, fs.ErrPermission) {
-		// That can be about where a link led that is gone again. Opened only to
-		// refer to it, name needs no permission, and is not followed as a link.
-		held, heldErr := parent.OpenFile(name, oPath, 0)
-		if heldErr != nil {
-			if metLink(parent, heldErr) {
-				return nil, errReplaced
-			}
-			return nil, heldErr //nolint:wrapcheck // the error already names the path
-		}
-		defer held.Close()
-		if again, againErr := os.OpenRoot(pathOf(held) + asFolder); !lacksProc(againErr) {
-			folder, err = again, againErr
-		}
+		folder, err = openFolderViaProc(parent, name, err)
 	}
 	if metLink(parent, err) {
 		return nil, errReplaced
@@ -282,17 +270,36 @@ func openFolder(parent *os.Root, name string) (*os.Root, error) {
 
 	// A link is a file of its own, so it differs from the folder it leads to.
 	opened, err := folder.Stat(".")
-	if err == nil {
-		var named os.FileInfo
-		if named, err = parent.Lstat(name); err == nil && !os.SameFile(opened, named) {
-			err = errReplaced
-		}
-	}
 	if err != nil {
 		folder.Close()
-		return nil, err
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	named, err := parent.Lstat(name)
+	if err != nil {
+		folder.Close()
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	if !os.SameFile(opened, named) {
+		folder.Close()
+		return nil, errReplaced
 	}
 	return folder, nil
+}
+
+func openFolderViaProc(parent *os.Root, name string, origErr error) (*os.Root, error) {
+	// That can be about where a link led that is gone again. Opened only to
+	// refer to it, name needs no permission, and is not followed as a link.
+	held, err := parent.OpenFile(name, oPath, 0)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error already names the path
+	}
+	defer held.Close()
+
+	again, againErr := os.OpenRoot(pathOf(held) + asFolder)
+	if lacksProc(againErr) {
+		return nil, origErr
+	}
+	return again, againErr //nolint:wrapcheck // the error already names the path
 }
 
 // metLink returns true if err, from looking up a name in folder that was not a
@@ -628,34 +635,19 @@ func (s *Server) openCustomNotFound(root, rootBoundary, location, boundary strin
 
 	at, isInside := pathInFolder(root, folder, filepath.Dir(location), boundary)
 	inside := filepath.Join(at, filepath.Base(location))
-	if !isInside || s.hasFiltered(inside) {
-		for link, entry := range pageLinks {
-			if entry.target == "" {
-				continue
-			}
-			if _, held := pathInFolder(root, folder, filepath.Dir(link), boundary); held {
-				if isInside {
-					return nil, errPrivate
-				}
-				return nil, errOutside
-			}
+	if (!isInside || s.hasFiltered(inside)) && hasLinkInFolder(root, folder, pageLinks, boundary) {
+		if isInside {
+			return nil, errPrivate
 		}
+		return nil, errOutside
 	}
 
 	var f *os.File
 	switch {
 	case isInside && rootBoundary != "":
-		target, targetErr := boundaryTarget(rootBoundary, filepath.Join(root, inside))
-		if targetErr != nil {
-			return nil, targetErr
-		}
-		f, err = useTarget(target, s.openFileAt)
+		f, err = s.openFileInBoundary(rootBoundary, filepath.Join(root, inside))
 	case boundary != "":
-		target, targetErr := boundaryTarget(boundary, location)
-		if targetErr != nil {
-			return nil, targetErr
-		}
-		f, err = useTarget(target, s.openFileAt)
+		f, err = s.openFileInBoundary(boundary, location)
 	case isInside:
 		f, err = useInside(root, inside, s.openFileIn)
 	default:
@@ -669,6 +661,26 @@ func (s *Server) openCustomNotFound(root, rootBoundary, location, boundary strin
 		return nil, withPath(err, location)
 	}
 	return f, nil
+}
+
+func (s *Server) openFileInBoundary(boundary, location string) (*os.File, error) {
+	target, err := boundaryTarget(boundary, location)
+	if err != nil {
+		return nil, err
+	}
+	return useTarget(target, s.openFileAt)
+}
+
+func hasLinkInFolder(root string, rootInfo os.FileInfo, pageLinks linkTargets, boundary string) bool {
+	for link, entry := range pageLinks {
+		if entry.target == "" {
+			continue
+		}
+		if _, held := pathInFolder(root, rootInfo, filepath.Dir(link), boundary); held {
+			return true
+		}
+	}
+	return false
 }
 
 // pathInFolder returns the relative path of folder inside root (or false if not inside),
@@ -758,9 +770,13 @@ func ReadLoadedFile(location string) ([]byte, *LoadedFile, error) {
 // openMatchingFile follows links so symlinked settings files work, while
 // opening without blocking on a named pipe.
 func openMatchingFile(location string, found os.FileInfo) (*os.File, error) {
-	f, err := openUnleased(func(flag int) (*os.File, error) { return os.OpenFile(location, flag, 0) }) //nolint:gosec // settings files may be links outside the served folder
+	return openMatching(found, func(flag int) (*os.File, error) { return os.OpenFile(location, flag, 0) }) //nolint:gosec // settings files may be links outside the served folder
+}
+
+func openMatching(found os.FileInfo, open func(flag int) (*os.File, error)) (*os.File, error) {
+	f, err := openUnleased(open)
 	if err != nil {
-		return nil, err //nolint:wrapcheck // the error already names the path
+		return nil, err
 	}
 
 	opened, err := f.Stat()
@@ -845,33 +861,28 @@ func statPrivatePath(target privatePath) (os.FileInfo, error) {
 	})
 }
 
-func openPrivateFileAt(folder dirHandle, name string, hasFile func(os.FileInfo) bool) (*LoadedFile, error) {
-	found, err := lstatDirHandle(folder, name)
+//nolint:ireturn // os.FileInfo is what stat calls return
+func lstatRegularAt(folder dirHandle, name string) (os.FileInfo, error) {
+	found, err := statPrivateFileAt(folder, name)
 	if err != nil {
 		return nil, err
-	}
-	if found.Mode()&fs.ModeSymlink != 0 {
-		return nil, errReplaced
 	}
 	if !IsContentFile(found) {
 		return nil, errIrregular
 	}
+	return found, nil
+}
+
+func openPrivateFileAt(folder dirHandle, name string, hasFile func(os.FileInfo) bool) (*LoadedFile, error) {
+	found, err := lstatRegularAt(folder, name)
+	if err != nil {
+		return nil, err
+	}
 	if hasFile(found) {
 		return nil, nil //nolint:nilnil // file is already in seen
 	}
-	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
+	f, err := openMatching(found, func(flag int) (*os.File, error) { return folder.OpenFile(name, flag, 0) })
 	if err != nil {
-		return nil, err //nolint:wrapcheck // caller ignores errors
-	}
-	opened, err := f.Stat()
-	if err == nil && !IsContentFile(opened) {
-		err = errIrregular
-	}
-	if err == nil && !os.SameFile(found, opened) {
-		err = errReplaced
-	}
-	if err != nil {
-		f.Close()
 		return nil, err
 	}
 	return newLoadedFile(f)
@@ -1051,9 +1062,14 @@ func readLink(folder, location string, lookup *pinLookup) (linkStep, error) {
 	if runtime.GOOS != "linux" || info.Size() == int64(len(target)) || !hasProc() {
 		return linkStep{target: target, next: location}, nil
 	}
+	return readProcLink(folder, location, target, lookup)
+}
+
+func readProcLink(folder, location, target string, lookup *pinLookup) (linkStep, error) {
 	through := location
 	if pin, ok := lookup.existing(location); ok {
 		through = pin.through
+		var err error
 		if target, err = os.Readlink(through); err != nil {
 			return linkStep{}, err //nolint:wrapcheck // the error already names the path
 		}
@@ -1263,20 +1279,23 @@ func (l *pinLookup) usedPins() map[string]*pinnedLink {
 	return nil
 }
 
+func (l *pinLookup) unchanged() bool {
+	if len(l.owned) > 0 {
+		return false
+	}
+	if l.snap == nil {
+		return true
+	}
+	usedCount := len(l.used)
+	if l.used == nil && l.reusedKey != "" {
+		usedCount = 1
+	}
+	return usedCount == len(l.snap.links)
+}
+
 func (l *pinLookup) finish(err error) {
-	if err != nil || !l.persist || l.borrowed != nil {
+	if err != nil || !l.persist || l.borrowed != nil || l.unchanged() {
 		return
-	}
-	if l.snap == nil && len(l.owned) == 0 {
-		return
-	}
-	if l.snap != nil && len(l.owned) == 0 {
-		if len(l.snap.links) == 1 && l.reusedKey != "" && l.used == nil {
-			return
-		}
-		if len(l.used) == len(l.snap.links) {
-			return
-		}
 	}
 	keptLinks.slot(l.key).replace(l.snap, l.usedPins())
 }
@@ -1368,6 +1387,23 @@ func (l linkTargets) followed() bool {
 	return false
 }
 
+func (l linkTargets) cached(location string, shared linkTargets) (linkEntry, bool) {
+	if entry, ok := l[location]; ok {
+		return entry, true
+	}
+	if shared == nil {
+		return linkEntry{}, false
+	}
+	entry, ok := shared[location]
+	if !ok || entry.proc {
+		return linkEntry{}, false
+	}
+	if l != nil {
+		l[location] = entry
+	}
+	return entry, true
+}
+
 // fullPath returns an absolute path for location without collapsing "..",
 // preserving steps back past another process's root for link resolution.
 func fullPath(location string) (string, error) {
@@ -1448,42 +1484,14 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, shared link
 			continue
 		}
 
-		next := filepath.Join(resolved, segment)
-		if pin, ok := lookup.existing(next); ok {
-			lookup.record(next, pin)
-			if pin.elsewhere {
-				resolved = pin.through
-				boundary = resolved
-				continue
-			}
+		step, err := resolveLinkStep(resolved, filepath.Join(resolved, segment), links, shared, lookup)
+		if err != nil {
+			return "", "", err
 		}
-
-		entry, known := links[next]
-		if !known && shared != nil {
-			if sharedEntry, ok := shared[next]; ok && !sharedEntry.proc {
-				entry, known = sharedEntry, true
-				if links != nil {
-					links[next] = entry
-				}
-			}
-		}
-		var elsewhere bool
-		if !known || entry.proc {
-			step, err := readLink(resolved, next, lookup)
-			if err != nil {
-				return "", "", err
-			}
-			entry = linkEntry{target: step.target, proc: step.proc}
-			next, elsewhere = step.next, step.elsewhere
-			if links != nil {
-				links[filepath.Join(resolved, segment)] = entry
-			}
-		}
-
-		if entry.target == "" {
-			resolved = next
-			if elsewhere {
-				boundary = next
+		if step.target == "" {
+			resolved = step.next
+			if step.elsewhere {
+				boundary = step.next
 			}
 			continue
 		}
@@ -1493,15 +1501,10 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, shared link
 			return "", "", &fs.PathError{Op: "resolve", Path: location, Err: errLoop}
 		}
 
-		target := filepath.FromSlash(entry.target)
-		volume := filepath.VolumeName(target)
-		if volume != "" || strings.HasPrefix(target, separator) {
-			if boundary != "" {
-				return "", "", errOtherRoot
-			}
-			resolved = cmp.Or(volume, filepath.VolumeName(resolved)) + separator
+		resolved, pending, err = applyLinkTarget(resolved, boundary, step.target, pending)
+		if err != nil {
+			return "", "", err
 		}
-		pending = append(strings.Split(target[len(volume):], separator), pending...)
 	}
 
 	if runtime.GOOS != "windows" {
@@ -1511,4 +1514,39 @@ func evalLinksFrom(links linkTargets, folder, boundary, name string, shared link
 	// Give short names and other spellings their one true form.
 	resolved, err := filepath.EvalSymlinks(resolved)
 	return resolved, boundary, err //nolint:wrapcheck // the error already names the path
+}
+
+func resolveLinkStep(resolved, location string, links, shared linkTargets, lookup *pinLookup) (linkStep, error) {
+	if pin, ok := lookup.existing(location); ok {
+		lookup.record(location, pin)
+		if pin.elsewhere {
+			return linkStep{next: pin.through, proc: true, elsewhere: true}, nil
+		}
+	}
+
+	if entry, ok := links.cached(location, shared); ok && !entry.proc {
+		return linkStep{target: entry.target, next: location}, nil
+	}
+
+	step, err := readLink(resolved, location, lookup)
+	if err != nil {
+		return linkStep{}, err
+	}
+	if links != nil {
+		links[location] = linkEntry{target: step.target, proc: step.proc}
+	}
+	return step, nil
+}
+
+func applyLinkTarget(resolved, boundary, rawTarget string, pending []string) (string, []string, error) {
+	const separator = string(filepath.Separator)
+	target := filepath.FromSlash(rawTarget)
+	volume := filepath.VolumeName(target)
+	if volume != "" || strings.HasPrefix(target, separator) {
+		if boundary != "" {
+			return "", nil, errOtherRoot
+		}
+		resolved = cmp.Or(volume, filepath.VolumeName(resolved)) + separator
+	}
+	return resolved, append(strings.Split(target[len(volume):], separator), pending...), nil
 }
