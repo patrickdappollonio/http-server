@@ -61,7 +61,7 @@ type Server struct {
 	// Custom CSS settings
 	CustomCSS string `flagName:"custom-css-file" sensitive:"false" validate:"omitempty,file"`
 
-	// Viper config settings
+	// Configuration file settings
 	ConfigFilePrefix string
 	SettingsFile     string
 	LoadedSettings   *LoadedFile

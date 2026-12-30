@@ -23,9 +23,8 @@ import (
 	"github.com/patrickdappollonio/http-server/internal/server"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/spf13/viper"
 	"go.uber.org/automaxprocs/maxprocs"
-	"go.yaml.in/yaml/v3"
+	yaml "oneyaml.dev/go"
 )
 
 const (
@@ -91,9 +90,8 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 			return nil
 		},
 
-		// Bind viper settings against the root command
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
-			return bindCobraAndViper(cmd, srv)
+			return bindSettings(cmd, srv)
 		},
 
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -244,15 +242,9 @@ var bindingAliases = map[string][]string{
 	"title":      {envVarPrefix + "page_title"},
 }
 
-// reYAMLLine finds the line a YAML parse error points at. The parser
-// quotes the offending text after it, so only the first match is used.
-var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
-
-var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
-
 // readSettingsFile returns an empty path and nil error when no settings file
 // exists. Returned errors never quote file contents.
-func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
+func readSettingsFile(values map[string]any, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	name := findSettingsFile()
 	if name == "" {
 		return "", nil, nil, nil
@@ -292,7 +284,7 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 	srv.LoadedSettings = loaded
 
-	contents, err := decodeSettingsYAML(v, path, data)
+	contents, err := decodeSettingsYAML(values, path, data)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -300,10 +292,10 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	return path, contents, data, nil
 }
 
-// findSettingsFile checks the same names, in the same order, viper itself would try.
+// Keep the original search order, even for files without a YAML extension.
 func findSettingsFile() string {
 	// Lstat doesn't follow links, so only a name that isn't there is skipped
-	for _, ext := range viper.SupportedExts {
+	for _, ext := range []string{"json", "toml", "yaml", "yml", "properties", "props", "prop", "hcl", "tfvars", "dotenv", "env", "ini"} {
 		name := configFilePrefix + "." + ext
 		if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
 			return name
@@ -317,80 +309,60 @@ func findSettingsFile() string {
 	return ""
 }
 
-func decodeSettingsYAML(v *viper.Viper, path string, data []byte) (*yaml.Node, error) {
-	var contents yaml.Node
-
-	documents := yaml.NewDecoder(bytes.NewReader(data))
-
-	err := documents.Decode(&contents)
-	if err == nil {
-		err = v.ReadConfig(bytes.NewReader(data))
+func decodeSettingsYAML(values map[string]any, path string, data []byte) (*yaml.Node, error) {
+	doc, err := yaml.Parse(data)
+	if err != nil {
+		return nil, invalidYAML(path, err)
 	}
-
-	// An empty file has no document to read
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, invalidYAML(path, &contents, err)
-	}
-
-	// Only the first document is loaded, so settings in the rest would be ignored
-	for {
-		var next yaml.Node
-
-		err := documents.Decode(&next)
-		if errors.Is(err, io.EOF) {
-			return &contents, nil
-		}
-
-		if err != nil {
-			return nil, invalidYAML(path, &contents, err)
-		}
-
-		if len(next.Content) > 0 && next.Content[0].ShortTag() != "!!null" {
+	root := doc.Root()
+	for i := 1; i < doc.Len(); i++ {
+		if doc.Doc(i).Root().Tag() != "tag:yaml.org,2002:null" {
 			return nil, fmt.Errorf("settings file %q has more than one YAML document: write all the settings in one, without \"---\" between them", path)
 		}
 	}
+	if doc.Len() > 0 {
+		// Merge processing can hide duplicate keys inside a merged mapping.
+		seen := make(map[yaml.Node]map[string]bool)
+		for _, entry := range topLevelEntries(&root) {
+			if seen[entry.parent] == nil {
+				seen[entry.parent] = map[string]bool{}
+			}
+			name := entry.key.Value()
+			if seen[entry.parent][name] {
+				line, _ := entry.key.Position()
+				return nil, fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %d: keep only one", path, line)
+			}
+			seen[entry.parent][name] = true
+		}
+		var settings map[string]any
+		if err := doc.Decode(&settings, yaml.MergeKeys()); err != nil {
+			return nil, invalidYAML(path, err)
+		}
+		for name, value := range settings {
+			values[strings.ToLower(name)] = value
+		}
+	}
+	return &root, nil
 }
 
 // statSettingsFile is overridden by tests to simulate OS-specific file modes.
 var statSettingsFile = os.Stat
 
 // invalidYAML omits the raw YAML error text so file contents are not quoted.
-func invalidYAML(path string, contents *yaml.Node, err error) error {
-	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
-		if line := repeatedSettingLine(contents); line != "" {
-			return fmt.Errorf("unable to parse settings file %q: a setting is written more than once, again on line %s: keep only one", path, line)
+func invalidYAML(path string, err error) error {
+	if mismatch, ok := errors.AsType[*yaml.TypeError](err); ok {
+		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %d", path, mismatch.Line)
+	}
+	if syntax, ok := errors.AsType[*yaml.SyntaxError](err); ok {
+		if errors.Is(err, yaml.ErrDuplicateKey) {
+			return fmt.Errorf("unable to parse settings file %q: a value repeats a name, again on line %d: a setting takes a single value or a list of them, not a mapping", path, syntax.Line)
 		}
-
-		return fmt.Errorf("unable to parse settings file %q: a value repeats a name, again on line %s: a setting takes a single value or a list of them, not a mapping", path, m[1])
+		if strings.HasPrefix(syntax.Msg, "undefined alias") {
+			return fmt.Errorf("unable to parse settings file %q: it uses a YAML alias that is not defined: a value that starts with \"*\" needs quotes around it", path)
+		}
+		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %d, which may not be the line with the mistake", path, syntax.Line)
 	}
-
-	if strings.HasPrefix(err.Error(), "yaml: unknown anchor ") {
-		return fmt.Errorf("unable to parse settings file %q: it uses a YAML alias that is not defined: a value that starts with \"*\" needs quotes around it", path)
-	}
-
-	if m := reYAMLLine.FindStringSubmatch(err.Error()); m != nil {
-		return fmt.Errorf("unable to parse settings file %q: invalid YAML: the parser reported line %s, which may not be the line with the mistake", path, m[1])
-	}
-
 	return fmt.Errorf("unable to parse settings file %q: invalid YAML", path)
-}
-
-// repeatedSettingLine returns the line where the settings file repeats the name of
-// a setting, or an empty string if only the values inside it repeat names.
-func repeatedSettingLine(contents *yaml.Node) string {
-	// Values that stay as nodes are not checked for repeated names
-	var settings map[string]yaml.Node
-
-	err := contents.Decode(&settings)
-	if err == nil {
-		return ""
-	}
-
-	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
-		return m[1]
-	}
-
-	return ""
 }
 
 func withoutPath(err error) error {
@@ -401,13 +373,10 @@ func withoutPath(err error) error {
 	return err
 }
 
-func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
-	v := viper.New()
+func bindSettings(rootCommand *cobra.Command, srv *server.Server) error {
+	values := make(map[string]any)
 
-	// Settings files are always parsed as YAML, whatever their extension
-	v.SetConfigType("yaml")
-
-	settingsFile, contents, text, err := readSettingsFile(v, srv)
+	settingsFile, contents, text, err := readSettingsFile(values, srv)
 	if err != nil {
 		return err
 	}
@@ -422,7 +391,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	known := knownSettings(flags)
 	problems := append(unknownSettings(contents, known, settingsFile), repeatedSettings(contents, known, settingsFile)...)
 	problems = append(problems, joinedSettings(contents, text, known, settingsFile)...)
-	problems = append(problems, bindFlags(v, flags, contents, settingsFile)...)
+	problems = append(problems, bindFlags(values, flags, settingsFile)...)
 	problems = append(problems, flagValueProblems(flags)...)
 
 	// A login that could not be read would also look incomplete
@@ -433,7 +402,7 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	return errors.Join(problems...)
 }
 
-func bindFlags(v *viper.Viper, flags *pflag.FlagSet, contents *yaml.Node, settingsFile string) []error {
+func bindFlags(values map[string]any, flags *pflag.FlagSet, settingsFile string) []error {
 	var problems []error
 
 	flags.VisitAll(func(f *pflag.Flag) {
@@ -446,7 +415,7 @@ func bindFlags(v *viper.Viper, flags *pflag.FlagSet, contents *yaml.Node, settin
 			return
 		}
 
-		setting, err := lookupSetting(v, f, contents, settingsFile)
+		setting, err := lookupSetting(values, f, settingsFile)
 		if err != nil {
 			problems = append(problems, err)
 			return
@@ -895,18 +864,19 @@ func unknownSettings(contents *yaml.Node, known []string, settingsFile string) [
 	var problems []error
 
 	for _, entry := range topLevelEntries(contents) {
-		name := entry.key.Value
+		name := entry.key.Value()
 		if slices.Contains(known, strings.ToLower(name)) {
 			continue
 		}
 
 		// A missing colon turns a value into a name without a value of its own
 		printable := printableName(name, known)
-		if entry.value.ShortTag() == "!!null" && closestSetting(name, known) == "" {
+		if entry.value.Tag() == "tag:yaml.org,2002:null" && closestSetting(name, known) == "" {
 			printable = false
 		}
 
-		where := fmt.Sprintf("on line %d of the settings file %q", entry.key.Line, settingsFile)
+		line, _ := entry.key.Position()
+		where := fmt.Sprintf("on line %d of the settings file %q", line, settingsFile)
 
 		msg := fmt.Sprintf("unknown setting %q %s", name, where)
 		if !printable {
@@ -930,7 +900,7 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 
 	spellings := map[string]string{}
 	for _, entry := range topLevelEntries(contents) {
-		written := entry.key.Value
+		written := entry.key.Value()
 		name := strings.ToLower(written)
 
 		first, seen := spellings[name]
@@ -940,9 +910,10 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 		}
 
 		if first != written && slices.Contains(known, name) {
+			line, _ := entry.key.Position()
 			problems = append(problems, fmt.Errorf(
 				"the %q setting on line %d of the settings file %q is written more than once, in different capitals: keep only one",
-				name, entry.key.Line, settingsFile,
+				name, line, settingsFile,
 			))
 		}
 	}
@@ -951,7 +922,7 @@ func repeatedSettings(contents *yaml.Node, known []string, settingsFile string) 
 }
 
 // reLineEnd matches what the YAML parser counts as the end of a line.
-var reLineEnd = regexp.MustCompile(`\r\n|[\r\n\x{85}\x{2028}\x{2029}]`)
+var reLineEnd = regexp.MustCompile(`\r\n|[\r\n]`)
 
 // joinedSettings reports the lines that begin with the name of a setting and that YAML reads
 // as text of an unquoted value, as with a setting that lost its colon or the space after it.
@@ -959,60 +930,46 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 	var problems []error
 
 	lines := reLineEnd.Split(asUTF8(text), -1)
-	nodes := writtenNodes(contents)
-	named := mappingValueNodes(nodes)
+	if contents == nil {
+		return nil
+	}
 
-	for i, n := range nodes {
-		if n.Kind != yaml.ScalarNode || n.Style&^yaml.TaggedStyle != 0 {
-			continue
-		}
-
-		first, last := scalarCheckRange(nodes, i, lines, named[n])
-		for number := first; number <= last; number++ {
-			if err := joinedSettingOnLine(lines[number-1], number, known, settingsFile); err != nil {
-				problems = append(problems, err)
+	var walk func(yaml.Node, bool)
+	walk = func(n yaml.Node, mappingValue bool) {
+		switch n.Kind() {
+		case yaml.InvalidNode, yaml.AliasNode:
+			return
+		case yaml.MappingNode:
+			for key, value := range n.Entries() {
+				walk(key, false)
+				walk(value, true)
+			}
+		case yaml.SequenceNode:
+			for item := range n.Items() {
+				walk(item, false)
+			}
+		case yaml.ScalarNode:
+			if n.Style() != yaml.PlainStyle {
+				return
+			}
+			line, column := n.Position()
+			if line < 1 || line > len(lines) {
+				return
+			}
+			first := line + 1
+			if mappingValue && len(lines[line-1])-len(strings.TrimLeft(lines[line-1], " \t")) == column-1 {
+				first = line
+			}
+			last := min(len(lines), line+len(reLineEnd.FindAllStringIndex(n.Source(), -1)))
+			for number := first; number <= last; number++ {
+				if err := joinedSettingOnLine(lines[number-1], number, known, settingsFile); err != nil {
+					problems = append(problems, err)
+				}
 			}
 		}
 	}
-
+	walk(*contents, false)
 	return problems
-}
-
-func mappingValueNodes(nodes []*yaml.Node) map[*yaml.Node]bool {
-	named := map[*yaml.Node]bool{}
-	for _, n := range nodes {
-		if n.Kind != yaml.MappingNode {
-			continue
-		}
-
-		for value := 1; value < len(n.Content); value += 2 {
-			named[n.Content[value]] = true
-		}
-	}
-
-	return named
-}
-
-func scalarCheckRange(nodes []*yaml.Node, i int, lines []string, isMappingValue bool) (int, int) {
-	n := nodes[i]
-
-	// An item of a list can be the name of a setting, so only the value of a name
-	// is checked from the line it begins on
-	first := n.Line + 1
-	if isMappingValue && startsLine(lines, n) {
-		first = n.Line
-	}
-
-	// An unquoted value can go on until the next thing written in the file
-	last := len(lines)
-	if i+1 < len(nodes) {
-		last = min(last, nodes[i+1].Line)
-		if startsLine(lines, nodes[i+1]) {
-			last--
-		}
-	}
-
-	return first, last
 }
 
 func joinedSettingOnLine(line string, number int, known []string, settingsFile string) error {
@@ -1056,29 +1013,6 @@ func asUTF8(text []byte) string {
 	return string(utf16.Decode(units))
 }
 
-func writtenNodes(n *yaml.Node) []*yaml.Node {
-	if n == nil {
-		return nil
-	}
-
-	nodes := []*yaml.Node{n}
-	for _, child := range n.Content {
-		nodes = append(nodes, writtenNodes(child)...)
-	}
-
-	return nodes
-}
-
-func startsLine(lines []string, n *yaml.Node) bool {
-	if n.Line < 1 || n.Line > len(lines) {
-		return false
-	}
-
-	line := lines[n.Line-1]
-
-	return len(line)-len(strings.TrimLeft(line, " \t")) == n.Column-1
-}
-
 func settingAtStart(text string, known []string) (string, bool) {
 	colon := false
 	if i := strings.IndexFunc(text, func(r rune) bool { return r == '=' || r == ':' || looksBlank(r) }); i >= 0 {
@@ -1104,46 +1038,45 @@ func looksBlank(r rune) bool {
 }
 
 type settingsEntry struct {
-	key, value *yaml.Node
+	parent, key, value yaml.Node
 }
 
-// topLevelEntries lists the entries at the top level of a settings file,
-// including those merged into it with "<<".
-func topLevelEntries(n *yaml.Node) []settingsEntry {
-	if n == nil {
+// Include settings inherited through the optional YAML merge extension.
+func topLevelEntries(root *yaml.Node) []settingsEntry {
+	if root == nil {
 		return nil
 	}
-
 	var entries []settingsEntry
-
-	switch n.Kind {
-	case yaml.DocumentNode, yaml.SequenceNode:
-		for _, child := range n.Content {
-			entries = append(entries, topLevelEntries(child)...)
+	visited := map[yaml.Node]bool{}
+	var walk func(yaml.Node)
+	walk = func(n yaml.Node) {
+		if visited[n] {
+			return
 		}
-
-	case yaml.AliasNode:
-		return topLevelEntries(n.Alias)
-
-	case yaml.ScalarNode:
-		return nil
-
-	case yaml.MappingNode:
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			key, value := n.Content[i], n.Content[i+1]
-			if key.Kind == yaml.AliasNode {
-				key = key.Alias
+		visited[n] = true
+		switch n.Kind() {
+		case yaml.InvalidNode, yaml.ScalarNode:
+			return
+		case yaml.SequenceNode:
+			for item := range n.Items() {
+				walk(item)
 			}
-
-			if key.ShortTag() == "!!merge" {
-				entries = append(entries, topLevelEntries(value)...)
-				continue
+		case yaml.AliasNode:
+			walk(n.Target())
+		case yaml.MappingNode:
+			for key, value := range n.Entries() {
+				if key.Kind() == yaml.AliasNode {
+					key = key.Target()
+				}
+				if key.Value() == "<<" && key.Style() == yaml.PlainStyle {
+					walk(value)
+					continue
+				}
+				entries = append(entries, settingsEntry{n, key, value})
 			}
-
-			entries = append(entries, settingsEntry{key, value})
 		}
 	}
-
+	walk(*root)
 	return entries
 }
 
@@ -1207,12 +1140,12 @@ type settingValue struct {
 
 // lookupSetting resolves an unset flag from deliberate environment variables,
 // the settings file, and finally USERNAME; errors never include the value.
-func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
+func lookupSetting(values map[string]any, f *pflag.Flag, settingsFile string) (settingValue, error) {
 	if setting := envSetting(f); setting.found {
 		return setting, nil
 	}
 
-	setting, err := fileSetting(v, f, contents, settingsFile)
+	setting, err := fileSetting(values, f, settingsFile)
 	if err != nil || setting.found || f.Name != usernameSetting {
 		return setting, err
 	}
@@ -1251,19 +1184,15 @@ func envSetting(f *pflag.Flag) settingValue {
 	return blank
 }
 
-func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
+func fileSetting(values map[string]any, f *pflag.Flag, settingsFile string) (settingValue, error) {
 	source := fmt.Sprintf("the settings file %q", settingsFile)
 
-	// viper says that a name without a value is not set
-	if !v.IsSet(f.Name) {
-		written := slices.Contains(loginSettings, f.Name) && slices.ContainsFunc(topLevelEntries(contents), func(entry settingsEntry) bool {
-			return strings.EqualFold(entry.key.Value, f.Name)
-		})
-
-		return settingValue{source: source, found: written}, nil
+	raw, written := values[f.Name]
+	if raw == nil {
+		return settingValue{source: source, found: written && slices.Contains(loginSettings, f.Name)}, nil
 	}
 
-	switch raw := v.Get(f.Name).(type) {
+	switch raw := raw.(type) {
 	case []any:
 		if f.Value.Type() != "stringSlice" {
 			return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)
@@ -1276,7 +1205,21 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 		return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a mapping", f.Name, source)
 	}
 
-	value := v.GetString(f.Name)
+	value := fmt.Sprint(raw)
+	if value != "" {
+		switch f.Value.Type() {
+		case "bool":
+			if _, ok := raw.(bool); !ok {
+				return settingValue{}, &server.SettingError{Setting: f.Name, Source: source, Value: value, Problem: "must be true or false (without quotes)"}
+			}
+		case "int":
+			switch raw.(type) {
+			case int, int64, uint64:
+			default:
+				return settingValue{}, &server.SettingError{Setting: f.Name, Source: source, Value: value, Problem: "must be a whole number (without quotes)"}
+			}
+		}
+	}
 
 	return settingValue{value, source, value != "" || slices.Contains(loginSettings, f.Name)}, nil
 }

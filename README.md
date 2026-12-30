@@ -68,9 +68,15 @@ A message about a value that cannot be used names the setting, where the value w
 
 In the configuration file, YAML ends a plain setting name at a colon followed by a space, a tab, a line break, or the end of the file; a colon without one does not end it, even inside `{...}` or `[...]` (where `{jwt-key:my-secret}` parses as a single key `"jwt-key:my-secret"` with a null value). An indented line without one is read as text of the value of the setting above it, so a setting that lost its colon, or the space after it, becomes part of another value: with `title: My site` followed by an indented `jwt-key my-secret`, the title would be `My site jwt-key my-secret` and no key would be set, and the same goes for `jwt-key:my-secret`. So the server stops when a line that YAML reads as text of a value without quotes begins with the name of a setting, in any letter case, followed by a space, a tab, an equals sign, a colon or the end of the line. Characters that look blank, such as the non-breaking spaces in text pasted from a web page, count as spaces there and before the name. That is any line of such a value after its first, and the first one too when the value begins on the line after its setting, as in `title:` followed by an indented `jwt-key my-secret`. The message gives the line number and the name of the setting, and says whether the colon or the space is missing. Add it, or, if the line is text, as in a long title whose second line begins with `password` or `path`, put the value in quotes: a value in quotes or in a `|` or `>` block is never stopped this way.
 
-When the configuration file is not valid YAML, the line in the message is the one the YAML parser reported. The mistake may be on another line, before or after it: a quote left open on the first line is reported at the end of the file.
+If the parser reports a line number, check that line and the lines above it. A missing closing quote can cause an error later in the file.
 
-In the configuration file and in environment variables, true or false settings take `true`, `True`, `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`. Other words, such as `yes`, `off` or `tRUE`, stop the server.
+The configuration file uses the **YAML 1.2 Core schema**. Existing `<<` merges still work.
+
+* Use `true` or `false` for boolean settings. `True`, `TRUE`, `False` and `FALSE` also work. YAML reads `yes`, `off` and `"true"` as text, and `1` and `0` as numbers. For example, `title: yes` displays the word `yes`, but `gzip: yes` stops startup.
+* Use unquoted integers for `port` and `custom-404-code`. Leading zeros are decimal, so `port: 05000` selects port 5000. Use `0o` for octal.
+* Dates such as `2026-01-02` stay as text. Quote text that looks like a number or a boolean to keep its exact spelling, such as `password: "00123"`.
+
+Command-line flags and environment variables still accept `true`, `True`, `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`.
 
 ### Static binary
 
