@@ -11,17 +11,14 @@ import (
 	"time"
 )
 
-// shutdownTimeout is how long a stop request waits for open connections.
 var shutdownTimeout = 5 * time.Minute
 
 // farewellTimeout caps waiting for the closing log line, matching errorPrintTimeout in main.go.
 var farewellTimeout = 5 * time.Second
 
-// requestTimeout is how long a visitor has to send a whole request, body included.
 var requestTimeout = 10 * time.Second
 
-// idleTimeout is how long a connection stays open between requests. Google Cloud's
-// application load balancer reuses connections that have been idle for up to 10 minutes.
+// idleTimeout exceeds Google Cloud ALB's 10-minute idle keep-alive window.
 var idleTimeout = 11 * time.Minute
 
 // ListenAndServe answers requests until the program is asked to stop.
@@ -29,9 +26,8 @@ func (s *Server) ListenAndServe() error {
 	return s.ListenAndReload(nil, nil)
 }
 
-// ListenAndReload is ListenAndServe for settings that can change: at each of
-// reloads, a server that load fills in with settings takes over the requests that
-// come from then on. If load fails, the running settings stay.
+// ListenAndReload serves requests like ListenAndServe and reloads settings via
+// load on each signal from reloads; if load fails, the running settings stay.
 func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Server) error) error {
 	site := &reloadable{}
 	if err := site.use(s); err != nil {
@@ -63,14 +59,11 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 	// Closed once the farewell is logged, so a normal stop does not lose it
 	farewellLogged := make(chan struct{})
 
-	// Closed once a stop is requested
 	stopping := make(chan struct{})
 
-	// Closed when the server ends
 	ended := make(chan struct{})
 	defer close(ended)
 
-	// Reload one at a time
 	go func() {
 		for {
 			select {

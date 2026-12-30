@@ -100,7 +100,6 @@ func (s *Server) PrintStartup() {
 	s.printWarnings()
 }
 
-// printRedirections prints how many redirections are in use.
 func (s *Server) printRedirections() {
 	if s.redirects == nil {
 		fmt.Fprintln(s.LogOutput, startupPrefix, "No redirections in use")

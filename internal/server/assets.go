@@ -16,10 +16,6 @@ import (
 //go:embed assets/*
 var assets embed.FS
 
-// serveAssets returns a handler that serves the assets from the code's "assets"
-// folder as an embedded filesystem. The handler strips any potential prefix from
-// the request path. Assets will be served after the server-wide prefix has been
-// set.
 func (s *Server) serveAssets(prefix string) func(http.ResponseWriter, *http.Request) {
 	files := http.FileServer(http.FS(assets))
 	etags := s.assetETags()
@@ -46,8 +42,6 @@ func (s *Server) serveAssets(prefix string) func(http.ResponseWriter, *http.Requ
 	}
 }
 
-// assetETags returns a function for every asset that gets an ETag, by path. Each
-// one calculates the ETag on its first call: assets never change.
 func (s *Server) assetETags() map[string]func() string {
 	etags := make(map[string]func() string)
 

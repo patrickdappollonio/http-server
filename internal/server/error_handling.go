@@ -60,7 +60,6 @@ type ValidationError struct {
 	Param string
 }
 
-// Error implements the error interface
 func (v *ValidationError) Error() string {
 	var humanMsg string
 	switch v.Tag {
@@ -86,8 +85,8 @@ func (v *ValidationError) Error() string {
 	return msg
 }
 
-// FieldToValidationError converts a validator.FieldError from
-// the validator v10 package to a local ValidationError
+// FieldToValidationError converts field into a ValidationError, clearing Value
+// when the setting is sensitive.
 func FieldToValidationError(field validator.FieldError) *ValidationError {
 	err := &ValidationError{
 		Field: field.Field(),
@@ -96,7 +95,7 @@ func FieldToValidationError(field validator.FieldError) *ValidationError {
 		Param: field.Param(),
 	}
 
-	// Don't keep what must not be shown
+	// Sensitive values are cleared here so inspecting Value cannot expose them.
 	if isSensitive(err.Field) {
 		err.Value = nil
 	}
@@ -115,7 +114,6 @@ type SettingError struct {
 	OtherSource string // where the value of Other was read from, when known
 }
 
-// Error implements the error interface
 func (e *SettingError) Error() string {
 	var from string
 	if e.Source != "" {
@@ -134,13 +132,10 @@ func (e *SettingError) Error() string {
 	return fmt.Sprintf("the value of the %q setting%s cannot be used, and is not shown because it may hold a secret: %s", e.Setting, from, problem)
 }
 
-// isSensitive reports whether a setting, named as its flag, keeps its value out
-// of startup errors. All do, but for those with a Server field that says otherwise.
 func isSensitive(setting string) bool {
 	return markedSensitive(reflect.TypeFor[Server](), setting)
 }
 
-// markedSensitive is isSensitive for the settings that the fields of a struct type describe.
 func markedSensitive(settings reflect.Type, setting string) bool {
 	for _, field := range reflect.VisibleFields(settings) {
 		if field.Tag.Get("flagName") == setting {
@@ -161,7 +156,6 @@ func HarmlessValue(setting, value string) (string, bool) {
 	return strconv.Quote(value), true
 }
 
-// reWindowsDrive matches the drive a Windows path starts with.
 var reWindowsDrive = regexp.MustCompile(`^[A-Za-z]:`)
 
 // MayHoldSecret reports whether a value given where a path goes can be a mistyped
@@ -174,8 +168,6 @@ func MayHoldSecret(value string) bool {
 		strings.Contains(lower, "pass") || strings.Contains(lower, "jwt")
 }
 
-// shown returns the value of a setting for a startup error, or a note in its
-// place when it can't be shown.
 func shown(setting, value string) string {
 	if quoted, ok := HarmlessValue(setting, value); ok {
 		return quoted

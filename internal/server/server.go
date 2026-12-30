@@ -65,7 +65,7 @@ type Server struct {
 	ConfigFilePrefix string
 	SettingsFile     string
 	LoadedSettings   *LoadedFile
-	earlierFiles     []*LoadedFile // settings and rules files that were in use before, or that a reload rejected
+	earlierFiles     []*LoadedFile
 
 	// Internal fields
 	cacheBuster       string
@@ -95,8 +95,6 @@ func (s *Server) SetVersion(version string) {
 // an encoded one. The page template encodes the rest.
 var cssURLEscaper = strings.NewReplacer("%", "%25", "#", "%23", "?", "%3F")
 
-// getCustomCSSURL returns the address of the custom CSS file, from the place it
-// has inside the served folder, or an empty string without one.
 func (s *Server) getCustomCSSURL() string {
 	if s.CustomCSS == "" {
 		return ""

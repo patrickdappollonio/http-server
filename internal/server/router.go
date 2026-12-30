@@ -21,7 +21,6 @@ func (s *Server) router() http.Handler {
 	// Allow logging all request to our custom logger
 	r.Use(middlewares.LogRequest(s.LogOutput, logFormat, "token"))
 
-	// Keep browsers from guessing the type of any answer
 	r.Use(middlewares.NoSniff)
 
 	r.Use(s.rejectTooManyQueryParams)
@@ -43,7 +42,6 @@ func (s *Server) router() http.Handler {
 		})
 	}
 
-	// Limit how the responses behind a login can be cached
 	privateCache := func(next http.Handler) http.Handler { return next }
 	if s.IsBasicAuthEnabled() || s.JWTSigningKey != "" {
 		privateCache = middlewares.PrivateCache
@@ -65,8 +63,7 @@ func (s *Server) router() http.Handler {
 		r.Use(middlewares.Gzip)
 	}
 
-	// Enable etag support for generated pages up to the size
-	// limit, and only if the feature is enabled
+	// Registered after Gzip so Gzip can suffix ETag values on compressed responses.
 	maxBodySize := s.etagMaxSizeBytes
 	r.Use(middlewares.Etag(!s.ETagDisabled, maxBodySize))
 
@@ -75,7 +72,6 @@ func (s *Server) router() http.Handler {
 		r.Use(middlewares.EnableCORS)
 	}
 
-	// With JWT, redirects can hold a token in their request or destination
 	if s.JWTSigningKey != "" {
 		r.Use(middlewares.NoStoreTokenRedirects)
 	}
