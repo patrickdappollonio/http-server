@@ -139,7 +139,8 @@ func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error)
 	return loadedContent{data: data, loaded: loaded}, nil
 }
 
-// LoadRedirectionsIfEnabled loads the redirections file if redirections are enabled
+// LoadRedirectionsIfEnabled loads the served folder's redirections file if
+// present, restricting redirects to same-site targets when JWT auth is active.
 func (s *Server) LoadRedirectionsIfEnabled() error {
 	// If redirections are disabled, return immediately
 	if s.DisableRedirects {

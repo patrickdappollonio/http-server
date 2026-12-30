@@ -38,12 +38,10 @@ var getValidator = sync.OnceValue(func() *validator.Validate {
 // dates of tokens that has no JWT key and no other login.
 var ErrTokenDatesWithoutLogin = errors.New("the \"ensure-unexpired-jwt\" setting is on but the JWT key is missing, so the site would be open to everyone: set the \"jwt-key\" setting, or turn off \"ensure-unexpired-jwt\"")
 
-// Validate checks the configuration using struct tags and validate
-// if the fields are valid per those rules
+// Validate checks server settings and filesystem access, loading the custom
+// 404 page and populating derived limits and settings-file identity.
 func (s *Server) Validate() error {
-	// A login needs both halves, and starting with only one would leave
-	// the site open or silently ignore what was configured. The messages
-	// don't include the values, as both are secrets.
+	// Credential values are secrets, so these errors omit them.
 	if s.Username != "" && s.Password == "" {
 		return errors.New("a username was set without a password: set both the username and password settings, or neither")
 	}
@@ -52,7 +50,6 @@ func (s *Server) Validate() error {
 		return errors.New("a password was set without a username: set both the username and password settings, or neither")
 	}
 
-	// Checking the dates of tokens turns no login on
 	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
 		return ErrTokenDatesWithoutLogin
 	}
@@ -64,7 +61,6 @@ func (s *Server) Validate() error {
 		}
 	}
 
-	// Check that the status code is set only if the status page was also set
 	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
 		return &SettingError{
 			Setting: "custom-404-code",
@@ -142,7 +138,6 @@ func (s *Server) Validate() error {
 		s.notFoundPage = page
 	}
 
-	// Check that visitors can get the custom CSS file
 	if s.CustomCSS != "" {
 		// Requests are also refused for a hidden name before links are followed
 		hidden := slices.ContainsFunc(strings.Split(stylesheet, string(filepath.Separator)), s.isFiltered)
@@ -168,8 +163,6 @@ func (s *Server) Validate() error {
 	return nil
 }
 
-// notFoundPageProblem says why the custom 404 page, which failed with err, can't
-// be used, and what to do when only its name is the problem.
 func (s *Server) notFoundPageProblem(err error) string {
 	if errors.Is(err, os.ErrNotExist) {
 		return "it does not exist"
@@ -293,7 +286,6 @@ func validateIsPathPrefix(field validator.FieldLevel) bool {
 	return reIsPathPrefix.MatchString(field.Field().String())
 }
 
-// validateIsHTTPStatus checks if the value is a known HTTP status code
 func validateIsHTTPStatus(field validator.FieldLevel) bool {
 	return http.StatusText(int(field.Field().Int())) != ""
 }

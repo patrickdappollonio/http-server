@@ -8,9 +8,8 @@ import (
 	"syscall"
 )
 
-// ReloadRequests returns a channel that receives when the operator asks for the
-// settings to be read again. A request waits there until it is received, and
-// more of them in the meantime count as one.
+// ReloadRequests returns a channel notified when a reload is signaled;
+// pending requests coalesce into one until received.
 func ReloadRequests() <-chan os.Signal {
 	requests := make(chan os.Signal, 1)
 	signal.Notify(requests, syscall.SIGUSR1)

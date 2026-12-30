@@ -32,11 +32,8 @@ const (
 // maxLooks is how often a request looks for something that keeps being replaced.
 const maxLooks = 10
 
-// errLoop is returned for paths that go over the limits.
 var errLoop = errors.New("path goes through too many links or folders")
 
-// errOtherRoot is returned when a path inside another process's root meets a
-// link with a full path or steps back past that root.
 var errOtherRoot = errors.New("a link with a full path, or a step back past the root of another process, can't be followed")
 
 // errNotPublic is returned for files that exist but are not for visitors. The
@@ -50,10 +47,8 @@ var (
 	errReplaced  = fmt.Errorf("%w: it was replaced during the request", errNotPublic)
 )
 
-// errNoMounts is returned where the system tells nothing about mounts.
 var errNoMounts = errors.New("no information about mounts")
 
-// errImpossible is returned for paths that no file can have.
 var errImpossible = errors.New("no file can have this path")
 
 // localName converts the URL path of a file, without its path prefix, to a name
@@ -144,13 +139,12 @@ func (s *Server) resolvePublic(name string) (string, string, string, func(), err
 	return root, boundary, inside, release, nil
 }
 
-// hasFiltered returns true if a segment of a local path is hidden from visitors.
 func (s *Server) hasFiltered(location string) bool {
 	return slices.ContainsFunc(strings.Split(location, string(filepath.Separator)), s.isFiltered)
 }
 
-// usePublic is useInside for what name leads to. A 404 gets a second look
-// first: links get re-pointed.
+// usePublic resolves name inside the served folder and calls fn on its parent
+// root and base name, retrying once on a 404 error in case a link re-pointed.
 //
 //nolint:ireturn // returns whatever type the caller's function makes
 func usePublic[T any](s *Server, name string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
@@ -169,15 +163,15 @@ func usePublic[T any](s *Server, name string, fn func(folder *os.Root, base stri
 			result, err = useInside(served, inside, fn)
 		}
 		if inside != name && errors.Is(err, fs.ErrPermission) {
-			// Behind a link, this is a refusal as in resolvePublic.
+			// Behind a link, permission errors become refusals so link targets stay hidden.
 			err = fmt.Errorf("%w: %w", errNotPublic, err)
 		}
 		return result, err
 	})
 }
 
-// lookAgain calls look once more if again accepts its error. Looks during which
-// something is replaced don't count, up to maxLooks in all.
+// lookAgain retries look once when again accepts its error. Attempts where a
+// file was replaced do not consume that retry, up to the attempt cap.
 //
 //nolint:ireturn // returns whatever type the caller's function makes
 func lookAgain[T any](again func(error) bool, look func() (T, error)) (T, error) {
@@ -201,9 +195,8 @@ func lookAgain[T any](again func(error) bool, look func() (T, error)) (T, error)
 // otherwise waits for a writer.
 const asFolder = string(filepath.Separator) + "."
 
-// useInside calls fn with the folder that has the last segment of inside, a
-// path in served free of links, and that segment. A link that took the place of
-// a folder since inside was resolved is not followed.
+// useInside walks the link-free path inside under served and calls fn with its
+// parent *os.Root and base name, refusing any folder replaced by a link.
 //
 //nolint:ireturn // returns whatever type the caller's function makes
 func useInside[T any](served, inside string, fn func(folder *os.Root, base string) (T, error)) (T, error) {
@@ -255,7 +248,6 @@ func useInRoot[T any](folder *os.Root, inside string, fn func(folder *os.Root, b
 	return result, withPath(err, inside)
 }
 
-// withPath returns err with location as the path it names, if it names one.
 func withPath(err error, location string) error {
 	if failed, ok := errors.AsType[*fs.PathError](err); ok {
 		return &fs.PathError{Op: failed.Op, Path: location, Err: failed.Err}
@@ -335,8 +327,6 @@ func leavesRoot(root *os.Root, err error) bool {
 	return cached != nil && errors.Is(err, *cached)
 }
 
-// statPublic describes the file or folder that name leads to.
-//
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
@@ -344,8 +334,6 @@ func (s *Server) statPublic(name string) (os.FileInfo, error) {
 	})
 }
 
-// statPublicWith is statPublic using a precomputed snapshot of private files.
-//
 //nolint:ireturn // os.FileInfo is what stat calls return
 func (s *Server) statPublicWith(name string, privateFiles []os.FileInfo) (os.FileInfo, error) {
 	return usePublic(s, name, func(folder *os.Root, base string) (os.FileInfo, error) {
@@ -354,7 +342,6 @@ func (s *Server) statPublicWith(name string, privateFiles []os.FileInfo) (os.Fil
 	})
 }
 
-// openPublic opens the file that name leads to.
 func (s *Server) openPublic(name string) (*os.File, error) {
 	return usePublic(s, name, s.openFileIn)
 }
@@ -438,7 +425,6 @@ func statIn(boundary, location string) (os.FileInfo, error) {
 	return info, nil
 }
 
-// openFileIn opens the file called base in folder, unless it is a link.
 func (s *Server) openFileIn(folder *os.Root, base string) (*os.File, error) {
 	return s.openChecked(func(name string) (os.FileInfo, error) {
 		return lstatNoJunction(folder.Lstat, folder.Readlink, name)
@@ -465,9 +451,8 @@ func (s *Server) openPublicFolder(name string) (*os.Root, error) {
 // for a writer.
 const openWithoutWaiting = os.O_RDONLY | syscall.O_NONBLOCK
 
-// openUnleased calls open with openWithoutWaiting, and waits out a lease that
-// another program holds on the file: Linux makes that program give it up. A
-// missing permission gets a second look, as it can be about where a link led.
+// openUnleased opens non-blockingly and waits out any Linux file lease.
+// Permission errors retry through a descriptor in case a link was swapped.
 func openUnleased(open func(flag int) (*os.File, error)) (*os.File, error) {
 	f, err := open(openWithoutWaiting)
 	if runtime.GOOS != "linux" || !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, fs.ErrPermission) {
@@ -501,8 +486,6 @@ func lacksProc(err error) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
-// openChecked opens the file that stat and open find at location, if
-// checkPublicFile allows it.
 func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(string) (*os.File, error), location string) (*os.File, error) {
 	// Opening a device can have effects of its own, so look at the file first.
 	found, err := stat(location)
@@ -528,7 +511,6 @@ func (s *Server) openChecked(stat func(string) (os.FileInfo, error), open func(s
 	return f, nil
 }
 
-// checkPublicFile is checkPublic for where a folder is not an answer either.
 func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 	info, err = s.checkPublic(info, err)
 	if err == nil && info.IsDir() {
@@ -537,8 +519,6 @@ func (s *Server) checkPublicFile(info os.FileInfo, err error) error {
 	return err
 }
 
-// checkPublic validates a stat result against the current private files.
-//
 //nolint:ireturn // passes on the os.FileInfo of a stat call
 func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	if err != nil {
@@ -547,8 +527,7 @@ func (s *Server) checkPublic(info os.FileInfo, err error) (os.FileInfo, error) {
 	return checkPublicWith(info, err, s.privateFiles())
 }
 
-// checkPublicWith rejects irregular files, files in the given private snapshot,
-// and symlinks (already resolved earlier, so one seen here replaced the target).
+// checkPublicWith treats a symlink as a replaced target because links are resolved earlier.
 //
 //nolint:ireturn // passes on the os.FileInfo of a stat call
 func checkPublicWith(info os.FileInfo, err error, privateFiles []os.FileInfo) (os.FileInfo, error) {
@@ -574,7 +553,6 @@ type notFoundPage struct {
 	etag        string
 }
 
-// loadNotFoundPage checks the custom 404 page and reads it into memory.
 func (s *Server) loadNotFoundPage() (*notFoundPage, error) {
 	served, err := fullPath(s.Path)
 	if err != nil {
@@ -904,7 +882,6 @@ func openPrivatePath(target privatePath, seen []*LoadedFile) (*LoadedFile, error
 		return slices.ContainsFunc(seen, func(file *LoadedFile) bool { return os.SameFile(file.info, info) })
 	}
 	if !target.rulesDir {
-		// Opening a named pipe waits for a writer, so look at the file first.
 		info, err := os.Stat(target.location)
 		if err != nil || !IsContentFile(info) || hasFile(info) {
 			return nil, err //nolint:wrapcheck // caller ignores errors
@@ -967,7 +944,6 @@ func (s *Server) loadedFiles() []*LoadedFile {
 	return files
 }
 
-// privatePaths lists where the settings and rules files of s are.
 func (s *Server) privatePaths() []privatePath {
 	var paths []privatePath
 	if s.SettingsFile != "" {
@@ -1002,7 +978,6 @@ func (s *Server) privateFiles() []os.FileInfo {
 	return files
 }
 
-// isSameFile returns true if both paths lead to the same file or folder.
 func isSameFile(a, b string) bool {
 	first, err := os.Stat(a) //nolint:gosec // only compares where paths lead; files are opened through os.Root
 	if err != nil {
@@ -1012,7 +987,6 @@ func isSameFile(a, b string) bool {
 	return err == nil && os.SameFile(first, second)
 }
 
-// isAnyOf returns true if info describes the same file on disk as any of files.
 func isAnyOf(info os.FileInfo, files []os.FileInfo) bool {
 	return slices.ContainsFunc(files, func(file os.FileInfo) bool {
 		return os.SameFile(info, file)
@@ -1385,7 +1359,6 @@ type linkEntry struct {
 // re-points; /proc process links are marked proc and re-evaluated per lookup.
 type linkTargets map[string]linkEntry
 
-// followed returns true if a path resolved with l went through a link.
 func (l linkTargets) followed() bool {
 	for _, entry := range l {
 		if entry.target != "" {

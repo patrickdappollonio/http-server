@@ -16,21 +16,18 @@ type reloadable struct {
 	handler atomic.Pointer[http.Handler]
 }
 
-// ServeHTTP implements the http.Handler interface.
 func (a *reloadable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	(*a.handler.Load()).ServeHTTP(w, r)
 }
 
 // use answers the requests that come from now on with the settings of s.
 func (a *reloadable) use(s *Server) error {
-	// Generate the appropriate templates for the entire server
 	dltemplates, err := s.generateTemplates()
 	if err != nil {
 		return err
 	}
 	s.templates = dltemplates
 
-	// Configure a cache buster if the option is enabled
 	if !s.DisableCacheBuster {
 		s.cacheBuster = s.version
 	}
@@ -89,7 +86,6 @@ func (a *reloadable) reload(load func(next *Server) error, stopping <-chan struc
 	fmt.Fprintln(logOutput, "Reload applied: new requests use the new settings")
 }
 
-// hasLogin returns true if visitors have to say who they are.
 func (s *Server) hasLogin() bool {
 	return s.IsBasicAuthEnabled() || s.JWTSigningKey != ""
 }
