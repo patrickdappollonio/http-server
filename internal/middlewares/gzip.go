@@ -139,6 +139,10 @@ func (discarder) Write(p []byte) (int, error) { return len(p), nil }
 func (discarder) Flush() error                { return nil }
 func (discarder) Close() error                { return nil }
 
+func isInterimStatus(statusCode int) bool {
+	return statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols
+}
+
 func bodyAllowedForStatus(status int) bool {
 	switch {
 	case status >= 100 && status <= 199:
@@ -161,7 +165,7 @@ type headWriter struct {
 }
 
 func (w *headWriter) WriteHeader(statusCode int) {
-	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+	if isInterimStatus(statusCode) {
 		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
@@ -236,7 +240,7 @@ func (w *headAnswer) WriteHeader(statusCode int) {
 	if w.wroteHeader {
 		return
 	}
-	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+	if isInterimStatus(statusCode) {
 		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
@@ -266,18 +270,24 @@ func (w *headAnswer) finish() {
 	if !w.wroteHeader {
 		return
 	}
-	if w.written > 0 && bodyAllowedForStatus(w.statusCode) {
-		h := w.Header()
-		if _, hasType := h["Content-Type"]; !hasType && len(w.sniff) > 0 && h.Get("Content-Encoding") == "" && h.Get("Transfer-Encoding") == "" {
-			h.Set("Content-Type", http.DetectContentType(w.sniff))
-		}
-		if w.written <= maxInferredContentLength &&
-			h.Get("Content-Length") == "" && h.Get("Content-Encoding") == "" &&
-			h.Get("Transfer-Encoding") == "" && len(h.Values("Trailer")) == 0 {
-			h.Set("Content-Length", strconv.FormatInt(w.written, 10))
-		}
-	}
+	w.inferHeaders()
 	w.ResponseWriter.WriteHeader(w.statusCode)
+}
+
+func (w *headAnswer) inferHeaders() {
+	if w.written <= 0 || !bodyAllowedForStatus(w.statusCode) {
+		return
+	}
+	h := w.Header()
+	if h.Get("Content-Encoding") != "" || h.Get("Transfer-Encoding") != "" {
+		return
+	}
+	if _, hasType := h["Content-Type"]; !hasType && len(w.sniff) > 0 {
+		h.Set("Content-Type", http.DetectContentType(w.sniff))
+	}
+	if w.written <= maxInferredContentLength && h.Get("Content-Length") == "" && len(h.Values("Trailer")) == 0 {
+		h.Set("Content-Length", strconv.FormatInt(w.written, 10))
+	}
 }
 
 type lengthWriter struct {
@@ -287,16 +297,14 @@ type lengthWriter struct {
 }
 
 func (w *lengthWriter) WriteHeader(statusCode int) {
-	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+	if isInterimStatus(statusCode) || w.wroteHeader {
 		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
-	if !w.wroteHeader {
-		w.wroteHeader = true
-		if bodyAllowedForStatus(statusCode) {
-			if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
-				w.missing = length
-			}
+	w.wroteHeader = true
+	if bodyAllowedForStatus(statusCode) {
+		if length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil {
+			w.missing = length
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
@@ -354,13 +362,15 @@ func (w *notModifiedWriter) Unwrap() http.ResponseWriter {
 }
 
 func (w *notModifiedWriter) WriteHeader(statusCode int) {
-	if statusCode == http.StatusNotModified {
-		if etag := w.Header().Get("ETag"); etag != "" {
-			compressed := strings.TrimSuffix(etag, `"`) + w.ending
-			// Wildcard "*" does not name a compressed representation, so only explicit ETags rewrite.
-			if matchesEtag(w.known, compressed, false) {
-				w.Header().Set("ETag", compressed)
-			}
+	if statusCode != http.StatusNotModified {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+	if etag := w.Header().Get("ETag"); etag != "" {
+		compressed := strings.TrimSuffix(etag, `"`) + w.ending
+		// Wildcard "*" does not name a compressed representation, so only explicit ETags rewrite.
+		if matchesEtag(w.known, compressed, false) {
+			w.Header().Set("ETag", compressed)
 		}
 	}
 	w.ResponseWriter.WriteHeader(statusCode)

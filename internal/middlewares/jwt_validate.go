@@ -157,67 +157,13 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 			}
 
 			if validateTimedJWT {
-				now := time.Now()
-
-				// Check for missing 'exp' claim first
-				if _, ok := claims["exp"]; !ok {
-					warnFunctionf("JWT token validation failed: missing 'exp' claim for url: %s", urlPath)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// Claim exists, now try to get it as a NumericDate
-				exp, err := claims.GetExpirationTime()
-				if err != nil {
-					warnFunctionf("JWT token validation failed: invalid 'exp' claim value for url: %s: %s", urlPath, err.Error())
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// The jwt library returns no date for a claim that is zero.
-				if exp == nil {
-					warnFunctionf("JWT token validation failed: zero 'exp' claim for url: %s", urlPath)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// Now compare the time directly
-				if now.After(exp.Time) {
-					warnFunctionf("JWT token validation failed: token expired for url: %s", urlPath)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// We check for 'iat' existence first
-				if _, ok := claims["iat"]; !ok {
-					warnFunctionf("JWT token validation failed: missing 'iat' claim for url: %s", urlPath)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// Claim exists, now try to get it as a NumericDate
-				iss, err := claims.GetIssuedAt()
-				if err != nil {
-					warnFunctionf("JWT token validation failed: invalid 'iat' claim value for url: %s: %s", urlPath, err.Error())
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				if iss == nil {
-					warnFunctionf("JWT token validation failed: zero 'iat' claim for url: %s", urlPath)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-
-				// Now compare the time directly
-				if now.Before(iss.Time) {
-					warnFunctionf("JWT token validation failed: token issued in the future for url: %s", urlPath)
+				if msg := validateTimedClaims(claims, urlPath); msg != "" {
+					warnFunctionf("%s", msg)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
 			}
 
-			// Logging successful authentication
 			if user := claims["sub"]; user != nil {
 				s := fmt.Sprintf("JWT auth passed for url %q: user: %q", urlPath, user)
 
@@ -231,6 +177,42 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func validateTimedClaims(claims jwt.MapClaims, urlPath string) string {
+	now := time.Now()
+
+	exp, err := claims.GetExpirationTime()
+	if msg := requireNumericDateClaim(claims, "exp", exp, err, urlPath); msg != "" {
+		return msg
+	}
+	if now.After(exp.Time) {
+		return fmt.Sprintf("JWT token validation failed: token expired for url: %s", urlPath)
+	}
+
+	iss, err := claims.GetIssuedAt()
+	if msg := requireNumericDateClaim(claims, "iat", iss, err, urlPath); msg != "" {
+		return msg
+	}
+	if now.Before(iss.Time) {
+		return fmt.Sprintf("JWT token validation failed: token issued in the future for url: %s", urlPath)
+	}
+
+	return ""
+}
+
+func requireNumericDateClaim(claims jwt.MapClaims, claimName string, date *jwt.NumericDate, err error, urlPath string) string {
+	if _, ok := claims[claimName]; !ok {
+		return fmt.Sprintf("JWT token validation failed: missing '%s' claim for url: %s", claimName, urlPath)
+	}
+	if err != nil {
+		return fmt.Sprintf("JWT token validation failed: invalid '%s' claim value for url: %s: %s", claimName, urlPath, err.Error())
+	}
+	// The jwt library returns no date for a claim that is zero.
+	if date == nil {
+		return fmt.Sprintf("JWT token validation failed: zero '%s' claim for url: %s", claimName, urlPath)
+	}
+	return ""
 }
 
 func firstNonEmpty(s ...string) string {

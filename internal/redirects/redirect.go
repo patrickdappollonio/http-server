@@ -105,18 +105,21 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 		// Copy of request query parameters to avoid modifying the original
 		requestQueryParams := u.RawQuery
 
-		if params, ok := rule.Match(u.Path, requestQueryParams); ok {
-			destination := rule.buildDestination(params, requestQueryParams)
-			if !e.keepTokenOnSite {
-				return destination, rule.StatusCode, nil
-			}
-
-			if followed := droppedByBrowsers.Replace(destination); namesThisSite(followed) {
-				return middlewares.KeepOnSite(followed), rule.StatusCode, nil
-			}
-
-			return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
+		params, ok := rule.Match(u.Path, requestQueryParams)
+		if !ok {
+			continue
 		}
+
+		destination := rule.buildDestination(params, requestQueryParams)
+		if !e.keepTokenOnSite {
+			return destination, rule.StatusCode, nil
+		}
+
+		if followed := droppedByBrowsers.Replace(destination); namesThisSite(followed) {
+			return middlewares.KeepOnSite(followed), rule.StatusCode, nil
+		}
+
+		return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
 	}
 	return "", 0, ErrNoMatchingRule
 }

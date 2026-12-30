@@ -50,7 +50,7 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	if lrw.wroteHeader {
 		return
 	}
-	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+	if isInterimStatus(statusCode) {
 		lrw.rw.WriteHeader(statusCode)
 		return
 	}
@@ -520,23 +520,8 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			// Call the next middleware or handler
 			next.ServeHTTP(lrw, r)
 
-			// Log the request after all middlewares have completed
-			tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
-			urlpath := tokens.HideInPath(r.URL.Path)
-			if r.URL.RawQuery != "" && !HasTooManyQueryParams(r.URL.RawQuery) {
-				if querystrings := r.URL.Query(); len(querystrings) > 0 {
-					for _, key := range redactedQuerystringFields {
-						if _, ok := querystrings[key]; ok {
-							querystrings.Set(key, redacted)
-						}
-					}
-					urlpath += tokens.HideIn("?" + querystrings.Encode())
-				}
-			}
+			urlpath := redactedLogURL(r, redactedQuerystringFields)
 
-			urlpath = EscapeLogText(urlpath)
-
-			// Get the status code or 200
 			statusCode := lrw.statusCode
 			if statusCode == 0 {
 				statusCode = http.StatusOK
@@ -556,4 +541,25 @@ func LogRequest(output io.Writer, format string, redactedQuerystringFields ...st
 			fmt.Fprintln(output, s)
 		})
 	}
+}
+
+func redactedLogURL(r *http.Request, redactedFields []string) string {
+	tokens := RequestTokens(r).AlsoFrom(r.URL.Path)
+	urlpath := tokens.HideInPath(r.URL.Path)
+	if r.URL.RawQuery == "" || HasTooManyQueryParams(r.URL.RawQuery) {
+		return EscapeLogText(urlpath)
+	}
+
+	querystrings := r.URL.Query()
+	if len(querystrings) == 0 {
+		return EscapeLogText(urlpath)
+	}
+
+	for _, key := range redactedFields {
+		if _, ok := querystrings[key]; ok {
+			querystrings.Set(key, redacted)
+		}
+	}
+
+	return EscapeLogText(urlpath + tokens.HideIn("?"+querystrings.Encode()))
 }
