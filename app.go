@@ -197,17 +197,29 @@ func (l *lineLogger) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.pending = append(l.pending, p...)
+	data := p
+	if len(l.pending) > 0 {
+		l.pending = append(l.pending, p...)
+		data = l.pending
+	}
 
 	for {
-		line, rest, found := bytes.Cut(l.pending, []byte("\n"))
+		line, rest, found := bytes.Cut(data, []byte("\n"))
 		if !found {
-			return len(p), nil
+			break
 		}
 
 		l.logger.Println(string(bytes.TrimSuffix(line, []byte("\r"))))
-		l.pending = rest
+		data = rest
 	}
+
+	if len(data) == 0 {
+		l.pending = nil
+	} else if len(l.pending) == 0 || len(data) < len(l.pending) {
+		l.pending = append([]byte(nil), data...)
+	}
+
+	return len(p), nil
 }
 
 // A list of cobra flags that should be ignored from automatic
@@ -382,8 +394,7 @@ func repeatedSettingLine(contents *yaml.Node) string {
 }
 
 func withoutPath(err error) error {
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) {
+	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
 		return pathErr.Err
 	}
 
@@ -723,15 +734,19 @@ func printableName(name string, known []string) bool {
 		return false
 	}
 
-	// "pass" and "jwt" are what people shorten the secret settings to
-	if len(name) > len("pass") && server.MayHoldSecret(name) && closestSetting(name, known) == "" {
-		return false
-	}
-
-	// Digits mostly come from a value, unless the name is close to a setting that has them
 	const digits = "0123456789"
-	if strings.ContainsAny(name, digits) && !strings.ContainsAny(closestSetting(name, known), digits) {
-		return false
+	checkSecret := len(name) > len("pass") && server.MayHoldSecret(name)
+	hasDigits := strings.ContainsAny(name, digits)
+	if checkSecret || hasDigits {
+		closest := closestSetting(name, known)
+		// "pass" and "jwt" are what people shorten the secret settings to
+		if checkSecret && closest == "" {
+			return false
+		}
+		// Digits mostly come from a value, unless the name is close to a setting that has them
+		if hasDigits && !strings.ContainsAny(closest, digits) {
+			return false
+		}
 	}
 
 	likelySecret := closestSetting(name, loginSettings) != ""
@@ -1162,12 +1177,12 @@ func allowedTypos(length int) int {
 
 func editDistance(a, b string) int {
 	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
 	for j := range prev {
 		prev[j] = j
 	}
 
 	for i := 1; i <= len(a); i++ {
-		cur := make([]int, len(b)+1)
 		cur[0] = i
 
 		for j := 1; j <= len(b); j++ {
@@ -1179,7 +1194,7 @@ func editDistance(a, b string) int {
 			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
 		}
 
-		prev = cur
+		prev, cur = cur, prev
 	}
 
 	return prev[len(b)]

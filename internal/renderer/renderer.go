@@ -61,16 +61,24 @@ func Render(format string, config Config, w http.ResponseWriter, files []os.File
 // sequences such as \n or \x1b. Any other byte, valid UTF-8 or not, is kept.
 func escapeControls(name string) string {
 	var b strings.Builder
+	copied := 0
 	for i := 0; i < len(name); {
 		r, size := utf8.DecodeRuneInString(name[i:])
 		if unicode.IsControl(r) {
+			if b.Cap() == 0 {
+				b.Grow(len(name) + 4)
+			}
+			b.WriteString(name[copied:i])
 			quoted := strconv.QuoteRune(r)
 			b.WriteString(quoted[1 : len(quoted)-1])
-		} else {
-			b.WriteString(name[i : i+size])
+			copied = i + size
 		}
 		i += size
 	}
+	if copied == 0 {
+		return name
+	}
+	b.WriteString(name[copied:])
 	return b.String()
 }
 

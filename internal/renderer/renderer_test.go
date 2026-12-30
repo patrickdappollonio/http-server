@@ -2,7 +2,6 @@ package renderer
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -259,21 +258,13 @@ func TestUnsupportedFormatError(t *testing.T) {
 	}
 }
 
-// Helper function to check if a string contains another string
-func contains(s, substr string) bool {
-	return s == substr ||
-		strings.HasPrefix(s, substr+",") ||
-		strings.HasSuffix(s, ","+substr) ||
-		strings.Contains(s, ","+substr+",")
-}
-
 // errorWriter is a test helper that fails on Write
 type errorWriter struct {
 	http.ResponseWriter
 }
 
 func (w *errorWriter) Write([]byte) (int, error) {
-	return 0, fmt.Errorf("forced write error")
+	return 0, errors.New("forced write error")
 }
 
 func (w *errorWriter) Header() http.Header {
@@ -326,6 +317,40 @@ func TestRenderErrors(t *testing.T) {
 			err := Render(tt.format, config, ew, files)
 			if err == nil {
 				t.Errorf("Expected error for format %q, got nil", tt.format)
+			}
+		})
+	}
+}
+
+func TestEscapeControls(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "empty string", input: "", want: ""},
+		{name: "plain ASCII filename", input: "report-2026.pdf", want: "report-2026.pdf"},
+		{name: "printable UTF-8", input: "résumé-日本語.txt", want: "résumé-日本語.txt"},
+		{name: "newline in middle", input: "a\nb", want: `a\nb`},
+		{name: "leading ANSI escape", input: "\x1b[31mred", want: `\x1b[31mred`},
+		{name: "trailing carriage return", input: "file\r", want: `file\r`},
+		{name: "tab and NUL", input: "\t\x00", want: `\t\x00`},
+		{name: "DEL byte", input: "a\x7fb", want: `a\x7fb`},
+		{name: "C1 control character", input: "\u0085next", want: `\u0085next`},
+		{name: "invalid UTF-8 without controls", input: "\xffbad\x80", want: "\xffbad\x80"},
+		{name: "invalid UTF-8 mixed with control", input: "\xff\n\x80", want: "\xff\\n\x80"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := escapeControls(tc.input)
+
+			if got != tc.want {
+				t.Errorf("escapeControls(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
 	}

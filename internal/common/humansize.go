@@ -6,7 +6,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 var symbols = []string{"B", "KB", "MB", "GB", "TB", "PB", "EB"}
@@ -48,16 +47,10 @@ var (
 // Its errors say what is accepted, without the text given.
 func ParseSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, errInvalidSize
-	}
 
-	// Find the index where the numeric part ends and the suffix begins
-	var i int
-	for i = 0; i < len(s); i++ {
-		if !unicode.IsDigit(rune(s[i])) {
-			break
-		}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
 	}
 
 	if i == 0 {
