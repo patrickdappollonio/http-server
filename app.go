@@ -937,6 +937,8 @@ func joinedSettings(contents *yaml.Node, text []byte, known []string, settingsFi
 	var walk func(yaml.Node, bool)
 	walk = func(n yaml.Node, mappingValue bool) {
 		switch n.Kind() {
+		case yaml.InvalidNode, yaml.AliasNode:
+			return
 		case yaml.MappingNode:
 			for key, value := range n.Entries() {
 				walk(key, false)
@@ -1053,6 +1055,8 @@ func topLevelEntries(root *yaml.Node) []settingsEntry {
 		}
 		visited[n] = true
 		switch n.Kind() {
+		case yaml.InvalidNode, yaml.ScalarNode:
+			return
 		case yaml.SequenceNode:
 			for item := range n.Items() {
 				walk(item)
