@@ -26,8 +26,7 @@ func signMethod(signingKey []byte) func(*jwt.Token) (any, error) {
 // TokenParam is the query parameter a request can carry its JWT token in.
 const TokenParam = "token"
 
-// lineBreaks removes the characters that base64 decoding skips: a token can be
-// accepted with some of them in its signature.
+// Redact both copies even when the JWT parser rejects the one with line breaks.
 var lineBreaks = strings.NewReplacer("\r", "", "\n", "")
 
 // RequestTokens returns signed-JWT-shaped values from r's Authorization header
@@ -213,8 +212,8 @@ func requireNumericDateClaim(claims jwt.MapClaims, claimName string, date *jwt.N
 	if err != nil {
 		return fmt.Sprintf("JWT token validation failed: invalid '%s' claim value for url: %s: %s", claimName, urlPath, err.Error())
 	}
-	// The jwt library returns no date for a claim that is zero.
-	if date == nil {
+	// A zero NumericDate is the Unix epoch, not the zero value of time.Time.
+	if date == nil || date.Equal(time.Unix(0, 0)) {
 		return fmt.Sprintf("JWT token validation failed: zero '%s' claim for url: %s", claimName, urlPath)
 	}
 	return ""
