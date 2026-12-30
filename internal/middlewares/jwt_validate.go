@@ -213,7 +213,7 @@ func requireNumericDateClaim(claims jwt.MapClaims, claimName string, date *jwt.N
 		return fmt.Sprintf("JWT token validation failed: invalid '%s' claim value for url: %s: %s", claimName, urlPath, err.Error())
 	}
 	// A zero NumericDate is the Unix epoch, not the zero value of time.Time.
-	if date == nil || date.Time.Equal(time.Unix(0, 0)) {
+	if date == nil || date.Equal(time.Unix(0, 0)) {
 		return fmt.Sprintf("JWT token validation failed: zero '%s' claim for url: %s", claimName, urlPath)
 	}
 	return ""
