@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -61,28 +62,38 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 	farewellLogged := make(chan struct{})
 
 	stopping := make(chan struct{})
+	closeStopping := sync.OnceFunc(func() { close(stopping) })
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 
 	ended := make(chan struct{})
-	shutdownDone := make(chan struct{})
+	var wg sync.WaitGroup
 	defer func() {
+		closeStopping()
 		close(ended)
 		stopSignals()
-		<-shutdownDone
+		wg.Wait()
 	}()
 
 	if reloads != nil {
-		go func() {
+		wg.Go(func() {
 			for {
 				select {
 				case <-ended:
 					return
-				case <-reloads:
+				default:
+				}
+				select {
+				case <-ended:
+					return
+				case _, ok := <-reloads:
+					if !ok {
+						return
+					}
 					site.reload(load, stopping)
 				}
 			}
-		}()
+		})
 	}
 
 	go func() {
@@ -99,15 +110,14 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		}
 	}()
 
-	go func() {
-		defer close(shutdownDone)
-		done <- waitForShutdown(sigCtx, srv, logOutput, ended, stopping, stopLogged, farewellLogged)
-	}()
+	wg.Go(func() {
+		done <- waitForShutdown(sigCtx, srv, logOutput, ended, closeStopping, stopLogged, farewellLogged)
+	})
 
 	return <-done
 }
 
-func waitForShutdown(ctx context.Context, srv *http.Server, logOutput io.Writer, ended <-chan struct{}, stopping, stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
+func waitForShutdown(ctx context.Context, srv *http.Server, logOutput io.Writer, ended <-chan struct{}, closeStopping func(), stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
 	select {
 	case <-ended:
 		return nil
@@ -118,7 +128,7 @@ func waitForShutdown(ctx context.Context, srv *http.Server, logOutput io.Writer,
 		default:
 		}
 	}
-	close(stopping)
+	closeStopping()
 
 	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
