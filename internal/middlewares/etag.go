@@ -118,7 +118,11 @@ func (w *etagResponseWriter) release() {
 }
 
 func (w *etagResponseWriter) WriteHeader(statusCode int) {
-	if w.headerWritten {
+	if w.headerWritten || w.statusCode != 0 {
+		return
+	}
+	if isInterimStatus(statusCode) {
+		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
 	w.statusCode = statusCode

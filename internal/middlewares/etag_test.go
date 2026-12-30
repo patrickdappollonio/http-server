@@ -108,3 +108,116 @@ func TestMatchesEtag(t *testing.T) {
 		})
 	}
 }
+
+func TestEtag_WriteHeader(t *testing.T) {
+	t.Parallel()
+
+	const body = "hello world"
+	const wantBodyETag = `"2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"`
+
+	tests := []struct {
+		name        string
+		ifNoneMatch string
+		handle      func(http.ResponseWriter)
+		wantStatus  int
+		wantETag    string
+		wantBody    string
+	}{
+		{
+			name: "103 early hints followed by 201 created computes ETag",
+			handle: func(w http.ResponseWriter) {
+				w.Header().Add("Link", "</style.css>; rel=preload; as=style")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, body)
+			},
+			wantStatus: http.StatusCreated,
+			wantETag:   wantBodyETag,
+			wantBody:   body,
+		},
+		{
+			name: "103 early hints followed by implicit 200 body computes ETag",
+			handle: func(w http.ResponseWriter) {
+				w.Header().Add("Link", "</style.css>; rel=preload; as=style")
+				w.WriteHeader(http.StatusEarlyHints)
+				_, _ = io.WriteString(w, body)
+			},
+			wantStatus: http.StatusOK,
+			wantETag:   wantBodyETag,
+			wantBody:   body,
+		},
+		{
+			name:        "103 early hints followed by matching If-None-Match returns 304",
+			ifNoneMatch: wantBodyETag,
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, body)
+			},
+			wantStatus: http.StatusNotModified,
+			wantETag:   wantBodyETag,
+			wantBody:   "",
+		},
+		{
+			name: "103 early hints followed by 404 skips ETag",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "not found")
+			},
+			wantStatus: http.StatusNotFound,
+			wantETag:   "",
+			wantBody:   "not found",
+		},
+		{
+			name: "second final WriteHeader while buffering is ignored",
+			handle: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, body)
+			},
+			wantStatus: http.StatusCreated,
+			wantETag:   wantBodyETag,
+			wantBody:   body,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(Etag(true, 64)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				tt.handle(w)
+			})))
+			t.Cleanup(srv.Close)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/", nil)
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext: %v", err)
+			}
+			if tt.ifNoneMatch != "" {
+				req.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET /: %v", err)
+			}
+			gotBody, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("GET / status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if got := resp.Header.Get("ETag"); got != tt.wantETag {
+				t.Errorf("GET / ETag = %q, want %q", got, tt.wantETag)
+			}
+			if string(gotBody) != tt.wantBody {
+				t.Errorf("GET / body = %q, want %q", string(gotBody), tt.wantBody)
+			}
+		})
+	}
+}
