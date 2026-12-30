@@ -70,7 +70,7 @@ In the configuration file, YAML ends a plain setting name at a colon followed by
 
 When the configuration file is not valid YAML, the line in the message is the one the YAML parser reported. The mistake may be on another line, before or after it: a quote left open on the first line is reported at the end of the file.
 
-In the configuration file and in environment variables, true or false settings take `true`, `True`, `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`. Other words, such as `yes`, `off` or `tRUE`, stop the server.
+In the configuration file and in environment variables, true or false settings take `true`, `True`, `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`. In YAML files, you can also use `yes`/`no`, `on`/`off`, and `y`/`n`, including forms such as `Yes` and `OFF`. These extra forms apply only to boolean settings in YAML. For example, `gzip: yes` enables compression and `title: yes` sets the title to the word `yes`.
 
 ### Static binary
 

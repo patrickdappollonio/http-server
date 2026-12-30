@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -1264,6 +1265,18 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 	}
 
 	switch raw := v.Get(f.Name).(type) {
+	case string:
+		if f.Value.Type() == "bool" {
+			// Viper reads YAML 1.1 booleans such as yes and off as strings.
+			// Let the YAML decoder interpret the scalar with a boolean target.
+			var node yaml.Node
+			node.SetString(raw)
+			var enabled bool
+			if node.Decode(&enabled) == nil {
+				return settingValue{strconv.FormatBool(enabled), source, true}, nil
+			}
+		}
+
 	case []any:
 		if f.Value.Type() != "stringSlice" {
 			return settingValue{source: source, found: true}, fmt.Errorf("the %q setting in %s must be a single value, not a list", f.Name, source)

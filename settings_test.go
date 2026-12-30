@@ -2404,10 +2404,43 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	for _, word := range []string{"yes", "YES", "Yes", "no", "NO", "No", "on", "ON", "On", "off", "OFF", "Off"} {
-		t.Run("the word "+word+" for a true or false setting stops startup", func(t *testing.T) {
+	t.Run("a quoted YAML boolean enables the setting", func(t *testing.T) {
+		s := settingsRun{
+			Files: map[string]string{file: "ensure-unexpired-jwt: 'yes'\n"},
+			Args:  []string{"--jwt-key", settingsJWTKey},
+		}.start(t, bin)
+		check(t, s, true)
+	})
+
+	t.Run("yes remains text in a title", func(t *testing.T) {
+		public := settingsRun{Files: map[string]string{file: "title: yes\ngzip: 'yes'\n"}}.start(t, bin)
+		public.serving(t)
+		if got := public.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>yes</title>") {
+			t.Errorf("expected the title yes in the page, got:\n%s", got.Body)
+		}
+	})
+
+	for _, tt := range []struct {
+		word string
+		want bool
+	}{
+		{"y", true}, {"Y", true}, {"yes", true}, {"YES", true}, {"Yes", true},
+		{"on", true}, {"ON", true}, {"On", true},
+		{"n", false}, {"N", false}, {"no", false}, {"NO", false}, {"No", false},
+		{"off", false}, {"OFF", false}, {"Off", false},
+	} {
+		word := tt.word
+		t.Run("YAML boolean "+word, func(t *testing.T) {
+			s := settingsRun{
+				Files: map[string]string{file: "ensure-unexpired-jwt: " + word + "\n"},
+				Args:  []string{"--jwt-key", settingsJWTKey},
+			}.start(t, bin)
+
+			check(t, s, tt.want)
+		})
+
+		t.Run("the word "+word+" outside YAML stops startup", func(t *testing.T) {
 			runs := []settingsRun{
-				{Files: map[string]string{file: "gzip: " + word + "\n"}},
 				{Env: []string{"GZIP=" + word}},
 				{Args: []string{"--gzip=" + word}},
 			}
