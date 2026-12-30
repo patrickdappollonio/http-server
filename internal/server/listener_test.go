@@ -4,6 +4,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -304,5 +306,323 @@ func TestListenAndServeStopsShutdownWatcherOnBindError(t *testing.T) {
 
 	if got := logOut.String(); strings.Contains(got, "Requesting server to stop") {
 		t.Errorf("ListenAndServe() left shutdown watcher active after bind error; log = %q", got)
+	}
+}
+
+type syncHookWriter struct {
+	mu               sync.Mutex
+	buf              bytes.Buffer
+	returned         atomic.Bool
+	wroteAfterReturn atomic.Bool
+	onWrite          func(p []byte)
+}
+
+func (w *syncHookWriter) Write(p []byte) (int, error) {
+	if w.returned.Load() {
+		w.wroteAfterReturn.Store(true)
+	}
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	if w.onWrite != nil {
+		w.onWrite(p)
+	}
+	return n, err
+}
+
+func (w *syncHookWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestListenAndReloadExitsOnClosedReloadsChannel(t *testing.T) {
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Stop(guard) })
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("finding a free port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	logOut := &syncHookWriter{}
+	s := &Server{
+		Port:        port,
+		Path:        t.TempDir(),
+		PathPrefix:  "/",
+		ETagMaxSize: "5M",
+		LogOutput:   logOut,
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+
+	reloads := make(chan os.Signal)
+	reloadCalled := make(chan struct{})
+	var reloadOnce sync.Once
+	releaseLoad := make(chan struct{})
+	t.Cleanup(func() { close(releaseLoad) })
+	var loadCalls atomic.Int64
+
+	served := make(chan error, 1)
+	go func() {
+		served <- s.ListenAndReload(reloads, func(*Server) error {
+			loadCalls.Add(1)
+			reloadOnce.Do(func() { close(reloadCalled) })
+			<-releaseLoad
+			return errors.New("unexpected reload")
+		})
+	}()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	client := &http.Client{
+		Timeout:   time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+
+	ready := false
+	for range 100 {
+		if resp, err := client.Get("http://" + addr + "/_/health"); err == nil {
+			resp.Body.Close()
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("the server never answered requests")
+	}
+
+	close(reloads)
+
+	select {
+	case <-reloadCalled:
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if resp, err := client.Get("http://" + addr + "/_/health"); err != nil {
+		t.Errorf("health check after closing reloads failed: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+
+	stopDeadline := time.Now().Add(5 * time.Second)
+	stopped := false
+	for !stopped && time.Now().Before(stopDeadline) {
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Errorf("ListenAndReload() error = %v, want nil", err)
+			}
+			stopped = true
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !stopped {
+		t.Fatal("the server did not stop after SIGTERM")
+	}
+
+	if got := loadCalls.Load(); got != 0 {
+		t.Errorf("closing reloads invoked load %d times, want 0", got)
+	}
+	if got := logOut.String(); strings.Contains(got, "Reload requested") {
+		t.Errorf("closing reloads logged reload attempt:\n%s", got)
+	}
+}
+
+func TestListenAndReloadStopsReloadGoroutineOnExit(t *testing.T) {
+	tests := []struct {
+		name          string
+		bindError     bool
+		blockAtLog    bool
+		wantLoadCalls int64
+		wantLog       string
+	}{
+		{
+			name:          "waits for in-progress reload on bind error",
+			bindError:     true,
+			wantLoadCalls: 1,
+			wantLog:       "Reload not applied: the server keeps running with the settings it had",
+		},
+		{
+			name:          "signals stopping before load on bind error",
+			bindError:     true,
+			blockAtLog:    true,
+			wantLoadCalls: 0,
+			wantLog:       "Reload not applied: the server is stopping",
+		},
+		{
+			name:          "waits for in-progress reload on SIGTERM",
+			wantLoadCalls: 1,
+			wantLog:       "Reload not applied: the server keeps running with the settings it had",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := make(chan os.Signal, 1)
+			signal.Notify(guard, syscall.SIGTERM)
+			t.Cleanup(func() { signal.Stop(guard) })
+
+			var port int
+			if tc.bindError {
+				occupied, err := net.Listen("tcp", ":0")
+				if err != nil {
+					t.Fatalf("net.Listen() error = %v", err)
+				}
+				t.Cleanup(func() { occupied.Close() })
+				port = occupied.Addr().(*net.TCPAddr).Port
+			} else {
+				l, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("finding a free port: %v", err)
+				}
+				port = l.Addr().(*net.TCPAddr).Port
+				l.Close()
+			}
+
+			blocked := make(chan struct{})
+			var blockedOnce sync.Once
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseReload := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseReload)
+
+			var logOut syncHookWriter
+			if tc.bindError {
+				logOut.onWrite = func(p []byte) {
+					// Delay bind failure until the buffered reload signal is entered.
+					if bytes.Contains(p, []byte("Starting server...")) {
+						select {
+						case <-blocked:
+						case <-time.After(500 * time.Millisecond):
+						}
+					}
+					if tc.blockAtLog && bytes.Contains(p, []byte("Reload requested:")) {
+						blockedOnce.Do(func() { close(blocked) })
+						select {
+						case <-release:
+						case <-time.After(2 * time.Second):
+						}
+					}
+				}
+			}
+
+			s := &Server{
+				Port:        port,
+				Path:        t.TempDir(),
+				PathPrefix:  "/",
+				ETagMaxSize: "5M",
+				LogOutput:   &logOut,
+			}
+			if err := s.Validate(); err != nil {
+				t.Fatalf("Validate() error = %v", err)
+			}
+
+			reloads := make(chan os.Signal, 1)
+			var loadCalls atomic.Int64
+			loadDone := make(chan struct{})
+			var loadDoneOnce sync.Once
+
+			if tc.bindError {
+				reloads <- syscall.SIGUSR1
+			}
+
+			served := make(chan error, 1)
+			go func() {
+				served <- s.ListenAndReload(reloads, func(*Server) error {
+					loadCalls.Add(1)
+					defer loadDoneOnce.Do(func() { close(loadDone) })
+					if !tc.blockAtLog {
+						blockedOnce.Do(func() { close(blocked) })
+						select {
+						case <-release:
+						case <-time.After(2 * time.Second):
+						}
+					}
+					return errors.New("reload aborted")
+				})
+			}()
+
+			if !tc.bindError {
+				addr := fmt.Sprintf("127.0.0.1:%d", port)
+				client := &http.Client{
+					Timeout:   time.Second,
+					Transport: &http.Transport{DisableKeepAlives: true},
+				}
+				ready := false
+				for range 100 {
+					if resp, err := client.Get("http://" + addr + "/_/health"); err == nil {
+						resp.Body.Close()
+						ready = true
+						break
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				if !ready {
+					t.Fatal("the server never answered requests")
+				}
+				reloads <- syscall.SIGUSR1
+			}
+
+			select {
+			case <-blocked:
+			case <-time.After(2 * time.Second):
+				t.Fatal("reload goroutine never reached blocking point")
+			}
+
+			if !tc.bindError {
+				if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+					t.Fatalf("syscall.Kill(SIGTERM) error = %v", err)
+				}
+			}
+
+			returnedEarly := false
+			select {
+			case err := <-served:
+				returnedEarly = true
+				logOut.returned.Store(true)
+				t.Errorf("ListenAndReload() returned %v while reload goroutine was still active", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			releaseReload()
+
+			if !returnedEarly {
+				select {
+				case err := <-served:
+					logOut.returned.Store(true)
+					if tc.bindError && err == nil {
+						t.Errorf("ListenAndReload() on occupied port %d returned nil, want error", port)
+					}
+					if !tc.bindError && err != nil {
+						t.Errorf("ListenAndReload() error = %v, want nil", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("ListenAndReload() did not return after reload was released")
+				}
+			} else {
+				select {
+				case <-loadDone:
+				case <-time.After(200 * time.Millisecond):
+				}
+				// Allow the unjoined reload goroutine to finish logging on the failing run.
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			if logOut.wroteAfterReturn.Load() {
+				t.Errorf("LogOutput was written after ListenAndReload() returned:\n%s", logOut.String())
+			}
+			if got := loadCalls.Load(); got != tc.wantLoadCalls {
+				t.Errorf("load called %d times, want %d", got, tc.wantLoadCalls)
+			}
+			if got := logOut.String(); !strings.Contains(got, tc.wantLog) {
+				t.Errorf("log output missing %q:\n%s", tc.wantLog, got)
+			}
+		})
 	}
 }
