@@ -112,8 +112,7 @@ func TestParseFormat(t *testing.T) {
 				if err == nil {
 					t.Errorf("Expected error for input %q, got nil", tt.input)
 				}
-				var formatErr UnsupportedFormatError
-				if !errors.As(err, &formatErr) {
+				if _, ok := errors.AsType[UnsupportedFormatError](err); !ok {
 					t.Errorf("Expected UnsupportedFormatError, got %T", err)
 				}
 			} else {
@@ -206,12 +205,11 @@ func TestRender(t *testing.T) {
 				if err == nil {
 					t.Errorf("Expected error for format %q, got nil", tt.format)
 				}
-				if tt.format == "html" && err != ErrHTMLHandledSeparately {
+				if tt.format == "html" && !errors.Is(err, ErrHTMLHandledSeparately) {
 					t.Errorf("Expected ErrHTMLHandledSeparately, got %v", err)
 				}
 				if tt.format != "html" {
-					var formatErr UnsupportedFormatError
-					if !errors.As(err, &formatErr) {
+					if _, ok := errors.AsType[UnsupportedFormatError](err); !ok {
 						t.Errorf("Expected UnsupportedFormatError, got %T", err)
 					}
 				}

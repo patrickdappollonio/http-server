@@ -1,6 +1,7 @@
 package mdrendering
 
 import (
+	"bytes"
 	"sync"
 	"testing"
 
@@ -29,8 +30,12 @@ func TestConvert_DoesNotMutateCallerOptions(t *testing.T) {
 		}
 		opts := backing[:1]
 
-		if _, err := Convert([]byte("hello"), LimitsFor(1024), opts...); err != nil {
+		page, err := Convert([]byte("a\nb\n"), LimitsFor(1024), opts...)
+		if err != nil {
 			t.Fatalf("Convert() returned unexpected error: %v", err)
+		}
+		if !bytes.Contains(page, []byte("<br>")) {
+			t.Errorf("Convert() output = %q, want hard line break %q", page, "<br>")
 		}
 
 		goldmark.New(backing[1])
@@ -49,8 +54,13 @@ func TestConvert_DoesNotMutateCallerOptions(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				if _, err := Convert([]byte("# title\n"), LimitsFor(1024), opts...); err != nil {
+				page, err := Convert([]byte("a\nb\n"), LimitsFor(1024), opts...)
+				if err != nil {
 					t.Errorf("Convert() returned unexpected error: %v", err)
+					return
+				}
+				if !bytes.Contains(page, []byte("<br>")) {
+					t.Errorf("Convert() output = %q, want hard line break %q", page, "<br>")
 				}
 			})
 		}
