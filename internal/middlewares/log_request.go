@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 )
 
-// redacted stands in log lines for the values they hide.
 const redacted = "REDACTED"
 
 type logResponseWriter struct {
@@ -61,9 +60,8 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	lrw.rw.WriteHeader(statusCode)
 }
 
-// EscapeLogText returns text with invalid UTF-8 bytes and every character that
-// is not visible written as escape sequences such as \n, \u202e or \xff.
-// Spaces, visible text in any script, and backslashes stay as they are.
+// EscapeLogText escapes invalid UTF-8 bytes and invisible characters (e.g. \n,
+// \u202e, \xff), leaving spaces, visible characters, and backslashes unchanged.
 func EscapeLogText(text string) string {
 	var b strings.Builder
 	for i := 0; i < len(text); {
@@ -85,8 +83,7 @@ func EscapeLogText(text string) string {
 	return b.String()
 }
 
-// isInvisible reports whether r has no visible form of its own. Unicode files
-// some of these, such as variation selectors, under marks and letters.
+// Unicode classifies some invisible runes (such as variation selectors) as graphic.
 func isInvisible(r rune) bool {
 	return !unicode.IsGraphic(r) ||
 		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
@@ -96,7 +93,7 @@ func isInvisible(r rune) bool {
 // memory besides the text and the tokens, which can be as long as a URL.
 type Tokens struct {
 	values        []string
-	path          string // see AlsoFrom
+	path          string
 	pathNamed     []string
 	pathNamedDone bool
 
@@ -146,9 +143,8 @@ func (t *Tokens) HideIn(rawURL string) string {
 	return hiddenPath + hide(query, append(tokenParamSpans(query), t.with(t.namedFromPath()).spans(query)...))
 }
 
-// HideInPath returns path with every copy of one of the tokens, and of every
-// signed token after "token=" in it or in the path given to AlsoFrom, encoded
-// or not, replaced by REDACTED.
+// HideInPath replaces with REDACTED every copy (encoded or not) of t's tokens
+// and of signed tokens after "token=" in path or the AlsoFrom path.
 func (t *Tokens) HideInPath(path string) string {
 	var named []string
 	if path == t.path {
@@ -163,7 +159,6 @@ func (t *Tokens) HideInPath(path string) string {
 	return hide(path, t.with(named).spans(path))
 }
 
-// with returns the tokens together with others.
 func (t *Tokens) with(others []string) *Tokens {
 	if len(others) == 0 {
 		return t
@@ -172,7 +167,6 @@ func (t *Tokens) with(others []string) *Tokens {
 	return &Tokens{values: slices.Concat(others, t.values)}
 }
 
-// hide returns text with each of spans replaced by REDACTED.
 func hide(text string, spans []span) string {
 	var b strings.Builder
 	shown := 0
@@ -189,7 +183,6 @@ func hide(text string, spans []span) string {
 	return b.String()
 }
 
-// joined returns spans in order, each group that overlaps as a single one.
 func joined(spans []span) []span {
 	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
 
@@ -205,7 +198,6 @@ func joined(spans []span) []span {
 	return kept
 }
 
-// spans returns the parts of text that are a token, as it is or fully decoded.
 func (t *Tokens) spans(text string) []span {
 	spans := t.find(text)
 	if !strings.ContainsAny(text, "%+") {
@@ -231,8 +223,7 @@ func (t *Tokens) spans(text string) []span {
 	return spans
 }
 
-// find returns the parts of text that are a token. A token has two dots, so
-// one can only be around two dots that follow each other.
+// Every signed token has exactly two dots, so matches only occur around adjacent dots.
 func (t *Tokens) find(text string) []span {
 	if len(t.values) == 0 {
 		return nil
@@ -258,8 +249,6 @@ func (t *Tokens) find(text string) []span {
 	return spans
 }
 
-// around returns the part of text covered by the tokens that begin at start or
-// later and have their first dot at dot, or an empty span if there are none.
 func (t *Tokens) around(text string, start, dot int) span {
 	var covered span
 	for _, length := range t.headLengths {
@@ -275,8 +264,6 @@ func (t *Tokens) around(text string, start, dot int) span {
 	return covered
 }
 
-// nextDot returns the place of the first dot in text at from or later, or the
-// length of text.
 func nextDot(text string, from int) int {
 	if at := strings.IndexByte(text[from:], '.'); at >= 0 {
 		return from + at
@@ -285,7 +272,6 @@ func nextDot(text string, from int) int {
 	return len(text)
 }
 
-// longestStart returns the length of the longest token text starts with, or 0.
 func (t *Tokens) longestStart(text string) int {
 	next, exact := slices.BinarySearch(t.values, text)
 	if exact {
@@ -299,8 +285,7 @@ func (t *Tokens) longestStart(text string) int {
 	return 0
 }
 
-// startOf returns the place of the longest value text starts with, or -1. The
-// value at last is the last one that sorts before text.
+// last is the index of the greatest sorted entry before text (or -1).
 func (t *Tokens) startOf(text string, last int) int {
 	for last >= 0 && !strings.HasPrefix(text, t.values[last]) {
 		last = int(t.shorter[last])
@@ -325,8 +310,6 @@ func (t *Tokens) index() {
 	t.indexed = true
 }
 
-// tokenParamSpans returns the values of the token parameters in the query of
-// rawURL.
 func tokenParamSpans(rawURL string) []span {
 	start := strings.Index(rawURL, "?") + 1
 	if start == 0 {
@@ -345,7 +328,6 @@ func tokenParamSpans(rawURL string) []span {
 	return spans
 }
 
-// outsideTokens reports whether r is no character of a signed token.
 func outsideTokens(r rune) bool {
 	switch {
 	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9', r == '-', r == '_', r == '.':
@@ -355,8 +337,6 @@ func outsideTokens(r rune) bool {
 	return true
 }
 
-// namedTokens returns the signed tokens after the first "token=" in path, as it
-// is and fully decoded.
 func namedTokens(path string) []string {
 	const name = TokenParam + "="
 
@@ -376,8 +356,6 @@ func namedTokens(path string) []string {
 	return append(inDecoded, signedTokens(path[places[0]:])...)
 }
 
-// signedTokens returns the signed tokens in text, whatever is around them, each
-// with all the text that can be part of its signature.
 func signedTokens(text string) []string {
 	var tokens []string
 	last, start := "", -1 // tokens of one site often share their first part
@@ -405,8 +383,6 @@ func signedTokens(text string) []string {
 	return tokens
 }
 
-// headerStart returns the place in text where the first part of a signed token
-// starts that ends where text ends, or -1.
 func headerStart(text string) int {
 	// Every four characters are three bytes, so the bytes depend on where the
 	// first four start.
@@ -433,8 +409,6 @@ func headerStart(text string) int {
 	return -1
 }
 
-// objectStart returns the place of the only brace that can start a JSON object
-// that ends where text ends, or -1.
 func objectStart(text []byte) int {
 	depth, quoted := 0, false
 	for i := len(text) - 1; i >= 0; i-- {
@@ -462,7 +436,6 @@ func objectStart(text []byte) int {
 	return -1
 }
 
-// span is the part of a text from start up to end.
 type span struct{ start, end int }
 
 // FullyDecoded returns text with its query encoding undone however many times it
@@ -472,9 +445,8 @@ func FullyDecoded(text string) string {
 	return string(decoded)
 }
 
-// decodeFully undoes the query encoding of text however many times it was
-// applied, and writes the result over buffer. It also returns where in text
-// the decoded bytes at edges, which are in order, start.
+// decodeFully reuses buffer for the decoded bytes and maps each sorted offset
+// in edges to its starting byte index in text.
 func decodeFully(buffer []byte, text string, edges []int) ([]byte, []int) {
 	decoded, places := buffer[:0], make([]int, len(edges))
 	placed := 0
@@ -532,7 +504,8 @@ func HasTooManyQueryParams(rawQuery string) bool {
 	return true
 }
 
-// LogRequest middleware
+// LogRequest writes one formatted log line per request to output, redacting
+// JWT tokens and redactedQuerystringFields and escaping invisible characters.
 func LogRequest(output io.Writer, format string, redactedQuerystringFields ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -28,13 +28,11 @@ func (w *privateCacheWriter) setCacheControl() {
 	}
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *privateCacheWriter) WriteHeader(statusCode int) {
 	w.setCacheControl()
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
-// Write implements the http.ResponseWriter interface.
 func (w *privateCacheWriter) Write(p []byte) (int, error) {
 	w.setCacheControl()
 
@@ -57,13 +55,11 @@ func NoStoreTokenRedirects(next http.Handler) http.Handler {
 	})
 }
 
-// tokenRedirectWriter sets the header of redirects that involve a token.
 type tokenRedirectWriter struct {
 	http.ResponseWriter
 	requestToken bool
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *tokenRedirectWriter) WriteHeader(statusCode int) {
 	location := w.Header().Get("Location")
 	if location != "" && (w.requestToken || len(tokenParamSpans(location)) > 0) {

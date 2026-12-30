@@ -18,10 +18,8 @@ import (
 	"github.com/klauspost/compress/gzip"
 )
 
-// Gzip is a middleware that compresses answers for the visitors who accept it.
-// The ETag of a compressed answer is the one next gives it with the name of the
-// compression at its end, such as "abc-gzip". Next only sees its own ETags.
-// An answer that ends short of its Content-Length breaks the connection.
+// Gzip compresses responses for accepting clients, suffixing ETags (e.g. "abc-gzip")
+// while showing next its own ETags, and aborts responses short of Content-Length.
 func Gzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		known := r.Header.Get("If-None-Match")
@@ -72,8 +70,6 @@ var (
 		gzhttp.ContentTypeFilter(shouldCompress),
 	))
 
-	// compressHeaders gives an answer the headers that compress gives it, and
-	// drops the body.
 	compressHeaders = mustCompress(gzhttp.NewWrapper(
 		gzhttp.SuffixETag("-gzip"),
 		gzhttp.ContentTypeFilter(shouldCompress),
@@ -113,36 +109,30 @@ func mustCompress(wrap func(http.Handler) http.HandlerFunc, err error) func(http
 	return wrap
 }
 
-// compressionFor returns the name of the compression that r asks for, or an
-// empty string if it accepts none.
 func compressionFor(r *http.Request) string {
 	answer := headerRecorder{}
 	compressHeaders(compressible)(answer, asGet(r))
 	return http.Header(answer).Get("Content-Encoding")
 }
 
-// asGet returns r as a GET request: gzhttp never compresses the answer to a HEAD
-// request, nor sets the headers that go with it.
+// gzhttp skips HEAD requests and omits their compression headers.
 func asGet(r *http.Request) *http.Request {
 	get := r.WithContext(r.Context())
 	get.Method = http.MethodGet
 	return get
 }
 
-// compressible answers every request with text that is long enough to compress.
 var compressible = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.Write(make([]byte, gzhttp.DefaultMinSize))
 })
 
-// headerRecorder is an http.ResponseWriter that keeps only the headers.
 type headerRecorder http.Header
 
 func (h headerRecorder) Header() http.Header       { return http.Header(h) }
 func (headerRecorder) Write(p []byte) (int, error) { return len(p), nil }
 func (headerRecorder) WriteHeader(int)             {}
 
-// discarder is a compressor without output.
 type discarder struct{}
 
 func (discarder) Write(p []byte) (int, error) { return len(p), nil }
@@ -170,7 +160,6 @@ type headWriter struct {
 	wroteBody   bool
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *headWriter) WriteHeader(statusCode int) {
 	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
 		w.ResponseWriter.WriteHeader(statusCode)
@@ -243,7 +232,6 @@ type headAnswer struct {
 	sniff       []byte
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *headAnswer) WriteHeader(statusCode int) {
 	if w.wroteHeader {
 		return
@@ -256,7 +244,6 @@ func (w *headAnswer) WriteHeader(statusCode int) {
 	w.statusCode = statusCode
 }
 
-// Write implements the http.ResponseWriter interface.
 func (w *headAnswer) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
@@ -293,14 +280,12 @@ func (w *headAnswer) finish() {
 	w.ResponseWriter.WriteHeader(w.statusCode)
 }
 
-// lengthWriter counts down what an answer still owes to its Content-Length.
 type lengthWriter struct {
 	http.ResponseWriter
 	missing     int64
 	wroteHeader bool
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *lengthWriter) WriteHeader(statusCode int) {
 	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
 		w.ResponseWriter.WriteHeader(statusCode)
@@ -317,7 +302,6 @@ func (w *lengthWriter) WriteHeader(statusCode int) {
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
-// Write implements the http.ResponseWriter interface.
 func (w *lengthWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
@@ -353,29 +337,22 @@ func reset(w http.ResponseWriter) {
 	conn.Close()
 }
 
-// Unwrap returns the http.ResponseWriter that the log counts the bytes of.
-//
 //nolint:ireturn // http.ResponseController looks for this method
 func (lrw *logResponseWriter) Unwrap() http.ResponseWriter {
 	return lrw.rw
 }
 
-// notModifiedWriter names in a 304 answer the compressed copy that the visitor
-// has, whose ETag has ending where the one of the handler has its last quote.
 type notModifiedWriter struct {
 	http.ResponseWriter
-	known  string // the If-None-Match header
+	known  string
 	ending string
 }
 
-// Unwrap returns the http.ResponseWriter that w writes to.
-//
 //nolint:ireturn // http.ResponseController looks for this method
 func (w *notModifiedWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// WriteHeader implements the http.ResponseWriter interface.
 func (w *notModifiedWriter) WriteHeader(statusCode int) {
 	if statusCode == http.StatusNotModified {
 		if etag := w.Header().Get("ETag"); etag != "" {
