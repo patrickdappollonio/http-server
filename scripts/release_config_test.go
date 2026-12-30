@@ -16,7 +16,7 @@ import (
 	"testing"
 	"text/template"
 
-	"go.yaml.in/yaml/v3"
+	yaml "oneyaml.dev/go"
 )
 
 type workflow struct {

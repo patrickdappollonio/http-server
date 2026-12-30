@@ -248,6 +248,7 @@ func TestReloadOfSettingsThatCannotBeUsedKeepsTheRunningOnes(t *testing.T) {
 	const running = "title: Running title\nusername: ada\npassword: fake-pass-1\n"
 
 	for name, files := range map[string]map[string]string{
+		"a YAML string for a boolean":        {".http-server.yaml": running + "gzip: yes\n"},
 		"invalid YAML":                       {".http-server.yaml": "title: \"New title\npassword: fake-pass-2\n"},
 		"an unknown setting":                 {".http-server.yaml": "title: New title\npasswrd: fake-pass-2\n"},
 		"half a login":                       {".http-server.yaml": "title: New title\npassword: fake-pass-2\n"},

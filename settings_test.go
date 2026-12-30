@@ -2133,6 +2133,7 @@ func settingsNameJourneys(t *testing.T, bin string) {
 		{"a mapping for the username", "username: {leaky: name}\n", "username", []string{"leaky"}},
 		{"a list for the port", "port: [1, 2]\n", "port", nil},
 		{"a mapping for the title", "title: {a: b}\n", "title", nil},
+		{"a quoted status code", "custom-404-code: '404'\n", "custom-404-code", nil},
 		{"a list for a true or false setting", "cors: [true]\n", "cors", nil},
 	}
 
@@ -2385,14 +2386,19 @@ func settingsValueJourneys(t *testing.T, bin string) {
 	}
 
 	for _, tt := range words {
-		t.Run("the word "+tt.value+" in the settings file is understood", func(t *testing.T) {
-			s := settingsRun{
-				Files: map[string]string{file: "ensure-unexpired-jwt: " + tt.value + "\n"},
-				Args:  []string{"--jwt-key", settingsJWTKey},
-			}.start(t, bin)
+		switch tt.value {
+		case "1", "0", "t", "f":
+			// These are flag and environment spellings only.
+		default:
+			t.Run("the word "+tt.value+" in the settings file is understood", func(t *testing.T) {
+				s := settingsRun{
+					Files: map[string]string{file: "ensure-unexpired-jwt: " + tt.value + "\n"},
+					Args:  []string{"--jwt-key", settingsJWTKey},
+				}.start(t, bin)
 
-			check(t, s, tt.enforce)
-		})
+				check(t, s, tt.enforce)
+			})
+		}
 
 		t.Run("the word "+tt.value+" in the environment is understood", func(t *testing.T) {
 			s := settingsRun{
@@ -2404,49 +2410,32 @@ func settingsValueJourneys(t *testing.T, bin string) {
 		})
 	}
 
-	t.Run("a quoted YAML boolean enables the setting", func(t *testing.T) {
-		s := settingsRun{
-			Files: map[string]string{file: "ensure-unexpired-jwt: 'yes'\n"},
-			Args:  []string{"--jwt-key", settingsJWTKey},
-		}.start(t, bin)
-		check(t, s, true)
-	})
-
-	t.Run("yes remains text in a title", func(t *testing.T) {
-		public := settingsRun{Files: map[string]string{file: "title: yes\ngzip: 'yes'\n"}}.start(t, bin)
-		public.serving(t)
-		if got := public.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>yes</title>") {
-			t.Errorf("expected the title yes in the page, got:\n%s", got.Body)
-		}
-	})
-
-	for _, tt := range []struct {
-		word string
-		want bool
-	}{
-		{"y", true}, {"Y", true}, {"yes", true}, {"YES", true}, {"Yes", true},
-		{"on", true}, {"ON", true}, {"On", true},
-		{"n", false}, {"N", false}, {"no", false}, {"NO", false}, {"No", false},
-		{"off", false}, {"OFF", false}, {"Off", false},
-	} {
-		word := tt.word
-		t.Run("YAML boolean "+word, func(t *testing.T) {
-			s := settingsRun{
-				Files: map[string]string{file: "ensure-unexpired-jwt: " + word + "\n"},
-				Args:  []string{"--jwt-key", settingsJWTKey},
-			}.start(t, bin)
-
-			check(t, s, tt.want)
-		})
-
-		t.Run("the word "+word+" outside YAML stops startup", func(t *testing.T) {
+	for _, word := range []string{"yes", "YES", "Yes", "no", "NO", "No", "on", "ON", "On", "off", "OFF", "Off", "y", "n"} {
+		t.Run("the word "+word+" for a true or false setting stops startup", func(t *testing.T) {
 			runs := []settingsRun{
+				{Files: map[string]string{file: "gzip: " + word + "\n"}},
 				{Env: []string{"GZIP=" + word}},
 				{Args: []string{"--gzip=" + word}},
 			}
-
 			for _, run := range runs {
 				settingsExpectContains(t, run.start(t, bin).refused(t), "gzip", "must be true or false")
+			}
+		})
+	}
+
+	for _, word := range []string{"1", "0", "t", "f", "'true'", "!!str false"} {
+		t.Run("YAML boolean rejects "+word, func(t *testing.T) {
+			run := settingsRun{Files: map[string]string{file: "gzip: " + word + "\n"}}
+			settingsExpectContains(t, run.start(t, bin).refused(t), "gzip", "must be true or false")
+		})
+	}
+
+	for value, want := range map[string]string{"yes": "yes", "010": "10", "0o10": "8", "'010'": "010", "2026-01-02": "2026-01-02", "0b101": "0b101"} {
+		t.Run("YAML 1.2 title "+value, func(t *testing.T) {
+			s := settingsRun{Files: map[string]string{file: "%YAML 1.2\n---\ntitle: " + value + "\n"}}.start(t, bin)
+			s.serving(t)
+			if got := s.get(t, "/", "", "", ""); !strings.Contains(got.Body, "<title>"+want+"</title>") {
+				t.Errorf("expected title %q, got %s", want, got.Body)
 			}
 		})
 	}
@@ -2494,23 +2483,20 @@ func settingsFileJourneys(t *testing.T, bin string) {
 			content: "- hunter2-fake\n- bobfake\n",
 			line:    "reported line 1",
 		},
-		// The YAML library counts the lines of some mistakes from zero, so
-		// its number can be the line before the mistake
 		{
 			name:    "a list item on the third line, after the settings",
 			content: "title: fake\ncors: true\n- hunter2-fake\n",
-			line:    "reported line 2",
+			line:    "reported line 3",
 		},
 		{
 			name:    "a list left open on the second line",
 			content: "title: fake\nforce-download-extensions: [hunter2-fake\ncors: true\n",
-			line:    "reported line 1",
+			line:    "reported line 3",
 		},
-		// The library gives the end of the file here, far from the mistake
 		{
 			name:    "a quote left open on the first line",
 			content: "title: \"fake\ncors: true\ngzip: true\nport: 5000\n",
-			line:    "reported line 5",
+			line:    "reported line 2",
 		},
 	}
 
@@ -2586,6 +2572,7 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		name    string
 		content string
 	}{
+		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n"},
 		{"the login in the second document", "title: fake\n---\nusername: bobfake\npassword: hunter2-fake\n"},
 		{"an empty first document", "---\n---\njwt-key: " + settingsJWTKey + "\n"},
 		{"a third document after an empty one", "title: fake\n---\n---\njwt-key: " + settingsJWTKey + "\n"},
@@ -2608,9 +2595,12 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		content string
 		want    string
 	}{
+		{"a JWT key under lines that end in a next line character", "cors: true\u0085title: My site\u0085  jwt-key my-secret-fake\u0085", "invalid YAML"},
+		{"a JWT key under lines that end in a line separator", "cors: true\u2028title: My site\u2028  jwt-key my-secret-fake\u2028", "invalid YAML"},
+		{"a JWT key under lines that end in a paragraph separator", "cors: true\u2029title: My site\u2029  jwt-key my-secret-fake\u2029", "invalid YAML"},
+		{"a JWT key after a byte order mark", "title: My site\n  \ufeffjwt-key my-secret-fake\n", "invalid YAML"},
 		{"a closing brace too many", "{username: bobfake, password: hunter2-fake}}\n", "invalid YAML"},
-		{"text after the end of the document", "username: bobfake\npassword: hunter2-fake\n...\nstray-fake text\n", "invalid YAML: the parser reported line 3"},
-		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML: the parser reported line 2"},
+		{"a second document that is not valid", "title: fake\n---\npassword: [hunter2-fake\n", "invalid YAML: the parser reported line 4"},
 	}
 
 	for _, tt := range trailing {
@@ -2650,9 +2640,6 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key in a file with Windows line ends", "title: My site\r\n  jwt-key my-secret-fake\r\ncors: true\r\n", "line 2", "jwt-key"},
 		{"a password alone on its line in a file with Windows line ends", "cors: true\r\ntitle: My site\r\n  password\r\n", "line 3", "password"},
 		{"a JWT key under lines that end in a carriage return", "cors: true\rtitle: My site\r  jwt-key my-secret-fake\r", "line 3", "jwt-key"},
-		{"a JWT key under lines that end in a next line character", "cors: true\u0085title: My site\u0085  jwt-key my-secret-fake\u0085", "line 3", "jwt-key"},
-		{"a JWT key under lines that end in a line separator", "cors: true\u2028title: My site\u2028  jwt-key my-secret-fake\u2028", "line 3", "jwt-key"},
-		{"a JWT key under lines that end in a paragraph separator", "cors: true\u2029title: My site\u2029  jwt-key my-secret-fake\u2029", "line 3", "jwt-key"},
 		{"a JWT key under UTF-8 text that begins with a byte order mark", "\ufeffcors: true\ntitle: My site\n  jwt-key my-secret-fake\n", "line 3", "jwt-key"},
 		{"a JWT key in a UTF-16 file, low byte first", settingsUTF16(binary.LittleEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
 		{"a JWT key in a UTF-16 file, high byte first", settingsUTF16(binary.BigEndian, "cors: true\ntitle: My site\n  jwt-key my-secret-fake\n"), "line 3", "jwt-key"},
@@ -2661,7 +2648,6 @@ func settingsFileJourneys(t *testing.T, bin string) {
 		{"a JWT key after a non-breaking space", "title: My site\n  \u00a0jwt-key my-secret-fake\n", "line 2", "jwt-key"},
 		{"a JWT key after an ideographic space", "title: My site\n  \u3000jwt-key my-secret-fake\n", "line 2", "jwt-key"},
 		{"a JWT key after a zero width space", "title: My site\n  \u200bjwt-key my-secret-fake\n", "line 2", "jwt-key"},
-		{"a JWT key after a byte order mark", "title: My site\n  \ufeffjwt-key my-secret-fake\n", "line 2", "jwt-key"},
 		{"a JWT key after a soft hyphen", "title: My site\n  \u00adjwt-key my-secret-fake\n", "line 2", "jwt-key"},
 		{"a JWT key after a blank Hangul letter", "title: My site\n  \u3164jwt-key my-secret-fake\n", "line 2", "jwt-key"},
 		{"a JWT key after a blank Braille pattern", "title: My site\n  \u2800jwt-key my-secret-fake\n", "line 2", "jwt-key"},
@@ -3043,13 +3029,46 @@ func TestSettingsAreReadOnlyFromFilesWithContents(t *testing.T) {
 
 			var srv server.Server
 
-			err := bindCobraAndViper(cmd, &srv)
+			err := bindSettings(cmd, &srv)
 			title, _ := cmd.Flags().GetString("title")
 
 			if got := err == nil && title == "fake title"; got != tt.want {
-				t.Errorf("bindCobraAndViper() with a settings file of mode %v: error = %v, title = %q, so settings read = %v, want %v", tt.mode, err, title, got, tt.want)
+				t.Errorf("bindSettings() with a settings file of mode %v: error = %v, title = %q, so settings read = %v, want %v", tt.mode, err, title, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSettingsYAML12(t *testing.T) {
+	values := make(map[string]any)
+	_, err := decodeSettingsYAML(values, ".http-server.yaml", []byte(`%YAML 1.2
+---
+<<: {port: 05000}
+gzip: &enabled true
+cors: *enabled
+force-download-extensions: [yes, 010, "010", 2026-01-02]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &cobra.Command{}
+	flags := cmd.Flags()
+	port := flags.Int("port", 0, "")
+	cors := flags.Bool("cors", false, "")
+	extensions := flags.StringSlice("force-download-extensions", nil, "")
+	for _, name := range []string{"port", "cors", "force-download-extensions"} {
+		setting, err := fileSetting(values, flags.Lookup(name), ".http-server.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := flags.Set(name, setting.value); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if *port != 5000 || !*cors || !slices.Equal(*extensions, []string{"yes", "10", "010", "2026-01-02"}) {
+		t.Errorf("got port %d, cors %t, extensions %q", *port, *cors, *extensions)
 	}
 }
 
@@ -3083,7 +3102,7 @@ func TestSettingsFileRecordedOnServer(t *testing.T) {
 			t.Chdir(dir)
 
 			var srv server.Server
-			if err := bindCobraAndViper(newCommand(), &srv); err != nil {
+			if err := bindSettings(newCommand(), &srv); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -3101,7 +3120,7 @@ func TestSettingsFileRecordedOnServer(t *testing.T) {
 		t.Chdir(t.TempDir())
 
 		var srv server.Server
-		if err := bindCobraAndViper(newCommand(), &srv); err != nil {
+		if err := bindSettings(newCommand(), &srv); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
