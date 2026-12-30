@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -690,4 +691,182 @@ func TestLoggingLongTokensAtOnceUseLittleMemory(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLineLoggerWrite(t *testing.T) {
+	t.Parallel()
+
+	newLineLogger := func() (*lineLogger, *bytes.Buffer) {
+		var buf bytes.Buffer
+		return &lineLogger{logger: log.New(&buf, "", 0)}, &buf
+	}
+
+	tests := []struct {
+		name        string
+		writes      []string
+		wantOut     string
+		wantPending string
+	}{
+		{
+			name:    "single complete line",
+			writes:  []string{"hello\n"},
+			wantOut: "hello\n",
+		},
+		{
+			name:    "multiple lines in one write",
+			writes:  []string{"one\ntwo\nthree\n"},
+			wantOut: "one\ntwo\nthree\n",
+		},
+		{
+			name:    "blank line",
+			writes:  []string{"\n"},
+			wantOut: "\n",
+		},
+		{
+			name:    "split partial writes",
+			writes:  []string{"part1", "part2\n"},
+			wantOut: "part1part2\n",
+		},
+		{
+			name:        "multiple partial writes with trailing incomplete line",
+			writes:      []string{"a", "b", "c\nd"},
+			wantOut:     "abc\n",
+			wantPending: "d",
+		},
+		{
+			name:    "CRLF line ending",
+			writes:  []string{"hello\r\n"},
+			wantOut: "hello\n",
+		},
+		{
+			name:    "CRLF split across writes",
+			writes:  []string{"hello\r", "\nworld\r", "\n"},
+			wantOut: "hello\nworld\n",
+		},
+		{
+			name:    "empty writes around a partial line",
+			writes:  []string{"", "part", "", "\n", ""},
+			wantOut: "part\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			l, buf := newLineLogger()
+
+			for _, chunk := range tc.writes {
+				n, err := l.Write([]byte(chunk))
+				if err != nil {
+					t.Fatalf("Write(%q) returned unexpected error: %v", chunk, err)
+				}
+				if n != len(chunk) {
+					t.Errorf("Write(%q) = %d, want %d", chunk, n, len(chunk))
+				}
+			}
+
+			if got := buf.String(); got != tc.wantOut {
+				t.Errorf("output = %q, want %q", got, tc.wantOut)
+			}
+			if got := string(l.pending); got != tc.wantPending {
+				t.Errorf("pending = %q, want %q", got, tc.wantPending)
+			}
+		})
+	}
+
+	t.Run("does not retain caller slice after mutation", func(t *testing.T) {
+		t.Parallel()
+
+		l, buf := newLineLogger()
+		steps := []struct {
+			data string
+			fill byte
+		}{
+			{data: "hello", fill: 'X'},
+			{data: " world", fill: 'Y'},
+			{data: "\nnext", fill: 'Z'},
+			{data: "\na\nb", fill: 'W'},
+			{data: "\n", fill: 'Q'},
+			{data: "c\nd", fill: 'R'},
+			{data: "\n", fill: 'S'},
+		}
+
+		for _, step := range steps {
+			p := []byte(step.data)
+			n, err := l.Write(p)
+			if err != nil {
+				t.Fatalf("Write(%q) returned unexpected error: %v", step.data, err)
+			}
+			if n != len(step.data) {
+				t.Errorf("Write(%q) = %d, want %d", step.data, n, len(step.data))
+			}
+			for i := range p {
+				p[i] = step.fill
+			}
+		}
+
+		const want = "hello world\nnext\na\nb\nc\nd\n"
+		if got := buf.String(); got != want {
+			t.Errorf("output = %q, want %q", got, want)
+		}
+		if len(l.pending) != 0 {
+			t.Errorf("pending = %q, want empty", l.pending)
+		}
+	})
+
+	t.Run("releases pending buffer after large partial line drains", func(t *testing.T) {
+		t.Parallel()
+
+		const largeSize = 1 << 16
+		largeLine := strings.Repeat("a", largeSize)
+
+		drainCases := []struct {
+			name        string
+			finish      string
+			wantPending string
+			maxCap      int
+		}{
+			{
+				name:   "drains completely",
+				finish: "\n",
+				maxCap: 0,
+			},
+			{
+				name:        "drains to short tail",
+				finish:      "\ntail",
+				wantPending: "tail",
+				maxCap:      1024,
+			},
+		}
+
+		for _, dc := range drainCases {
+			t.Run(dc.name, func(t *testing.T) {
+				t.Parallel()
+
+				l, buf := newLineLogger()
+
+				if _, err := l.Write([]byte(largeLine)); err != nil {
+					t.Fatalf("Write(large line) returned unexpected error: %v", err)
+				}
+				if cap(l.pending) < largeSize {
+					t.Fatalf("cap(pending) after large partial write = %d, want at least %d", cap(l.pending), largeSize)
+				}
+
+				if _, err := l.Write([]byte(dc.finish)); err != nil {
+					t.Fatalf("Write(%q) returned unexpected error: %v", dc.finish, err)
+				}
+
+				if got := buf.String(); got != largeLine+"\n" {
+					t.Errorf("output length = %d (matches want: %t), want large line followed by newline", len(got), got == largeLine+"\n")
+				}
+				if got := string(l.pending); got != dc.wantPending {
+					t.Errorf("pending = %q, want %q", got, dc.wantPending)
+				}
+				if cap(l.pending) > dc.maxCap {
+					t.Errorf("cap(pending) after drain = %d, want at most %d", cap(l.pending), dc.maxCap)
+				}
+			})
+		}
+	})
 }

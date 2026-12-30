@@ -55,6 +55,14 @@ func Test_getContentTypeForExtension(t *testing.T) {
 			filename: ".wasm",
 			want:     "application/wasm",
 		},
+		{
+			filename: "STYLE.CSS",
+			want:     "text/css",
+		},
+		{
+			filename: "Photo.JPG",
+			want:     "image/jpeg",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.filename, func(t *testing.T) {
