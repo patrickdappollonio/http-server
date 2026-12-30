@@ -98,10 +98,13 @@ func Convert(source []byte, limits Limits, options ...goldmark.Option) (page []b
 		}
 	}()
 
-	md := goldmark.New(append(options, goldmark.WithParserOptions(
+	allOptions := make([]goldmark.Option, len(options)+1)
+	copy(allOptions, options)
+	allOptions[len(options)] = goldmark.WithParserOptions(
 		parser.WithParagraphTransformers(util.Prioritized(m, beforeTables)),
 		parser.WithInlineParsers(util.Prioritized(m, beforeCode)),
-	))...)
+	)
+	md := goldmark.New(allOptions...)
 	document := md.Parser().Parse(reader, parser.WithContext(m))
 
 	var w bytes.Buffer
