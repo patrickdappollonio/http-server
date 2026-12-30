@@ -35,7 +35,6 @@ const (
 	// Files of up to quickFile bytes don't wait for a turn behind larger ones.
 	quickFile = 16 << 10
 
-	// maxTurnWait is how long visitors wait for the turn of their file.
 	maxTurnWait = 5 * time.Second
 
 	// Pages over ordinaryPage bytes are refused while visitors hold too much:
@@ -43,7 +42,6 @@ const (
 	ordinaryPage   = 256 << 10
 	maxHeldInFiles = 512
 
-	// pageLife is how long a page is kept for the next visitors.
 	pageLife = time.Minute
 
 	// lateLife is how long a file that ran out of time isn't tried again.
@@ -65,14 +63,11 @@ type markdownSettings struct {
 	mermaidURL string
 }
 
-// markdownVersion tells a page from the ones of other files and settings, and
-// from the ones the same file had before.
 type markdownVersion struct {
 	markdownSettings
 	content [sha256.Size]byte
 }
 
-// markdownPage is a file turned into a page once, for all who ask for it.
 type markdownPage struct {
 	id    uint64
 	draw  func() ([]byte, error)
@@ -82,7 +77,6 @@ type markdownPage struct {
 	timer *time.Timer
 }
 
-// drawnPages holds the pages in use and the latest ones.
 var drawnPages = struct {
 	sync.Mutex
 	byVersion map[markdownVersion]*markdownPage
@@ -156,8 +150,6 @@ func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), e
 	return content, release, nil
 }
 
-// keep records a rendered page or error in the cache for a while.
-// It returns err, or errServerBusy when visitors already hold too much.
 func (p *markdownPage) keep(version markdownVersion, size int64, err error) error {
 	drawnPages.Lock()
 	defer drawnPages.Unlock()
@@ -203,8 +195,6 @@ func (p *markdownPage) keep(version markdownVersion, size int64, err error) erro
 	return err
 }
 
-// drawInTurn returns source as a page once few others are being drawn, or fails
-// with errServerBusy if that takes too long.
 func (m markdownSettings) drawInTurn(source []byte) ([]byte, error) {
 	turns := turns
 	if len(source) <= quickFile {
@@ -305,8 +295,6 @@ func (s *Server) findAndGenerateMarkdown(pathLocation, requestedPath string, fil
 
 var bannerLineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 
-// generateBannerMarkdown generates the markdown needed to render the banner
-// in the directory listing page.
 func (s *Server) generateBannerMarkdown() (string, error) {
 	if s.BannerMarkdown == "" {
 		return "", nil

@@ -36,8 +36,6 @@ const (
 	specialPath = "_"
 )
 
-// showOrRender is the main handler for the server. It will either render the
-// content requested or show a directory listing.
 func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	name, ok := localName(strings.TrimPrefix(r.URL.Path, s.PathPrefix))
 	if !ok {
@@ -57,8 +55,6 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	// Stat the current path
 	info, err := s.statPublic(name)
 	if err != nil {
-		// If the path doesn't exist or isn't public, return the 404 error but also
-		// print in the log of the app the full path to the given location
 		if isMissing(err) {
 			s.warnNotFound(r, currentPath, err)
 			s.serveNotFound(w, r)
@@ -92,7 +88,6 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	// Render markdown files named like an index, or all of them if enabled
 	ext := strings.ToLower(filepath.Ext(currentPath))
 	isMarkdown := ext == ".md" || ext == ".markdown"
 	isIndex := slices.Contains(allowedIndexFiles, filepath.Base(currentPath))
@@ -130,8 +125,7 @@ func (s *Server) serveNotFound(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// printRequestWarningf prints a warning about r, with the tokens of r hidden in
-// args the way the request line hides them.
+// printRequestWarningf redacts request tokens from string and error args before logging.
 func (s *Server) printRequestWarningf(r *http.Request, format string, args ...any) {
 	tokens := middlewares.RequestTokens(r).AlsoFrom(r.URL.Path)
 	for i, arg := range args {
@@ -159,7 +153,6 @@ func isUnlisted(err error) bool {
 	})
 }
 
-// warnNotFound logs why visitors see location as "not found".
 func (s *Server) warnNotFound(r *http.Request, location string, err error) {
 	if errors.Is(err, errNotPublic) {
 		s.printRequestWarningf(r, "refused to serve %q: %s", location, err)
@@ -169,7 +162,6 @@ func (s *Server) warnNotFound(r *http.Request, location string, err error) {
 	s.printRequestWarningf(r, "attempted to access non-existent path: %s", location)
 }
 
-// serveOpenError answers a request for a file that could not be opened.
 func (s *Server) serveOpenError(err error, location string, w http.ResponseWriter, r *http.Request) {
 	if isMissing(err) {
 		s.warnNotFound(r, location, err)
@@ -181,7 +173,6 @@ func (s *Server) serveOpenError(err error, location string, w http.ResponseWrite
 	httpErrorf(http.StatusInternalServerError, w, "unable to open file -- see application logs for more information")
 }
 
-// serveReadError answers a request for a file that opened but can't be read.
 func (s *Server) serveReadError(err error, location string, w http.ResponseWriter, r *http.Request) {
 	s.printRequestWarningf(r, "unable to read %q: %s", location, err)
 	http.Error(w, "unable to read file -- see application logs for more information", http.StatusInternalServerError)
@@ -227,8 +218,6 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 	s.servePage(content, page, w, r)
 }
 
-// servePage answers with content, the values of the template, and page as its
-// Markdown.
 func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseWriter, r *http.Request) {
 	write := func(w io.Writer) error {
 		if len(page) > 0 {
@@ -293,7 +282,6 @@ func (w *trackingResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
-// sizedHash is a hash that counts what is written to it.
 type sizedHash struct {
 	hash.Hash
 	size int64
@@ -304,7 +292,6 @@ func (h *sizedHash) Write(p []byte) (int, error) {
 	return h.Hash.Write(p) //nolint:wrapcheck // a hash returns no error
 }
 
-// serveMarkdownText serves a markdown file, already read in part, as it is.
 func (s *Server) serveMarkdownText(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		s.serveReadError(err, location, w, r)
@@ -357,7 +344,6 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	// Open the directory path and read all files
 	dir, err := s.openPublicFolder(name)
 	if err != nil {
-		// If the directory doesn't exist or isn't public, render an appropriate message
 		if isMissing(err) {
 			s.warnNotFound(r, requestedPath, err)
 			s.serveNotFound(w, r)
@@ -372,7 +358,6 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 
 	defer dir.Close()
 
-	// Read all files in the directory
 	list, err := fs.ReadDir(dir.FS(), ".")
 	// Handle error on readdir call
 	if err != nil {
@@ -409,8 +394,7 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 			continue
 		}
 
-		// List anything other than plain files and folders only if visitors
-		// can open it, which leaves out links leading outside
+		// Symlinks and irregular entries are listed only if visitors can open them.
 		if !fi.Mode().IsRegular() && !fi.IsDir() {
 			if _, err := s.statPublicWith(filepath.Join(name, fi.Name()), privateFiles); err != nil {
 				if !isUnlisted(err) {
@@ -499,8 +483,6 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	s.servePage(content, page, w, r)
 }
 
-// detectContentType determines the Content-Type header value for location from
-// its extension, leading bytes, and detected text charset.
 func detectContentType(location string, sample []byte) string {
 	contentType := ctype.GetContentTypeForFilename(filepath.Base(location))
 	if len(sample) > sniffSize {
@@ -532,8 +514,7 @@ func detectContentType(location string, sample []byte) string {
 	return contentType
 }
 
-// serveFile serves a file with ETag, Last-Modified, and range support.
-// The name and type sent come from location, the path the file was requested by.
+// serveFile derives Content-Type and download filename from location, the requested path.
 func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -608,7 +589,7 @@ func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r
 }
 
 const (
-	// sniffSize is how much of a file its type is told from.
+	// sniffSize matches http.DetectContentType's 512-byte limit.
 	sniffSize = 512
 
 	// smallFile is the size up to which a file with an ETag is read once, and
@@ -616,11 +597,8 @@ const (
 	smallFile = 128 << 10
 )
 
-// fileBuffers is the memory that every request shares to calculate ETags.
 var fileBuffers = sync.Pool{New: func() any { return new([smallFile]byte) }}
 
-// hasETag reports whether a file of that size, sent with that status code or
-// as an ordinary answer if it is 0, gets an ETag.
 func (s *Server) hasETag(statusCode int, size int64) bool {
 	successful := statusCode == 0 || statusCode >= 200 && statusCode < 300
 	return !s.ETagDisabled && successful && size > 0 && size <= s.etagMaxSizeBytes
@@ -655,7 +633,6 @@ func fingerprint(f *os.File, info os.FileInfo) (io.ReadSeeker, string, error) {
 	return &steadyContent{SectionReader: content, f: f, info: info}, middlewares.FormatEtag(hasher.Sum(nil)), nil
 }
 
-// errFileChanged is the state of a file that no longer has the content it had.
 var errFileChanged = errors.New("file changed while it was read")
 
 const (
@@ -673,7 +650,6 @@ type steadyContent struct {
 	info os.FileInfo
 }
 
-// Read implements the io.Reader interface.
 func (c *steadyContent) Read(p []byte) (int, error) {
 	n, err := c.SectionReader.Read(p)
 	if changed := c.check(); changed != nil {
@@ -682,7 +658,6 @@ func (c *steadyContent) Read(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck // io.EOF goes on as it is
 }
 
-// check returns an error if f no longer has the content.
 func (c *steadyContent) check() error {
 	for waited := time.Duration(0); ; waited += growCheck {
 		now, err := c.f.Stat()
@@ -704,16 +679,14 @@ func (c *steadyContent) check() error {
 	}
 }
 
-// watchedContent records whether a file changed or hit a non-change read or
-// seek error while it was sent.
+// watchedContent uses atomics because multi-range ServeContent reads on its own goroutine.
 type watchedContent struct {
 	io.ReadSeeker
 	size    int64
-	changed atomic.Bool // several ranges are read by a goroutine of their own
+	changed atomic.Bool
 	readErr atomic.Pointer[error]
 }
 
-// Read implements the io.Reader interface.
 func (c *watchedContent) Read(p []byte) (int, error) {
 	n, err := c.ReadSeeker.Read(p)
 	switch {

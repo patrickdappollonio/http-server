@@ -1,9 +1,13 @@
 package server
 
 import (
+	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/go-playground/validator/v10"
 )
 
 func TestValidationErrorShowsOnlyHarmlessValues(t *testing.T) {
@@ -89,5 +93,48 @@ func TestValidationErrorMinMaxMessages(t *testing.T) {
 				t.Errorf("ValidationError.Error() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFieldToValidationErrorDropsSensitiveValue(t *testing.T) {
+	t.Parallel()
+
+	missingCSS := filepath.Join(t.TempDir(), "missing.css")
+	s := &Server{
+		Port:          5000,
+		Path:          t.TempDir(),
+		Username:      "admin",
+		Password:      "hunter2",
+		JWTSigningKey: "top-secret-key",
+		CustomCSS:     missingCSS,
+	}
+
+	err := getValidator().Struct(s)
+	var valErrs validator.ValidationErrors
+	if !errors.As(err, &valErrs) {
+		t.Fatalf("Struct() error = %v, want validator.ValidationErrors", err)
+	}
+
+	// ValidationError.Error() redacts via HarmlessValue, but callers may also
+	// inspect or serialize ValidationError.Value directly, so sensitive values
+	// are cleared at conversion time rather than retained on the struct.
+	got := make(map[string]any, len(valErrs))
+	for _, fieldErr := range valErrs {
+		verr := FieldToValidationError(fieldErr)
+		got[verr.Field] = verr.Value
+	}
+
+	for _, field := range []string{"username", "password", "jwt-key"} {
+		val, ok := got[field]
+		if !ok {
+			t.Fatalf("missing validation error for %q in %v", field, got)
+		}
+		if val != nil {
+			t.Errorf("FieldToValidationError(%q).Value = %v, want nil", field, val)
+		}
+	}
+
+	if val, ok := got["custom-css-file"]; !ok || val != missingCSS {
+		t.Errorf("FieldToValidationError(%q).Value = %v (present=%v), want %q", "custom-css-file", val, ok, missingCSS)
 	}
 }

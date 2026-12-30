@@ -14,7 +14,6 @@ import (
 //go:embed templates/*
 var walkTemplatesFS embed.FS
 
-// generateTemplates generates the templates used to render the directory listing
 func (s *Server) generateTemplates() (*template.Template, error) {
 	banner, err := s.generateBannerMarkdown()
 	if err != nil {
