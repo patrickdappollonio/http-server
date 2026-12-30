@@ -98,31 +98,13 @@ func rulesTarget(root, boundary, file string) (fileTarget, error) {
 // readLoadedRegularFile reads base in folder without following symlinks,
 // returning its bytes and LoadedFile identity from the same open file.
 func readLoadedRegularFile(folder dirHandle, base string) (loadedContent, error) {
-	found, err := lstatDirHandle(folder, base)
+	found, err := lstatRegularAt(folder, base)
 	if err != nil {
 		return loadedContent{}, err
 	}
-	if found.Mode()&fs.ModeSymlink != 0 {
-		return loadedContent{}, errReplaced
-	}
-	if !IsContentFile(found) {
-		return loadedContent{}, errIrregular
-	}
 
-	f, err := openUnleased(func(flag int) (*os.File, error) { return folder.OpenFile(base, flag, 0) })
+	f, err := openMatching(found, func(flag int) (*os.File, error) { return folder.OpenFile(base, flag, 0) })
 	if err != nil {
-		return loadedContent{}, err //nolint:wrapcheck // the error already names the path
-	}
-
-	opened, err := f.Stat()
-	if err == nil && !IsContentFile(opened) {
-		err = errIrregular
-	}
-	if err == nil && !os.SameFile(found, opened) {
-		err = errReplaced
-	}
-	if err != nil {
-		f.Close()
 		return loadedContent{}, err
 	}
 

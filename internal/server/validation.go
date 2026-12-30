@@ -11,9 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/go-playground/validator/v10"
@@ -41,17 +39,8 @@ var ErrTokenDatesWithoutLogin = errors.New("the \"ensure-unexpired-jwt\" setting
 // Validate checks server settings and filesystem access, loading the custom
 // 404 page and populating derived limits and settings-file identity.
 func (s *Server) Validate() error {
-	// Credential values are secrets, so these errors omit them.
-	if s.Username != "" && s.Password == "" {
-		return errors.New("a username was set without a password: set both the username and password settings, or neither")
-	}
-
-	if s.Password != "" && s.Username == "" {
-		return errors.New("a password was set without a username: set both the username and password settings, or neither")
-	}
-
-	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
-		return ErrTokenDatesWithoutLogin
+	if err := s.validateAuth(); err != nil {
+		return err
 	}
 
 	// Remember the settings file in use before anything re-points its path
@@ -61,68 +50,13 @@ func (s *Server) Validate() error {
 		}
 	}
 
-	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
-		return &SettingError{
-			Setting: "custom-404-code",
-			Value:   strconv.Itoa(s.CustomNotFoundStatusCode),
-			Problem: "it needs a custom 404 page: set the \"custom-404\" setting too, or remove this one",
-		}
-	}
-
-	// Validate max size for ETag
-	if s.ETagMaxSize == "" {
-		return errors.New("etag max size is required: set it with --etag-max-size")
-	}
-
-	// Validate that if custom CSS is set, that it lives in the path where
-	// we're serving files
-	stylesheet, inPath := fileInPath(s.Path, s.CustomCSS)
-	if s.CustomCSS != "" {
-		if !inPath {
-			return &SettingError{
-				Setting: "custom-css-file",
-				Value:   s.CustomCSS,
-				Problem: fmt.Sprintf("it is outside the server's path %s: it must be served from the server itself", shown("path", s.Path)),
-				Other:   "path",
-			}
-		}
-	}
-
-	size, err := common.ParseSize(s.ETagMaxSize)
+	stylesheet, err := s.validateSettings()
 	if err != nil {
-		return fmt.Errorf("unable to parse ETag max size: %w", err)
+		return err
 	}
 
-	s.etagMaxSizeBytes = size
-
-	s.markdownMaxBytes, err = common.ParseSize(cmp.Or(s.MarkdownMaxSize, DefaultMarkdownMaxSize))
-	if err != nil {
-		return fmt.Errorf("unable to parse the max size for markdown: %w", err)
-	}
-
-	if problem, refused := OtherRootProblem(s.Path); refused {
-		return &SettingError{Setting: "path", Value: s.Path, Problem: problem}
-	}
-
-	// Attempt to validate the structure, and grab the errors
-	if err := getValidator().Struct(s); err != nil {
-		// If the error isn't empty, and its type is of ValidationError
-		// we can provide a better error message for its validation process
-		var valerrs validator.ValidationErrors
-		if errors.As(err, &valerrs) {
-			var merrs MultiError
-
-			for _, e := range valerrs {
-				// Convert the error to a human-readable error
-				merrs.Append(FieldToValidationError(e))
-			}
-
-			return &merrs
-		}
-
-		// If the error type is unknown or there's no error
-		// return the error as-is
-		return fmt.Errorf("unable to validate configuration: %w", err)
+	if err := s.validateStruct(); err != nil {
+		return err
 	}
 
 	if err := s.validateServedFolder(); err != nil {
@@ -138,25 +72,111 @@ func (s *Server) Validate() error {
 		s.notFoundPage = page
 	}
 
-	if s.CustomCSS != "" {
-		// Requests are also refused for a hidden name before links are followed
-		hidden := slices.ContainsFunc(strings.Split(stylesheet, string(filepath.Separator)), s.isFiltered)
+	return s.validateCustomCSS(stylesheet)
+}
 
-		f, err := s.openPublic(stylesheet)
-		if err == nil {
-			f.Close()
+func (s *Server) validateAuth() error {
+	// Credential values are secrets, so these errors omit them.
+	if s.Username != "" && s.Password == "" {
+		return errors.New("a username was set without a password: set both the username and password settings, or neither")
+	}
+
+	if s.Password != "" && s.Username == "" {
+		return errors.New("a password was set without a username: set both the username and password settings, or neither")
+	}
+
+	if s.ValidateTimedJWT && s.JWTSigningKey == "" && !s.IsBasicAuthEnabled() {
+		return ErrTokenDatesWithoutLogin
+	}
+
+	return nil
+}
+
+func (s *Server) validateSettings() (string, error) {
+	if s.CustomNotFoundStatusCode != 0 && s.CustomNotFoundPage == "" {
+		return "", &SettingError{
+			Setting: "custom-404-code",
+			Value:   strconv.Itoa(s.CustomNotFoundStatusCode),
+			Problem: "it needs a custom 404 page: set the \"custom-404\" setting too, or remove this one",
 		}
+	}
 
-		if hidden || err != nil {
-			return &SettingError{
+	if s.ETagMaxSize == "" {
+		return "", errors.New("etag max size is required: set it with --etag-max-size")
+	}
+
+	var stylesheet string
+	if s.CustomCSS != "" {
+		var inPath bool
+		stylesheet, inPath = fileInPath(s.Path, s.CustomCSS)
+		if !inPath {
+			return "", &SettingError{
 				Setting: "custom-css-file",
 				Value:   s.CustomCSS,
-				Problem: fmt.Sprintf(
-					"it can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
-					shown("path", s.Path),
-				),
-				Other: "path",
+				Problem: fmt.Sprintf("it is outside the server's path %s: it must be served from the server itself", shown("path", s.Path)),
+				Other:   "path",
 			}
+		}
+	}
+
+	size, err := common.ParseSize(s.ETagMaxSize)
+	if err != nil {
+		return "", fmt.Errorf("unable to parse ETag max size: %w", err)
+	}
+	s.etagMaxSizeBytes = size
+
+	s.markdownMaxBytes, err = common.ParseSize(cmp.Or(s.MarkdownMaxSize, DefaultMarkdownMaxSize))
+	if err != nil {
+		return "", fmt.Errorf("unable to parse the max size for markdown: %w", err)
+	}
+
+	if problem, refused := OtherRootProblem(s.Path); refused {
+		return "", &SettingError{Setting: "path", Value: s.Path, Problem: problem}
+	}
+
+	return stylesheet, nil
+}
+
+func (s *Server) validateStruct() error {
+	err := getValidator().Struct(s)
+	if err == nil {
+		return nil
+	}
+
+	var valerrs validator.ValidationErrors
+	if errors.As(err, &valerrs) {
+		var merrs MultiError
+		for _, e := range valerrs {
+			merrs.Append(FieldToValidationError(e))
+		}
+		return &merrs
+	}
+
+	return fmt.Errorf("unable to validate configuration: %w", err)
+}
+
+func (s *Server) validateCustomCSS(stylesheet string) error {
+	if s.CustomCSS == "" {
+		return nil
+	}
+
+	// Requests are also refused for a hidden name before links are followed
+	hidden := s.hasFiltered(stylesheet)
+
+	f, err := s.openPublic(stylesheet)
+	if err == nil {
+		f.Close()
+	}
+
+	if hidden || err != nil {
+		return &SettingError{
+			Setting: "custom-css-file",
+			Value:   s.CustomCSS,
+			Problem: fmt.Sprintf(
+				"it can't be served to visitors: it must be a file the server can read, with a name that isn't hidden, that doesn't lead outside the server's path %s",
+				shown("path", s.Path),
+			),
+			Other: "path",
 		}
 	}
 
