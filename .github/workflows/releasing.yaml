@@ -51,9 +51,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Moves "latest" and the major tag only for the highest stable version among
-  # the tags that exist when the job runs. Jobs run one at a time, in no
-  # promised order, and up to 100 can wait.
+  # Re-checks live tags before moving shared tags: concurrency queue: max runs
+  # jobs one at a time in no guaranteed order, queuing up to 100 waiting runs.
   shared-tags:
     name: Update shared image tags
     needs: goreleaser

@@ -49,7 +49,6 @@ func run() error {
 		undoFn()
 	}
 
-	// Prepend dates to everything the command and the server print
 	output := &lineLogger{logger: logger}
 
 	srv := &server.Server{}
@@ -57,23 +56,19 @@ func run() error {
 		return err
 	}
 
-	// Print some sane defaults and some information about the request
 	srv.PrintStartup()
 
-	// Run the server
 	return srv.ListenAndReload(reloads, func(next *server.Server) error { //nolint:wrapcheck // no need to wrap this error
 		_, err := loadSettings(next, output)
 		return err
 	})
 }
 
-// loadSettings fills srv, new or a successor, which logs to output, with the
-// settings of the command line, the environment and the settings file, and with the
-// redirection rules. It returns false if the command line asks for no server.
+// loadSettings populates srv for startup or reload. It returns false when
+// the command line exits without serving, such as for --help or --version.
 func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 	serve := false
 
-	// Define the config prefix for config files
 	srv.ConfigFilePrefix = configFilePrefix
 
 	// Create the root command
@@ -84,7 +79,6 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 
-		// Accept only flags, each with a value of its own
 		Args: func(cmd *cobra.Command, words []string) error {
 			if err := errors.Join(valueMistakes(cmd.Flags(), os.Args[1:])...); err != nil {
 				return err
@@ -102,7 +96,6 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 			return bindCobraAndViper(cmd, srv)
 		},
 
-		// Check the settings
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// Set the message output to the appropriate writer
 			srv.LogOutput = cmd.OutOrStdout()
@@ -134,14 +127,14 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 
 	rootCmd.SetOut(output)
 
-	// Configure a custom help command to avoid writing to the customized writer
+	// Bypass output so help text does not get log prefixes.
 	originalHelp := rootCmd.HelpFunc()
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
 		cmd.SetOut(os.Stdout)
 		originalHelp(cmd, args)
 	})
 
-	// Configure a custom usage command to avoid writing to the customized writer
+	// Bypass output so usage text does not get log prefixes.
 	origUsage := rootCmd.UsageFunc()
 	rootCmd.SetUsageFunc(func(cmd *cobra.Command) error {
 		cmd.SetOut(os.Stdout)
@@ -186,8 +179,6 @@ func loadSettings(srv *server.Server, output io.Writer) (bool, error) {
 	return serve, err //nolint:wrapcheck // no need to wrap this error
 }
 
-// errStrayWord leaves the word out: it can be a setting written without its
-// dashes, with a password after it.
 var errStrayWord = errors.New("the command line has a word that is not a flag, not shown because it may hold a secret: " +
 	"the folder to serve is set with \"--path\"; a flag starts with two plain dashes, not a long dash; " +
 	"its value follows a space or comes right after an equals sign, and a true or false flag only takes a value " +
@@ -199,7 +190,7 @@ type lineLogger struct {
 	logger *log.Logger
 
 	mu      sync.Mutex
-	pending []byte // start of a line whose end is not written yet
+	pending []byte
 }
 
 func (l *lineLogger) Write(p []byte) (int, error) {
@@ -245,12 +236,10 @@ var bindingAliases = map[string][]string{
 // quotes the offending text after it, so only the first match is used.
 var reYAMLLine = regexp.MustCompile(`\bline (\d+):`)
 
-// reYAMLRepeated finds the line of a name the parser met for the second time.
 var reYAMLRepeated = regexp.MustCompile(`\bline (\d+): mapping key .* already defined at line \d+`)
 
-// readSettingsFile loads the settings file of the working directory into v and its path and
-// identity into srv, and returns that path, contents and text, or an empty path without one.
-// The error for a file that exists but cannot be used never quotes its contents.
+// readSettingsFile returns an empty path and nil error when no settings file
+// exists. Returned errors never quote file contents.
 func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, []byte, error) {
 	// Same names, in the same order, viper itself would try
 	names := make([]string, 0, len(viper.SupportedExts)+1)
@@ -336,12 +325,10 @@ func readSettingsFile(v *viper.Viper, srv *server.Server) (string, *yaml.Node, [
 	}
 }
 
-// statSettingsFile describes the settings file. A test replaces it to describe
-// kinds of file that only another system has.
+// statSettingsFile is overridden by tests to simulate OS-specific file modes.
 var statSettingsFile = os.Stat
 
-// invalidYAML describes a parse error of the settings file without quoting it.
-// The YAML library can give a line far from the mistake, before or after it.
+// invalidYAML omits the raw YAML error text so file contents are not quoted.
 func invalidYAML(path string, contents *yaml.Node, err error) error {
 	if m := reYAMLRepeated.FindStringSubmatch(err.Error()); m != nil {
 		if line := repeatedSettingLine(contents); line != "" {
@@ -380,8 +367,6 @@ func repeatedSettingLine(contents *yaml.Node) string {
 	return ""
 }
 
-// withoutPath drops the operation and path a file system error carries,
-// since callers name the file themselves.
 func withoutPath(err error) error {
 	var pathErr *fs.PathError
 	if errors.As(err, &pathErr) {
@@ -391,7 +376,6 @@ func withoutPath(err error) error {
 	return err
 }
 
-// binds the cobra command flags against the viper configuration
 func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	v := viper.New()
 
@@ -472,11 +456,8 @@ func bindCobraAndViper(rootCommand *cobra.Command, srv *server.Server) error {
 	return errors.Join(problems...)
 }
 
-// sourceAnnotation marks a flag with where its value was read from.
 const sourceAnnotation = "http-server-source"
 
-// settingSource returns where the value given for a setting was read from, for
-// error messages.
 func settingSource(f *pflag.Flag) string {
 	if source := f.Annotations[sourceAnnotation]; len(source) > 0 {
 		return source[0]
@@ -485,14 +466,10 @@ func settingSource(f *pflag.Flag) string {
 	return "the command line"
 }
 
-// unusableValue reports a value that can't be used for a setting, with where it
-// was read from and what the setting accepts, and shows it only if it's harmless.
 func unusableValue(f *pflag.Flag, value, accepted string) error {
 	return &server.SettingError{Setting: f.Name, Value: value, Source: settingSource(f), Problem: accepted}
 }
 
-// withSources rewrites the problems that validating the server found in single
-// settings, to say where their values were read from.
 func withSources(flags *pflag.FlagSet, err error) error {
 	if invalid, ok := errors.AsType[*server.SettingError](err); ok {
 		// A default was not read from anywhere
@@ -553,7 +530,6 @@ func acceptedValue(f *pflag.Flag, invalid *server.ValidationError) string {
 	return ""
 }
 
-// knownSettings returns the names of the flags that are settings.
 func knownSettings(flags *pflag.FlagSet) []string {
 	var known []string
 	flags.VisitAll(func(f *pflag.Flag) {
@@ -607,8 +583,6 @@ func valueMistakes(flags *pflag.FlagSet, args []string) []error {
 	return problems
 }
 
-// splitFlag returns the flag that arg starts with, written as "--name" or "-n",
-// the value joined to it in the same argument, and whether there is one.
 func splitFlag(flags *pflag.FlagSet, arg string) (*pflag.Flag, string, bool) {
 	switch {
 	case strings.HasPrefix(arg, "--"):
@@ -621,8 +595,6 @@ func splitFlag(flags *pflag.FlagSet, arg string) (*pflag.Flag, string, bool) {
 	return nil, "", false
 }
 
-// dashValue describes, without the value, a value after a space that starts
-// with a dash, as when a flag lost its value before the next flag, or returns nil.
 func dashValue(f *pflag.Flag, value string, joined bool) error {
 	if first, _ := utf8.DecodeRuneInString(value); !joined && strings.ContainsRune(dashes, first) {
 		return fmt.Errorf(
@@ -686,7 +658,6 @@ func flagError(known []string, err error) error {
 	return errors.New(msg)
 }
 
-// unknownFlagError describes a flag written with two dashes that does not exist.
 func unknownFlagError(name string, known []string) error {
 	msg := "unknown flag"
 	if printableName(name, known) {
@@ -702,15 +673,12 @@ func unknownFlagError(name string, known []string) error {
 	return errors.New(msg)
 }
 
-// loginSettings are the parts of a login, where a blank value is a mistake.
 var loginSettings = []string{usernameSetting, passwordSetting, jwtKeySetting}
 
-// reSettingName matches text that looks like the name of a setting.
 var reSettingName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-// printableName reports whether an unknown name can be printed. A mistyped
-// separator leaves the value in the name, as in "password:secret" or
-// "passwordsecret".
+// printableName rejects names that may have a value glued on from a mistyped
+// separator, such as "password:secret" or "passwordsecret".
 func printableName(name string, known []string) bool {
 	if !reSettingName.MatchString(name) {
 		return false
@@ -740,11 +708,8 @@ func printableName(name string, known []string) bool {
 	return true
 }
 
-// settingSeparators are the characters written between a setting and its value.
 const settingSeparators = "=: "
 
-// intendedSetting returns the known setting that text most likely starts
-// with, leaving out a value written after it, or an empty string.
 func intendedSetting(text string, known []string) string {
 	if i := strings.IndexAny(text, settingSeparators); i >= 0 {
 		text = text[:i]
@@ -753,8 +718,6 @@ func intendedSetting(text string, known []string) string {
 	return closestSetting(text, known)
 }
 
-// pathMistake describes a path given to a flag as written that is not a
-// directory, or returns nil.
 func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	if f.Name != pathSetting || isDirectory(path) {
 		return nil
@@ -787,7 +750,6 @@ func pathMistake(known []string, f *pflag.Flag, written, path string) error {
 	return errors.New(msg)
 }
 
-// isDirectory reports whether path leads to a directory.
 func isDirectory(path string) bool {
 	info, err := os.Stat(path) //nolint:gosec // the path comes from whoever starts the server
 
@@ -797,20 +759,16 @@ func isDirectory(path string) bool {
 // settingEnvNames lists the environment variables a flag can be set from,
 // in order of preference.
 func settingEnvNames(f *pflag.Flag) []string {
-	// Generate a new name without dashes, replaced to underscores
 	newName := strings.ReplaceAll(f.Name, "-", "_")
 
 	var names []string
 
-	// The short name, unless it can be ambiguous
 	if _, found := skipShortVersionFlag[f.Name]; !found {
 		names = append(names, strings.ToUpper(newName))
 	}
 
-	// The name including the prefix
 	names = append(names, strings.ToUpper(envVarPrefix+newName))
 
-	// Aliases kept for backwards compatibility
 	for _, alias := range bindingAliases[f.Name] {
 		names = append(names, strings.ToUpper(alias))
 	}
@@ -827,13 +785,11 @@ const (
 	etagSizeSetting     = "etag-max-size"
 	markdownSizeSetting = "markdown-max-size"
 
-	// ambientUsernameVar is set to the name of the logged in user by Windows
-	// and some Linux desktops, and also happens to be the environment
-	// variable of the username setting.
+	// ambientUsernameVar collides with the username setting's env var because
+	// Windows and some Linux desktops set USERNAME to the logged-in user.
 	ambientUsernameVar = "USERNAME"
 )
 
-// usernameOnlyFromSystem reports whether a non-empty username came solely from USERNAME.
 func usernameOnlyFromSystem(flags *pflag.FlagSet) bool {
 	username := flags.Lookup(usernameSetting)
 
@@ -841,9 +797,8 @@ func usernameOnlyFromSystem(flags *pflag.FlagSet) bool {
 		settingSource(username) == "the environment variable "+ambientUsernameVar
 }
 
-// loginProblems reports a username that comes only from USERNAME and has no password,
-// with the JWT key that checking the dates of tokens lacks, and each part of a login given
-// without a value. Next to a complete login none is a mistake, and such a USERNAME is dropped.
+// loginProblems reports incomplete or empty login settings. When a JWT key is
+// set alongside an ambient USERNAME without a password, it clears username.
 func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	username, _ := flags.GetString(usernameSetting)
 	password, _ := flags.GetString(passwordSetting)
@@ -882,8 +837,6 @@ func loginProblems(flags *pflag.FlagSet, onlyFromSystem bool) []error {
 	return problems
 }
 
-// unknownSettings reports the settings in the settings file that do not
-// match any flag, suggesting the closest flag when there is an obvious one.
 func unknownSettings(contents *yaml.Node, known []string, settingsFile string) []error {
 	var problems []error
 
@@ -1031,7 +984,6 @@ func asUTF8(text []byte) string {
 	return string(utf16.Decode(units))
 }
 
-// writtenNodes lists n and everything inside it in the order the file has them.
 func writtenNodes(n *yaml.Node) []*yaml.Node {
 	if n == nil {
 		return nil
@@ -1045,7 +997,6 @@ func writtenNodes(n *yaml.Node) []*yaml.Node {
 	return nodes
 }
 
-// startsLine reports whether only indentation comes before n on its line.
 func startsLine(lines []string, n *yaml.Node) bool {
 	if n.Line < 1 || n.Line > len(lines) {
 		return false
@@ -1056,8 +1007,6 @@ func startsLine(lines []string, n *yaml.Node) bool {
 	return len(line)-len(strings.TrimLeft(line, " \t")) == n.Column-1
 }
 
-// settingAtStart returns the known setting that text begins with, in any letter case and
-// with "_" for "-", when a blank, "=", ":" or nothing follows it, and whether ":" does.
 func settingAtStart(text string, known []string) (string, bool) {
 	colon := false
 	if i := strings.IndexFunc(text, func(r rune) bool { return r == '=' || r == ':' || looksBlank(r) }); i >= 0 {
@@ -1082,7 +1031,6 @@ func looksBlank(r rune) bool {
 		unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
-// settingsEntry is a name in the settings file and what was written for it.
 type settingsEntry struct {
 	key, value *yaml.Node
 }
@@ -1127,8 +1075,6 @@ func topLevelEntries(n *yaml.Node) []settingsEntry {
 	return entries
 }
 
-// closestSetting returns the known setting that name is most likely a
-// misspelling of, or an empty string if none is close enough.
 func closestSetting(name string, known []string) string {
 	// Names are lowercase with dashes, and capitals and underscores are an easy mistake
 	name = strings.ReplaceAll(strings.ToLower(name), "_", "-")
@@ -1157,7 +1103,6 @@ func allowedTypos(length int) int {
 	}
 }
 
-// editDistance returns the number of single character edits that turn a into b.
 func editDistance(a, b string) int {
 	prev := make([]int, len(b)+1)
 	for j := range prev {
@@ -1183,8 +1128,6 @@ func editDistance(a, b string) int {
 	return prev[len(b)]
 }
 
-// settingValue is what was found for a setting. The source says where the value
-// was read from, for error messages.
 type settingValue struct {
 	value, source string
 	found         bool
@@ -1228,8 +1171,6 @@ func lookupSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsF
 	return settingValue{}, nil
 }
 
-// fileSetting finds the value of a flag in the settings file, and returns the
-// same as lookupSetting.
 func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFile string) (settingValue, error) {
 	source := fmt.Sprintf("the settings file %q", settingsFile)
 
@@ -1281,8 +1222,6 @@ func fileSetting(v *viper.Viper, f *pflag.Flag, contents *yaml.Node, settingsFil
 	return settingValue{value, source, value != "" || slices.Contains(loginSettings, f.Name)}, nil
 }
 
-// applySetting sets a flag from a value read from the environment or the
-// settings file.
 func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	if f.Name == pathSetting && !isDirectory(value) {
 		if problem, refused := server.OtherRootProblem(value); refused {
@@ -1298,8 +1237,6 @@ func applySetting(flags *pflag.FlagSet, f *pflag.Flag, value string) error {
 	return nil
 }
 
-// acceptedType describes the values a flag can be set to, or returns an empty
-// string for text, which can be anything.
 func acceptedType(f *pflag.Flag) string {
 	switch f.Value.Type() {
 	case "bool":
