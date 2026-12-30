@@ -37,11 +37,11 @@ Redirections are answered before the login, so everybody who can reach the serve
 > [!WARNING]
 > The redirection system will ignore the value set on `--pathprefix` and will always redirect from the root of the server. This is intentional, to ensure that you can still serve content under a subpath, but you can still control the redirections from the root of the server.
 
-Since `http-server` supports masking a path prefix for the folder you're in (for example, if you need to serve a folder in `example.com/blog`, you can start `http-server` with `--pathprefix=/blog` and the contents of the folder will be displayed only when accessing `example.com/blog`), **the redirections system does not take into account the path prefix**.
+Since `http-server` supports masking a path prefix for the folder you're in (for example, if you need to serve a folder in `example.com/blog/`, you can start `http-server` with `--pathprefix=/blog/` and the contents of the folder will be displayed only when accessing `example.com/blog/`), **the redirections system does not take into account the path prefix**.
 
 In other words, redirections work from the serving root of the server, not from the path prefix. This is to ensure that while you can still serve content under a subpath, you can still control the redirections from the root of the server.
 
-By default, `http-server` when invoked with `--pathprefix=/blog` will still listen on the root of the server, but it will produce a redirection from `/` to `/blog` to ensure that the user is redirected to the correct path.
+By default, `http-server` when invoked with `--pathprefix=/blog/` will still listen on the root of the server, and it redirects `/` to `/blog/` (`302`) and `/blog` to `/blog/` (`301`) to ensure that the user is redirected to the correct path.
 
 ## Syntax
 
@@ -157,7 +157,7 @@ This will redirect `/tech:articles/123` to `/articles/tech/123`.
 
 ### What a captured value can change
 
-A captured value goes where its name is in the new location:
+Captured values are substituted once, so a value that looks like another parameter name (such as `:other`) is not expanded again. A captured value goes where its name is in the new location:
 
 * **In the querystring** it is sent encoded, so it can't add parameters. With the rule `/s/:q /find?q=:q&safe=1`, a request for `/s/a%26safe=0` goes to `/find?q=a%26safe%3D0&safe=1`.
 * **In the path**, `?`, `#` and `%` are sent encoded, and `/` is kept. A captured `..` still means one folder up, so it can lead to another path of the same site: with the rule `/go?to=:to /files/:to`, a request for `/go?to=../private` goes to `/private`.
@@ -192,8 +192,8 @@ Making a `HTTP GET` request will produce the redirection:
 $ curl -i http://localhost:1234/foo/bar/baz
 HTTP/1.1 302 Found
 Content-Type: text/html; charset=utf-8
-Etag: "427d467004d2337f70dac7618d9549b478dee0f3"
 Location: https://www.patrickdap.com/foo/bar/baz
+X-Content-Type-Options: nosniff
 Date: Sat, 28 Sep 2024 02:33:32 GMT
 Content-Length: 61
 

@@ -68,6 +68,7 @@ When a client requests a file, the server checks if the file's extension or full
 ## Limitations
 
 - **Rendered Markdown**: Markdown files that [render as a page](directory-listing.md#markdown-support) won't be affected by this flag, in a directory listing or opened by their own address. Those are the README and index files, or every Markdown file with `--render-all-markdown`. Any other Markdown file follows this flag, and with `--disable-markdown` all of them do.
+- **Custom CSS file**: The file configured with `--custom-css-file` is excluded from `--force-download-extensions` so browsers still load it as a stylesheet, while other files with the same extension still follow this flag.
 - **Case sensitivity**: All matches are case-insensitive for consistency across different operating systems.
 
 ## Examples

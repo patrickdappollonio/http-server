@@ -33,14 +33,14 @@ The JSON output includes the current path, parent path, and an array of files wi
       "name": "file.txt",
       "size": 1024,
       "is_directory": false,
-      "mod_time": "2023-04-15 10:30:45",
+      "mod_time": "2023-04-15T10:30:45Z",
       "path": "/example/file.txt"
     },
     {
       "name": "subfolder",
       "size": 0,
       "is_directory": true,
-      "mod_time": "2023-04-15 09:20:30",
+      "mod_time": "2023-04-15T09:20:30Z",
       "path": "/example/subfolder/"
     }
   ]
@@ -54,8 +54,8 @@ Parent directory: /
 
 Type  Name       Size  Modified
 ----  ----       ----  --------
-FILE  file.txt   1024  2023-04-15 10:30:45
-DIR   subfolder  0     2023-04-15 09:20:30
+FILE  file.txt   1024  2023-04-15T10:30:45Z
+DIR   subfolder  0     2023-04-15T09:20:30Z
 ```
 
 The plain-list output provides a minimal list of files and directories, with directories being at the top and having a trailing slash:
@@ -71,7 +71,7 @@ If an unsupported format is specified, the server will return a 400 Bad Request 
 
 ### Disabling directory listing
 
-If you want to disable the directory listing feature, you can use the `--disable-directory-listing` option (or one of the available options via environment variables or configuration file). This will prevent the directory listing page from showing up, and instead, the user will see a `404 Not Found` error.
+If you want to disable the directory listing feature, you can use the `--disable-directory-listing` option (or one of the available options via environment variables or configuration file). This prevents the directory listing page from showing up: directories without an index file return `404 Not Found`, or the `--custom-404` page (with `--custom-404-code`, if set).
 
 Disabling directory listing does not turn off the [Markdown rendering feature](#markdown-support): Markdown files opened by their own address still render as described there. To turn that off too, add `--disable-markdown`.
 
@@ -173,7 +173,7 @@ A problem found in Mermaid later applies to these pages until the bundled file i
 
 Another utility to draw attention to specific details is the "banner" feature. In short, it's a yellow stripe that appears right below the page header (the blue one) and allows you to provide a message that shows centered in the stripe. This is useful for providing a warning or a notice to end users.
 
-The message is configured with `--banner`, and it supports a very basic Markdown: only links, bold and italic are supported.
+The message is configured with `--banner` (up to 1,000 characters), and supports a small subset of inline Markdown: bold, italic, links, autolinks, and inline code.
 
 For example, the following command:
 
@@ -185,7 +185,7 @@ Will render the following banner:
 
 ![Markdown banner](../img/banner.png)
 
-Only a very limited subset of Markdown is supported including bold, italic and links. Paragraphs are removed. The `banner` feature is meant to be used for simple messages. If you need more complex messages, consider using the Markdown rendering feature instead.
+Line breaks in the banner text are replaced with spaces, so the message renders as a single paragraph. The `banner` feature is meant to be used for simple messages. If you need more complex messages, consider using the Markdown rendering feature instead.
 
 ### CORS support
 
