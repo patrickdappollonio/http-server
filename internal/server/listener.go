@@ -52,8 +52,7 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		ErrorLog:    log.New(logOutput, "", 0),
 	}
 
-	// Create a signal to wait for an error
-	done := make(chan error, 1)
+	done := make(chan error, 2)
 
 	// Closed once the stop request is logged, so the farewell comes after it
 	stopLogged := make(chan struct{})
@@ -63,19 +62,28 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 
 	stopping := make(chan struct{})
 
-	ended := make(chan struct{})
-	defer close(ended)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 
-	go func() {
-		for {
-			select {
-			case <-ended:
-				return
-			case <-reloads:
-				site.reload(load, stopping)
-			}
-		}
+	ended := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	defer func() {
+		close(ended)
+		stopSignals()
+		<-shutdownDone
 	}()
+
+	if reloads != nil {
+		go func() {
+			for {
+				select {
+				case <-ended:
+					return
+				case <-reloads:
+					site.reload(load, stopping)
+				}
+			}
+		}()
+	}
 
 	go func() {
 		fmt.Fprintln(logOutput, "Starting server...")
@@ -92,20 +100,27 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 	}()
 
 	go func() {
-		done <- waitForShutdown(srv, logOutput, stopping, stopLogged, farewellLogged)
+		defer close(shutdownDone)
+		done <- waitForShutdown(sigCtx, srv, logOutput, ended, stopping, stopLogged, farewellLogged)
 	}()
 
 	return <-done
 }
 
-func waitForShutdown(srv *http.Server, logOutput io.Writer, stopping, stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	<-ctx.Done()
+func waitForShutdown(ctx context.Context, srv *http.Server, logOutput io.Writer, ended <-chan struct{}, stopping, stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-ended:
+			return nil
+		default:
+		}
+	}
 	close(stopping)
 
-	nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 
 	// Logging can block when nothing reads the output, so it must not
@@ -123,6 +138,7 @@ func waitForShutdown(srv *http.Server, logOutput io.Writer, stopping, stopLogged
 	defer timer.Stop()
 	select {
 	case <-farewellLogged:
+	case <-ended:
 	case <-timer.C:
 	case <-nctx.Done():
 	}

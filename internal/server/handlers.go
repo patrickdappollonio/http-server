@@ -158,9 +158,12 @@ func isMissing(err error) bool {
 // isUnlisted returns true for errors of what listings leave out by design,
 // unlike a failure to look it up.
 func isUnlisted(err error) bool {
-	return slices.ContainsFunc([]error{fs.ErrNotExist, errImpossible, errOutside, errPrivate, errIrregular, errLoop}, func(target error) bool {
-		return errors.Is(err, target)
-	})
+	return errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, errImpossible) ||
+		errors.Is(err, errOutside) ||
+		errors.Is(err, errPrivate) ||
+		errors.Is(err, errIrregular) ||
+		errors.Is(err, errLoop)
 }
 
 func (s *Server) warnNotFound(r *http.Request, location string, err error) {
@@ -198,10 +201,8 @@ func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.Response
 		return
 	}
 
-	// Define the parent directory
 	parent := getParentURL(s.PathPrefix, r.URL.Path)
 
-	// Render the directory listing
 	content := map[string]any{
 		"DirectoryRootPath":      s.PathPrefix,
 		"PageTitle":              s.PageTitle,
@@ -236,7 +237,7 @@ func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseW
 		return
 	}
 
-	tw := trackingWriter{w: w}
+	tw := trackingResponseWriter{ResponseWriter: w}
 	if err := write(&tw); err != nil {
 		s.printRequestWarningf(r, "unable to render directory listing: %s", err)
 		if !tw.started {
@@ -266,16 +267,6 @@ func (s *Server) handleLargePageETag(pageSize int64, write func(io.Writer) error
 
 	w.WriteHeader(http.StatusNotModified)
 	return true
-}
-
-type trackingWriter struct {
-	w       io.Writer
-	started bool
-}
-
-func (t *trackingWriter) Write(p []byte) (int, error) {
-	t.started = true
-	return t.w.Write(p) //nolint:wrapcheck // a writer passes errors on as they are
 }
 
 type trackingResponseWriter struct {
@@ -394,10 +385,8 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		return
 	}
 
-	// Define the parent directory
 	parent := getParentURL(s.PathPrefix, r.URL.Path)
 
-	// Render the directory listing
 	content := map[string]any{
 		"DirectoryRootPath": s.PathPrefix,
 		"PageTitle":         s.PageTitle,

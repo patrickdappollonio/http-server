@@ -261,3 +261,48 @@ func TestListenAndReloadRoutesGzipNoticeAndErrorLogToLogOutput(t *testing.T) {
 		t.Errorf("default stdlib logger received http.Server ErrorLog output: %q", gotDefault)
 	}
 }
+
+func TestListenAndServeStopsShutdownWatcherOnBindError(t *testing.T) {
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Stop(guard) })
+
+	occupied, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	t.Cleanup(func() { occupied.Close() })
+	port := occupied.Addr().(*net.TCPAddr).Port
+
+	logOut := &panicOnceWriter{}
+	s := &Server{
+		Port:        port,
+		Path:        t.TempDir(),
+		PathPrefix:  "/",
+		ETagMaxSize: "5M",
+		LogOutput:   logOut,
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+
+	err = s.ListenAndServe()
+	if err == nil {
+		t.Fatalf("ListenAndServe() on occupied port %d returned nil, want error", port)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("syscall.Kill(SIGTERM) error = %v", err)
+	}
+	select {
+	case <-guard:
+	case <-time.After(time.Second):
+		t.Fatal("guard did not receive SIGTERM")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if got := logOut.String(); strings.Contains(got, "Requesting server to stop") {
+		t.Errorf("ListenAndServe() left shutdown watcher active after bind error; log = %q", got)
+	}
+}

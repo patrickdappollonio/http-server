@@ -56,7 +56,7 @@ func (m *MultiError) Error() string {
 type ValidationError struct {
 	Field string
 	Tag   string
-	Value interface{}
+	Value any
 	Param string
 }
 

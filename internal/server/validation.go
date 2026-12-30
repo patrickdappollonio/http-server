@@ -143,8 +143,7 @@ func (s *Server) validateStruct() error {
 		return nil
 	}
 
-	var valerrs validator.ValidationErrors
-	if errors.As(err, &valerrs) {
+	if valerrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
 		var merrs MultiError
 		for _, e := range valerrs {
 			merrs.Append(FieldToValidationError(e))
@@ -331,7 +330,7 @@ func fileInPath(basepath, file string) (string, bool) {
 	return rel, rel != "." && filepath.IsLocal(rel)
 }
 
-func (s *Server) printWarningf(format string, args ...interface{}) {
+func (s *Server) printWarningf(format string, args ...any) {
 	if s.LogOutput != nil {
 		fmt.Fprintln(s.LogOutput, warnPrefix+middlewares.EscapeLogText(fmt.Sprintf(format, args...)))
 	}
