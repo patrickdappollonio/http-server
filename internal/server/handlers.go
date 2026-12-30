@@ -88,15 +88,25 @@ func (s *Server) showOrRender(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	ext := strings.ToLower(filepath.Ext(currentPath))
-	isMarkdown := ext == ".md" || ext == ".markdown"
-	isIndex := slices.Contains(allowedIndexFiles, filepath.Base(currentPath))
-	if !s.DisableMarkdown && isMarkdown && (s.FullMarkdownRender || isIndex) {
+	if s.shouldRenderMarkdown(currentPath) {
 		s.serveMarkdown(f, currentPath, w, r)
 		return
 	}
 
 	s.serveFile(f, currentPath, w, r)
+}
+
+func (s *Server) shouldRenderMarkdown(location string) bool {
+	if s.DisableMarkdown {
+		return false
+	}
+
+	ext := strings.ToLower(filepath.Ext(location))
+	if ext != ".md" && ext != ".markdown" {
+		return false
+	}
+
+	return s.FullMarkdownRender || slices.Contains(allowedIndexFiles, filepath.Base(location))
 }
 
 // serveNotFound answers with the custom "not found" page loaded at startup or reload, if any.
@@ -181,17 +191,10 @@ func (s *Server) serveReadError(err error, location string, w http.ResponseWrite
 func (s *Server) serveMarkdown(f *os.File, requestedPath string, w http.ResponseWriter, r *http.Request) {
 	page, release, err := s.renderMarkdownFile(f, requestedPath)
 	defer release()
-	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
-		w.Header().Set("Cache-Control", "no-store") // a later visit can get the page
-	}
-	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
-		s.printRequestWarningf(r, "sent the text of a markdown file instead of a page: %s", err)
-		s.serveMarkdownText(f, requestedPath, w, r)
-		return
-	}
 	if err != nil {
-		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
+		if s.handleMarkdownError(err, "sent the text of a markdown file instead of a page: %s", w, r) {
+			s.serveMarkdownText(f, requestedPath, w, r)
+		}
 		return
 	}
 
@@ -229,21 +232,8 @@ func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseW
 		return s.templates.ExecuteTemplate(w, "app.tmpl", content) //nolint:wrapcheck // logged as it is
 	}
 
-	if len(page) > ordinaryPage {
-		// The Etag middleware would hold a copy of the page for every visitor
-		w.Header()["Etag"] = nil
-
-		if s.hasETag(0, int64(len(page))) {
-			sum := &sizedHash{Hash: sha1.New()}
-			if err := write(sum); err == nil && s.hasETag(0, sum.size) {
-				etag := middlewares.FormatEtag(sum.Sum(nil))
-				w.Header().Set("ETag", etag)
-				if middlewares.MatchesEtag(r.Header.Get("If-None-Match"), etag) {
-					w.WriteHeader(http.StatusNotModified)
-					return
-				}
-			}
-		}
+	if len(page) > ordinaryPage && s.handleLargePageETag(int64(len(page)), write, w, r) {
+		return
 	}
 
 	tw := trackingWriter{w: w}
@@ -253,6 +243,29 @@ func (s *Server) servePage(content map[string]any, page []byte, w http.ResponseW
 			httpErrorf(http.StatusInternalServerError, w, "unable to render directory listing -- see application logs for more information")
 		}
 	}
+}
+
+func (s *Server) handleLargePageETag(pageSize int64, write func(io.Writer) error, w http.ResponseWriter, r *http.Request) bool {
+	// The Etag middleware would hold a copy of the page for every visitor
+	w.Header()["Etag"] = nil
+
+	if !s.hasETag(0, pageSize) {
+		return false
+	}
+
+	sum := &sizedHash{Hash: sha1.New()}
+	if err := write(sum); err != nil || !s.hasETag(0, sum.size) {
+		return false
+	}
+
+	etag := middlewares.FormatEtag(sum.Sum(nil))
+	w.Header().Set("ETag", etag)
+	if !middlewares.MatchesEtag(r.Header.Get("If-None-Match"), etag) {
+		return false
+	}
+
+	w.WriteHeader(http.StatusNotModified)
+	return true
 }
 
 type trackingWriter struct {
@@ -290,6 +303,22 @@ type sizedHash struct {
 func (h *sizedHash) Write(p []byte) (int, error) {
 	h.size += int64(len(p))
 	return h.Hash.Write(p) //nolint:wrapcheck // a hash returns no error
+}
+
+// handleMarkdownError responds to a markdown render error, returning true when
+// the caller should fall back instead of aborting with the 500 already written.
+func (s *Server) handleMarkdownError(err error, fallbackWarning string, w http.ResponseWriter, r *http.Request) bool {
+	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
+		w.Header().Set("Cache-Control", "no-store") // a later visit can get the page
+	}
+	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
+		s.printRequestWarningf(r, fallbackWarning, err)
+		return true
+	}
+
+	s.printRequestWarningf(r, "unable to generate markdown: %s", err)
+	httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
+	return false
 }
 
 func (s *Server) serveMarkdownText(f *os.File, location string, w http.ResponseWriter, r *http.Request) {
@@ -341,123 +370,27 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 		return
 	}
 
-	// Open the directory path and read all files
-	dir, err := s.openPublicFolder(name)
-	if err != nil {
-		if isMissing(err) {
-			s.warnNotFound(r, requestedPath, err)
-			s.serveNotFound(w, r)
-			return
-		}
-
-		// Otherwise handle it generically speaking
-		s.printRequestWarningf(r, "unable to open directory %q: %s", requestedPath, err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to open directory -- see application logs for more information")
+	list, ok := s.readPublicDir(name, requestedPath, w, r)
+	if !ok {
 		return
 	}
 
-	defer dir.Close()
-
-	list, err := fs.ReadDir(dir.FS(), ".")
-	// Handle error on readdir call
+	files, failedFile, err := s.listPublicFiles(name, requestedPath, list, r)
 	if err != nil {
-		s.printRequestWarningf(r, "unable to read directory %q: %s", requestedPath, err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to read directory -- see application logs for more information")
+		s.printRequestWarningf(r, "unable to stat file %q: %s", failedFile, err)
+		httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", failedFile)
 		return
 	}
 
-	// Render the directory listing
-	sort.Sort(isort.FoldersFirst(list))
-
-	privateFiles := s.privateFiles()
-
-	// Generate a list of FileInfo objects
-	files := make([]os.FileInfo, 0, len(list))
-	var (
-		failures     int
-		firstFailed  string
-		firstFailure error
-	)
-	for _, f := range list {
-		fi, err := f.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			s.printRequestWarningf(r, "unable to stat file %q: %s", f.Name(), err)
-			httpErrorf(http.StatusInternalServerError, w, "unable to stat file %q -- see application logs for more information", f.Name())
-			return
-		}
-
-		// Check if file starts with config prefix
-		if s.isFiltered(fi.Name()) || isAnyOf(fi, privateFiles) {
-			continue
-		}
-
-		// Symlinks and irregular entries are listed only if visitors can open them.
-		if !fi.Mode().IsRegular() && !fi.IsDir() {
-			if _, err := s.statPublicWith(filepath.Join(name, fi.Name()), privateFiles); err != nil {
-				if !isUnlisted(err) {
-					if failures == 0 {
-						firstFailed, firstFailure = fi.Name(), err
-					}
-					failures++
-				}
-				continue
-			}
-		}
-
-		files = append(files, fi)
-	}
-
-	// One warning for all of them: hiding the tokens of the request takes time
-	if failures > 0 {
-		s.printRequestWarningf(r, "left %q out of the listing: %s; %d more could not be looked up", filepath.Join(requestedPath, firstFailed), firstFailure, failures-1)
-	}
-
-	// Handle different output formats
 	if outputFormat := r.URL.Query().Get("output"); outputFormat != "" {
-		// Get parent directory URL
-		parent := getParentURL(s.PathPrefix, r.URL.Path)
-
-		// Create renderer configuration
-		config := renderer.Config{
-			CurrentPath: r.URL.Path,
-			ParentPath:  parent,
-			Logger:      s.LogOutput,
-		}
-
-		tw := &trackingResponseWriter{ResponseWriter: w}
-		if err := renderer.Render(outputFormat, config, tw, files); err != nil {
-			if errors.Is(err, renderer.UnsupportedFormatError{}) {
-				s.printRequestWarningf(r, "unsupported output format: %s", err)
-				httpErrorf(http.StatusBadRequest, w, "unsupported output format: %q (supported formats: %s)",
-					outputFormat, renderer.GetSupportedFormatsString())
-				return
-			}
-
-			s.printRequestWarningf(r, "error rendering directory listing: %s", err)
-			if !tw.started {
-				httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
-			}
-			return
-		}
+		s.serveFormattedListing(outputFormat, files, w, r)
 		return
 	}
 
 	// Find if among the files there's a markdown readme
 	page, release, err := s.findAndGenerateMarkdown(name, requestedPath, files)
 	defer release()
-	if errors.Is(err, errServerBusy) || errors.Is(err, mdrendering.ErrOverTime) {
-		w.Header().Set("Cache-Control", "no-store")
-	}
-	if errors.Is(err, mdrendering.ErrOverLimit) || errors.Is(err, errServerBusy) {
-		s.printRequestWarningf(r, "left a markdown file out of a directory listing: %s", err)
-		err = nil
-	}
-	if err != nil {
-		s.printRequestWarningf(r, "unable to generate markdown: %s", err)
-		httpErrorf(http.StatusInternalServerError, w, "unable to generate markdown for current directory -- see application logs for more information")
+	if err != nil && !s.handleMarkdownError(err, "left a markdown file out of a directory listing: %s", w, r) {
 		return
 	}
 
@@ -483,35 +416,153 @@ func (s *Server) walk(name, requestedPath string, w http.ResponseWriter, r *http
 	s.servePage(content, page, w, r)
 }
 
+func (s *Server) readPublicDir(name, requestedPath string, w http.ResponseWriter, r *http.Request) ([]fs.DirEntry, bool) {
+	dir, err := s.openPublicFolder(name)
+	if err != nil {
+		if isMissing(err) {
+			s.warnNotFound(r, requestedPath, err)
+			s.serveNotFound(w, r)
+			return nil, false
+		}
+
+		s.printRequestWarningf(r, "unable to open directory %q: %s", requestedPath, err)
+		httpErrorf(http.StatusInternalServerError, w, "unable to open directory -- see application logs for more information")
+		return nil, false
+	}
+	defer dir.Close()
+
+	list, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		s.printRequestWarningf(r, "unable to read directory %q: %s", requestedPath, err)
+		httpErrorf(http.StatusInternalServerError, w, "unable to read directory -- see application logs for more information")
+		return nil, false
+	}
+
+	return list, true
+}
+
+func (s *Server) listPublicFiles(name, requestedPath string, list []fs.DirEntry, r *http.Request) ([]os.FileInfo, string, error) {
+	sort.Sort(isort.FoldersFirst(list))
+
+	privateFiles := s.privateFiles()
+	files := make([]os.FileInfo, 0, len(list))
+	var (
+		failures     int
+		firstFailed  string
+		firstFailure error
+	)
+	for _, f := range list {
+		fi, err := f.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, f.Name(), err //nolint:wrapcheck // logged with the filename by the caller
+		}
+
+		listable, lookupErr := s.isListableEntry(name, fi, privateFiles)
+		if lookupErr != nil {
+			if failures == 0 {
+				firstFailed, firstFailure = fi.Name(), lookupErr
+			}
+			failures++
+			continue
+		}
+		if listable {
+			files = append(files, fi)
+		}
+	}
+
+	// One warning for all of them: hiding the tokens of the request takes time
+	if failures > 0 {
+		s.printRequestWarningf(r, "left %q out of the listing: %s; %d more could not be looked up", filepath.Join(requestedPath, firstFailed), firstFailure, failures-1)
+	}
+
+	return files, "", nil
+}
+
+func (s *Server) isListableEntry(name string, fi os.FileInfo, privateFiles []os.FileInfo) (bool, error) {
+	if s.isFiltered(fi.Name()) || isAnyOf(fi, privateFiles) {
+		return false, nil
+	}
+
+	if fi.Mode().IsRegular() || fi.IsDir() {
+		return true, nil
+	}
+
+	// Symlinks and irregular entries are listed only if visitors can open them.
+	if _, err := s.statPublicWith(filepath.Join(name, fi.Name()), privateFiles); err != nil {
+		if isUnlisted(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return true, nil
+}
+
+func (s *Server) serveFormattedListing(outputFormat string, files []os.FileInfo, w http.ResponseWriter, r *http.Request) {
+	config := renderer.Config{
+		CurrentPath: r.URL.Path,
+		ParentPath:  getParentURL(s.PathPrefix, r.URL.Path),
+		Logger:      s.LogOutput,
+	}
+
+	tw := &trackingResponseWriter{ResponseWriter: w}
+	err := renderer.Render(outputFormat, config, tw, files)
+	if err == nil {
+		return
+	}
+	if errors.Is(err, renderer.UnsupportedFormatError{}) {
+		s.printRequestWarningf(r, "unsupported output format: %s", err)
+		httpErrorf(http.StatusBadRequest, w, "unsupported output format: %q (supported formats: %s)",
+			outputFormat, renderer.GetSupportedFormatsString())
+		return
+	}
+
+	s.printRequestWarningf(r, "error rendering directory listing: %s", err)
+	if !tw.started {
+		httpErrorf(http.StatusInternalServerError, w, "error rendering directory listing -- see application logs for more information")
+	}
+}
+
 func detectContentType(location string, sample []byte) string {
 	contentType := ctype.GetContentTypeForFilename(filepath.Base(location))
+	if len(sample) == 0 {
+		return contentType
+	}
 	if len(sample) > sniffSize {
 		sample = sample[:sniffSize]
 	}
 
-	if contentType == "" && len(sample) > 0 {
+	if contentType == "" {
 		if local := http.DetectContentType(sample); local != "application/octet-stream" {
 			contentType = local
 		}
 	}
 
-	charset := ""
-	if len(sample) > 0 && ctype.IsText(contentType) && !strings.Contains(contentType, "charset=") {
-		if utf8.Valid(sample) {
-			charset = "utf-8"
-		} else {
-			res, err := chardet.NewTextDetector().DetectBest(sample)
-			if err == nil && res.Confidence > 50 && res.Charset != "" {
-				charset = res.Charset
-			}
-		}
+	if !ctype.IsText(contentType) || strings.Contains(contentType, "charset=") {
+		return contentType
 	}
 
-	if charset != "" {
-		contentType += "; charset=" + charset
+	if charset := detectCharset(sample); charset != "" {
+		return contentType + "; charset=" + charset
 	}
 
 	return contentType
+}
+
+func detectCharset(sample []byte) string {
+	if utf8.Valid(sample) {
+		return "utf-8"
+	}
+
+	res, err := chardet.NewTextDetector().DetectBest(sample)
+	if err == nil && res.Confidence > 50 && res.Charset != "" {
+		return res.Charset
+	}
+
+	return ""
 }
 
 // serveFile derives Content-Type and download filename from location, the requested path.
@@ -523,33 +574,42 @@ func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r
 	}
 
 	tagged := s.hasETag(0, fi.Size())
-	data := make([]byte, sniffSize)
-
 	// Several ranges are read by a goroutine that can outlive this call, so
 	// those never come from a shared buffer.
-	inMemory := tagged && fi.Size() <= smallFile && !strings.Contains(r.Header.Get("Range"), ",")
-	if inMemory {
-		buf := fileBuffers.Get().(*[smallFile]byte)
-		defer fileBuffers.Put(buf)
-		data = buf[:fi.Size()]
+	if tagged && fi.Size() <= smallFile && !strings.Contains(r.Header.Get("Range"), ",") {
+		s.serveSmallFile(f, fi, location, w, r)
+		return
 	}
 
+	s.serveStreamedFile(f, fi, tagged, location, w, r)
+}
+
+func (s *Server) serveSmallFile(f *os.File, fi os.FileInfo, location string, w http.ResponseWriter, r *http.Request) {
+	buf := fileBuffers.Get().(*[smallFile]byte)
+	defer fileBuffers.Put(buf)
+
+	data := buf[:fi.Size()]
 	n, err := io.ReadFull(f, data)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		s.serveReadError(err, location, w, r)
 		return
 	}
 
-	var (
-		sent                  = &watchedContent{ReadSeeker: f, size: fi.Size()}
-		content io.ReadSeeker = sent
-		etag    string
-	)
-	if inMemory {
-		content = bytes.NewReader(data[:n])
-		etag = middlewares.EtagOf(data[:n])
-		n = min(n, sniffSize)
-	} else if tagged {
+	body := data[:n]
+	s.writeFileContent(location, fi.ModTime(), body[:min(n, sniffSize)], middlewares.EtagOf(body), bytes.NewReader(body), w, r)
+}
+
+func (s *Server) serveStreamedFile(f *os.File, fi os.FileInfo, tagged bool, location string, w http.ResponseWriter, r *http.Request) {
+	var sniff [sniffSize]byte
+	n, err := io.ReadFull(f, sniff[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		s.serveReadError(err, location, w, r)
+		return
+	}
+
+	sent := &watchedContent{ReadSeeker: f, size: fi.Size()}
+	var etag string
+	if tagged {
 		var fpErr error
 		sent.ReadSeeker, etag, fpErr = fingerprint(f, fi)
 		if fpErr != nil {
@@ -565,17 +625,19 @@ func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r
 		}
 	}()
 
-	if contentType := detectContentType(location, data[:n]); contentType != "" {
+	s.writeFileContent(location, fi.ModTime(), sniff[:n], etag, sent, w, r)
+}
+
+func (s *Server) writeFileContent(location string, modTime time.Time, sample []byte, etag string, content io.ReadSeeker, w http.ResponseWriter, r *http.Request) {
+	if contentType := detectContentType(location, sample); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
 	}
 
-	// Check if we should force download this file based on its extension
 	if fileutil.ShouldForceDownload(location, s.ForceDownloadExtensions, s.SkipForceDownloadFiles) {
 		filename := filepath.Base(location)
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	}
 
-	// Reset file position to beginning after reading first bytes for content detection
 	if _, err := content.Seek(0, io.SeekStart); err != nil {
 		s.serveReadError(err, location, w, r)
 		return
@@ -585,7 +647,7 @@ func (s *Server) serveFile(f *os.File, location string, w http.ResponseWriter, r
 		w.Header().Set("ETag", etag)
 	}
 
-	http.ServeContent(w, r, filepath.Base(location), fi.ModTime(), content)
+	http.ServeContent(w, r, filepath.Base(location), modTime, content)
 }
 
 const (

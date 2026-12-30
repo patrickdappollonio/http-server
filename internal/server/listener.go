@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -75,51 +77,55 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		}
 	}()
 
-	// Start the server asynchronously
 	go func() {
 		fmt.Fprintln(logOutput, "Starting server...")
-		if err := srv.ListenAndServe(); err != nil {
-			if err != http.ErrServerClosed {
-				done <- fmt.Errorf("unable to start server: %w", err)
-			} else {
-				<-stopLogged
-				fmt.Fprintln(logOutput, "Server closed. Bye!")
-				close(farewellLogged)
-			}
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			<-stopLogged
+			fmt.Fprintln(logOutput, "Server closed. Bye!")
+			close(farewellLogged)
+			return
+		}
+		if err != nil {
+			done <- fmt.Errorf("unable to start server: %w", err)
 		}
 	}()
 
-	// Wait for a closing signal
 	go func() {
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-		defer cancel()
-
-		<-ctx.Done()
-		close(stopping)
-
-		nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-
-		// Logging can block when nothing reads the output, so it must not
-		// hold back closing the listener or the shutdown deadline.
-		go func() {
-			fmt.Fprintln(logOutput, "Requesting server to stop. Please wait...")
-			close(stopLogged)
-		}()
-
-		err := srv.Shutdown(nctx)
-		if err == nil {
-			timer := time.NewTimer(farewellTimeout)
-			defer timer.Stop()
-			select {
-			case <-farewellLogged:
-			case <-timer.C:
-			case <-nctx.Done():
-			}
-		}
-
-		done <- err
+		done <- waitForShutdown(srv, logOutput, stopping, stopLogged, farewellLogged)
 	}()
 
 	return <-done
+}
+
+func waitForShutdown(srv *http.Server, logOutput io.Writer, stopping, stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	<-ctx.Done()
+	close(stopping)
+
+	nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	// Logging can block when nothing reads the output, so it must not
+	// hold back closing the listener or the shutdown deadline.
+	go func() {
+		fmt.Fprintln(logOutput, "Requesting server to stop. Please wait...")
+		close(stopLogged)
+	}()
+
+	if err := srv.Shutdown(nctx); err != nil {
+		return err //nolint:wrapcheck // returned as-is by ListenAndReload
+	}
+
+	timer := time.NewTimer(farewellTimeout)
+	defer timer.Stop()
+	select {
+	case <-farewellLogged:
+	case <-timer.C:
+	case <-nctx.Done():
+	}
+
+	return nil
 }

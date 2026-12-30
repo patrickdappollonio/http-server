@@ -84,16 +84,40 @@ var drawnPages = struct {
 	nextID    uint64
 }{byVersion: map[markdownVersion]*markdownPage{}}
 
-// drop forgets the page unless a request uses it. Callers hold the lock.
-func (p *markdownPage) drop(version markdownVersion) {
-	if p.users == 0 && drawnPages.byVersion[version] == p {
-		if p.timer != nil {
-			p.timer.Stop()
-			p.timer = nil
-		}
-		drawnPages.size -= p.size
+// evict removes p from the cache if it is still the entry for version. Callers hold the lock.
+func (p *markdownPage) evict(version markdownVersion) {
+	if drawnPages.byVersion[version] == p {
 		delete(drawnPages.byVersion, version)
 	}
+}
+
+// drop forgets the page unless a request uses it. Callers hold the lock.
+func (p *markdownPage) drop(version markdownVersion) {
+	if p.users != 0 || drawnPages.byVersion[version] != p {
+		return
+	}
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	drawnPages.size -= p.size
+	delete(drawnPages.byVersion, version)
+}
+
+func (p *markdownPage) render(version markdownVersion, source []byte) ([]byte, error) {
+	completed := false
+	defer func() {
+		if !completed {
+			drawnPages.Lock()
+			p.evict(version)
+			drawnPages.Unlock()
+		}
+	}()
+
+	content, err := version.drawInTurn(source)
+	err = p.keep(version, int64(len(content)), err)
+	completed = true
+	return content, err
 }
 
 // markdownPageOf returns source as a page and a non-nil release function.
@@ -107,20 +131,7 @@ func markdownPageOf(source []byte, settings markdownSettings) ([]byte, func(), e
 		drawnPages.nextID++
 		page = &markdownPage{id: drawnPages.nextID}
 		page.draw = sync.OnceValues(func() ([]byte, error) {
-			completed := false
-			defer func() {
-				if !completed {
-					drawnPages.Lock()
-					if drawnPages.byVersion[version] == page {
-						delete(drawnPages.byVersion, version)
-					}
-					drawnPages.Unlock()
-				}
-			}()
-			content, err := settings.drawInTurn(source)
-			err = page.keep(version, int64(len(content)), err)
-			completed = true
-			return content, err
+			return page.render(version, source)
 		})
 		drawnPages.byVersion[version] = page
 	}
@@ -155,22 +166,18 @@ func (p *markdownPage) keep(version markdownVersion, size int64, err error) erro
 	defer drawnPages.Unlock()
 
 	if errors.Is(err, errServerBusy) {
-		if drawnPages.byVersion[version] == p {
-			delete(drawnPages.byVersion, version)
-		}
+		p.evict(version)
 		return err
 	}
 
 	full := func() bool { return (drawnPages.size+size)/maxHeldInFiles > version.maxBytes }
 	if full() {
-		for version, page := range drawnPages.byVersion {
-			page.drop(version)
+		for v, entry := range drawnPages.byVersion {
+			entry.drop(v)
 		}
 	}
 	if size > ordinaryPage && full() {
-		if drawnPages.byVersion[version] == p {
-			delete(drawnPages.byVersion, version)
-		}
+		p.evict(version)
 		return errServerBusy
 	}
 
