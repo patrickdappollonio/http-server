@@ -4,6 +4,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -115,10 +118,16 @@ func TestEtag_WriteHeader(t *testing.T) {
 	const body = "hello world"
 	const wantBodyETag = `"2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"`
 
+	type interimResponse struct {
+		status int
+		links  []string
+	}
+
 	tests := []struct {
 		name        string
 		ifNoneMatch string
 		handle      func(http.ResponseWriter)
+		wantInterim []interimResponse
 		wantStatus  int
 		wantETag    string
 		wantBody    string
@@ -131,6 +140,9 @@ func TestEtag_WriteHeader(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = io.WriteString(w, body)
 			},
+			wantInterim: []interimResponse{
+				{status: http.StatusEarlyHints, links: []string{"</style.css>; rel=preload; as=style"}},
+			},
 			wantStatus: http.StatusCreated,
 			wantETag:   wantBodyETag,
 			wantBody:   body,
@@ -141,6 +153,9 @@ func TestEtag_WriteHeader(t *testing.T) {
 				w.Header().Add("Link", "</style.css>; rel=preload; as=style")
 				w.WriteHeader(http.StatusEarlyHints)
 				_, _ = io.WriteString(w, body)
+			},
+			wantInterim: []interimResponse{
+				{status: http.StatusEarlyHints, links: []string{"</style.css>; rel=preload; as=style"}},
 			},
 			wantStatus: http.StatusOK,
 			wantETag:   wantBodyETag,
@@ -154,6 +169,9 @@ func TestEtag_WriteHeader(t *testing.T) {
 				w.WriteHeader(http.StatusCreated)
 				_, _ = io.WriteString(w, body)
 			},
+			wantInterim: []interimResponse{
+				{status: http.StatusEarlyHints},
+			},
 			wantStatus: http.StatusNotModified,
 			wantETag:   wantBodyETag,
 			wantBody:   "",
@@ -164,6 +182,9 @@ func TestEtag_WriteHeader(t *testing.T) {
 				w.WriteHeader(http.StatusEarlyHints)
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = io.WriteString(w, "not found")
+			},
+			wantInterim: []interimResponse{
+				{status: http.StatusEarlyHints},
 			},
 			wantStatus: http.StatusNotFound,
 			wantETag:   "",
@@ -191,7 +212,18 @@ func TestEtag_WriteHeader(t *testing.T) {
 			})))
 			t.Cleanup(srv.Close)
 
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/", nil)
+			var gotInterim []interimResponse
+			trace := &httptrace.ClientTrace{
+				Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+					gotInterim = append(gotInterim, interimResponse{
+						status: code,
+						links:  slices.Clone(header.Values("Link")),
+					})
+					return nil
+				},
+			}
+
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, srv.URL+"/", nil)
 			if err != nil {
 				t.Fatalf("http.NewRequestWithContext: %v", err)
 			}
@@ -209,6 +241,11 @@ func TestEtag_WriteHeader(t *testing.T) {
 				t.Fatalf("read response body: %v", err)
 			}
 
+			if !slices.EqualFunc(gotInterim, tt.wantInterim, func(got, want interimResponse) bool {
+				return got.status == want.status && slices.Equal(got.links, want.links)
+			}) {
+				t.Errorf("GET / interim responses = %+v, want %+v", gotInterim, tt.wantInterim)
+			}
 			if resp.StatusCode != tt.wantStatus {
 				t.Errorf("GET / status = %d, want %d", resp.StatusCode, tt.wantStatus)
 			}
