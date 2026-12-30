@@ -2119,8 +2119,20 @@ func TestListingSymlinksSkipsPrivateAndOutsideTargets(t *testing.T) {
 	wantBody(t, addr, "/links/?output=plain-list", "public-one.txt\npublic-two.txt\n")
 }
 
+func (p *procPins) clear() {
+	p.slots.Range(func(_, raw any) bool {
+		slot := raw.(*procSlot)
+		slot.mu.Lock()
+		old := slot.current
+		slot.current = nil
+		slot.mu.Unlock()
+		old.release()
+		return true
+	})
+}
+
 func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
-	t.Cleanup(keptLinks.Clear)
+	t.Cleanup(keptLinks.clear)
 
 	newTestPinnedLink := func(t *testing.T, through string) *pinnedLink {
 		t.Helper()
@@ -2137,7 +2149,7 @@ func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
 	t.Run("evalSettingWith with borrowed pins does not read or overwrite keptLinks", func(t *testing.T) {
 		target := t.TempDir()
 		keptPin := newTestPinnedLink(t, "/kept")
-		t.Cleanup(keptLinks.Clear)
+		t.Cleanup(keptLinks.clear)
 		keptLinks.slot(target).replace(nil, map[string]*pinnedLink{target: keptPin})
 
 		_, _, _, release, err := evalSettingWith(nil, target, nil, pinOptions{
@@ -2164,7 +2176,7 @@ func TestPinLookupBorrowedDisablesPersistAndKeptLinks(t *testing.T) {
 		key := filepath.Join(t.TempDir(), "setting")
 		borrowedPin := newTestPinnedLink(t, "/borrowed")
 		ownedPin := newTestPinnedLink(t, "/owned")
-		t.Cleanup(keptLinks.Clear)
+		t.Cleanup(keptLinks.clear)
 
 		lookup := &pinLookup{
 			key:      key,

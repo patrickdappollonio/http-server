@@ -45,7 +45,8 @@ func (s *Server) serveAssets(prefix string) func(http.ResponseWriter, *http.Requ
 func (s *Server) assetETags() map[string]func() string {
 	etags := make(map[string]func() string)
 
-	fs.WalkDir(assets, ".", func(name string, entry fs.DirEntry, err error) error {
+	// Embedded assets are compiled in, so walking and reading them cannot fail.
+	_ = fs.WalkDir(assets, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}

@@ -128,7 +128,7 @@ func openBoundaryDir(boundary, served string, replacedOnNotDir bool) (*os.File, 
 
 func walkBoundaryDir(boundary string, segments []string, replacedOnNotDir bool) (*os.File, error) {
 	// boundary is a /proc mount-namespace link, so O_NOFOLLOW applies only to walked segments.
-	dirFD, err := openPath(boundary, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC)
+	dirFD, err := openat(unix.AT_FDCWD, boundary, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if replacedOnNotDir && errors.Is(err, syscall.ENOTDIR) {
 			return nil, errReplaced
@@ -138,9 +138,6 @@ func walkBoundaryDir(boundary string, segments []string, replacedOnNotDir bool) 
 	dir := os.NewFile(uintptr(dirFD), boundary)
 
 	for i, segment := range segments {
-		if segment == "" || segment == "." {
-			continue
-		}
 		path := filepath.Join(segments[:i+1]...)
 		nextFD, err := openat(int(dir.Fd()), segment, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 		if err != nil {
@@ -168,15 +165,6 @@ func walkBoundaryDir(boundary string, segments []string, replacedOnNotDir bool) 
 		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
 	}
 	return dir, nil
-}
-
-func openPath(name string, flags int) (int, error) {
-	for {
-		fd, err := syscall.Open(name, flags, 0)
-		if !errors.Is(err, syscall.EINTR) {
-			return fd, err //nolint:wrapcheck // callers wrap in fs.PathError
-		}
-	}
 }
 
 func openat(dirFD int, name string, flags int, mode uint32) (int, error) {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -52,8 +53,7 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		ErrorLog:    log.New(logOutput, "", 0),
 	}
 
-	// Create a signal to wait for an error
-	done := make(chan error, 1)
+	done := make(chan error, 2)
 
 	// Closed once the stop request is logged, so the farewell comes after it
 	stopLogged := make(chan struct{})
@@ -62,20 +62,39 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 	farewellLogged := make(chan struct{})
 
 	stopping := make(chan struct{})
+	closeStopping := sync.OnceFunc(func() { close(stopping) })
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 
 	ended := make(chan struct{})
-	defer close(ended)
-
-	go func() {
-		for {
-			select {
-			case <-ended:
-				return
-			case <-reloads:
-				site.reload(load, stopping)
-			}
-		}
+	var wg sync.WaitGroup
+	defer func() {
+		closeStopping()
+		close(ended)
+		stopSignals()
+		wg.Wait()
 	}()
+
+	if reloads != nil {
+		wg.Go(func() {
+			for {
+				select {
+				case <-ended:
+					return
+				default:
+				}
+				select {
+				case <-ended:
+					return
+				case _, ok := <-reloads:
+					if !ok {
+						return
+					}
+					site.reload(load, stopping)
+				}
+			}
+		})
+	}
 
 	go func() {
 		fmt.Fprintln(logOutput, "Starting server...")
@@ -91,21 +110,27 @@ func (s *Server) ListenAndReload(reloads <-chan os.Signal, load func(next *Serve
 		}
 	}()
 
-	go func() {
-		done <- waitForShutdown(srv, logOutput, stopping, stopLogged, farewellLogged)
-	}()
+	wg.Go(func() {
+		done <- waitForShutdown(sigCtx, srv, logOutput, ended, closeStopping, stopLogged, farewellLogged)
+	})
 
 	return <-done
 }
 
-func waitForShutdown(srv *http.Server, logOutput io.Writer, stopping, stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
+func waitForShutdown(ctx context.Context, srv *http.Server, logOutput io.Writer, ended <-chan struct{}, closeStopping func(), stopLogged chan<- struct{}, farewellLogged <-chan struct{}) error {
+	select {
+	case <-ended:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-ended:
+			return nil
+		default:
+		}
+	}
+	closeStopping()
 
-	<-ctx.Done()
-	close(stopping)
-
-	nctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
 
 	// Logging can block when nothing reads the output, so it must not
@@ -123,6 +148,7 @@ func waitForShutdown(srv *http.Server, logOutput io.Writer, stopping, stopLogged
 	defer timer.Stop()
 	select {
 	case <-farewellLogged:
+	case <-ended:
 	case <-timer.C:
 	case <-nctx.Done():
 	}

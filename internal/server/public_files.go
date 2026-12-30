@@ -140,7 +140,12 @@ func classifyPublicResolveError(root, name string, links linkTargets, err error)
 }
 
 func (s *Server) hasFiltered(location string) bool {
-	return slices.ContainsFunc(strings.Split(location, string(filepath.Separator)), s.isFiltered)
+	for segment := range strings.SplitSeq(location, string(filepath.Separator)) {
+		if s.isFiltered(segment) {
+			return true
+		}
+	}
+	return false
 }
 
 // usePublic resolves name inside the served folder and calls fn on its parent
@@ -287,8 +292,8 @@ func openFolder(parent *os.Root, name string) (*os.Root, error) {
 }
 
 func openFolderViaProc(parent *os.Root, name string, origErr error) (*os.Root, error) {
-	// That can be about where a link led that is gone again. Opened only to
-	// refer to it, name needs no permission, and is not followed as a link.
+	// Permission errors can come from a link target that is already gone;
+	// opening only as a path reference needs no permission and follows no link.
 	held, err := parent.OpenFile(name, oPath, 0)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // the error already names the path
@@ -322,9 +327,9 @@ func leavesRoot(root *os.Root, err error) bool {
 		if root == nil {
 			return false
 		}
-		var refusal *fs.PathError
 		_, absolute := root.Lstat(string(filepath.Separator))
-		if !errors.As(absolute, &refusal) || errors.Is(refusal.Err, fs.ErrClosed) {
+		refusal, ok := errors.AsType[*fs.PathError](absolute)
+		if !ok || errors.Is(refusal.Err, fs.ErrClosed) {
 			return false
 		}
 		sentinel := refusal.Err
@@ -1192,18 +1197,6 @@ func (p *procPins) borrow(key string) *procSnapshot {
 		return raw.(*procSlot).borrow() //nolint:forcetypeassert // slots stores only *procSlot
 	}
 	return nil
-}
-
-func (p *procPins) Clear() {
-	p.slots.Range(func(_, raw any) bool {
-		slot := raw.(*procSlot) //nolint:forcetypeassert // slots stores only *procSlot
-		slot.mu.Lock()
-		old := slot.current
-		slot.current = nil
-		slot.mu.Unlock()
-		old.release()
-		return true
-	})
 }
 
 var noBorrowedPins = map[string]*pinnedLink{}

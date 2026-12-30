@@ -1789,7 +1789,7 @@ func TestFolderOfAContainerThatEndsAsTheServerStartsIsNotTakenFromThisOne(t *tes
 		for range 16 {
 			servers.Go(func() {
 				for {
-					keptLinks.Clear()
+					keptLinks.clear()
 					root, _, release, err := evalSetting(path, true)
 					release()
 					if err == nil && root == served {
@@ -2846,7 +2846,7 @@ func TestOpenPrivatePathSettingsSwapRejectsPipeWithoutBlocking(t *testing.T) {
 }
 
 func TestCustomNotFoundPageInServedProcRoot(t *testing.T) {
-	t.Cleanup(keptLinks.Clear)
+	t.Cleanup(keptLinks.clear)
 
 	container := t.TempDir()
 	writeFiles(t, container, map[string]string{
@@ -2911,7 +2911,7 @@ func TestCustomNotFoundPageInServedProcRoot(t *testing.T) {
 		}
 		defer otherSnap.release()
 		keptLinks.slot(pagePath).replace(nil, map[string]*pinnedLink{proc1: otherSnap.links[proc3]})
-		t.Cleanup(keptLinks.Clear)
+		t.Cleanup(keptLinks.clear)
 
 		s := &Server{
 			Path:               proc1,
