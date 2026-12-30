@@ -91,6 +91,7 @@ func (e *Engine) Middleware(logger io.Writer) func(http.Handler) http.Handler {
 	}
 }
 
+// ErrNoMatchingRule is returned when no redirect rule matches the request URI.
 var ErrNoMatchingRule = errors.New("no matching rule")
 
 // DereferenceDestination returns the destination URL and status code for a given request URI
@@ -102,15 +103,12 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 	}
 
 	for _, rule := range e.Rules {
-		// Copy of request query parameters to avoid modifying the original
-		requestQueryParams := u.RawQuery
-
-		params, ok := rule.Match(u.Path, requestQueryParams)
+		params, ok := rule.Match(u.Path, u.RawQuery)
 		if !ok {
 			continue
 		}
 
-		destination := rule.buildDestination(params, requestQueryParams)
+		destination := rule.buildDestination(params, u.RawQuery)
 		if !e.keepTokenOnSite {
 			return destination, rule.StatusCode, nil
 		}
@@ -119,7 +117,7 @@ func (e *Engine) DereferenceDestination(requestURI string, tokens *middlewares.T
 			return middlewares.KeepOnSite(followed), rule.StatusCode, nil
 		}
 
-		return rule.destinationWithoutTokens(params, requestQueryParams, tokens), rule.StatusCode, nil
+		return rule.destinationWithoutTokens(params, u.RawQuery, tokens), rule.StatusCode, nil
 	}
 	return "", 0, ErrNoMatchingRule
 }
@@ -167,6 +165,10 @@ func withholdTokens(params map[string]string, tokens *middlewares.Tokens) {
 }
 
 func queryWithoutTokens(rawQuery string, tokens *middlewares.Tokens) string {
+	if rawQuery == "" {
+		return ""
+	}
+
 	var kept []string
 	for pair := range strings.SplitSeq(rawQuery, "&") {
 		if middlewares.IsTokenParam(pair) || holdsToken(pair, tokens) {
@@ -188,7 +190,9 @@ func holdsToken(pair string, tokens *middlewares.Tokens) bool {
 func asSent(pair string) string {
 	var text strings.Builder
 	for _, param := range parseQueryParamsPreserveOrder(pair) {
-		text.WriteString(param.Key + "=" + param.Value)
+		text.WriteString(param.Key)
+		text.WriteByte('=')
+		text.WriteString(param.Value)
 	}
 
 	return text.String()
@@ -319,12 +323,11 @@ func (rule *RedirectRule) Match(requestPath, requestRawQuery string) (map[string
 		return nil, false
 	}
 
-	// Parse request query parameters
-	requestQueryParams, _ := url.ParseQuery(requestRawQuery)
-
-	// Match query parameters
-	if !queryParamsMatch(rule.FromParams, requestQueryParams, params) {
-		return nil, false
+	if len(rule.FromParams) > 0 {
+		requestQueryParams, _ := url.ParseQuery(requestRawQuery)
+		if !queryParamsMatch(rule.FromParams, requestQueryParams, params) {
+			return nil, false
+		}
 	}
 
 	return params, rule.keepsSite(params)
@@ -340,7 +343,7 @@ var (
 )
 
 func (rule *RedirectRule) keepsSite(params map[string]string) bool {
-	if rule.staysOnSite() {
+	if len(params) == 0 || rule.staysOnSite() {
 		return true
 	}
 
@@ -485,6 +488,10 @@ type placeholder struct{ text, value string }
 
 // Sorted longest first so ":idx" matches before its prefix ":id".
 func placeholders(params map[string]string) []placeholder {
+	if len(params) == 0 {
+		return nil
+	}
+
 	found := make([]placeholder, 0, len(params)+1)
 	for name, value := range params {
 		found = append(found, placeholder{":" + name, value})
@@ -499,6 +506,10 @@ func placeholders(params map[string]string) []placeholder {
 
 // Single-pass replacement ensures expanded values are not expanded again.
 func fillIn(text string, found []placeholder, encode func(string) string) string {
+	if len(found) == 0 {
+		return text
+	}
+
 	pairs := make([]string, 0, 2*len(found))
 	for _, p := range found {
 		pairs = append(pairs, p.text, encode(p.value))
@@ -514,6 +525,10 @@ func asCaptured(value string) string { return value }
 
 // A leading placeholder stays unencoded so a rule like ":url/:n" can expand a full URL.
 func (rule *RedirectRule) destinationWith(params map[string]string, inPath, inQuery func(string) string) string {
+	if len(params) == 0 {
+		return rule.To
+	}
+
 	found := placeholders(params)
 	path, query, hasQuery := strings.Cut(rule.To, "?")
 

@@ -110,22 +110,30 @@ func mustCompress(wrap func(http.Handler) http.HandlerFunc, err error) func(http
 }
 
 func compressionFor(r *http.Request) string {
-	answer := headerRecorder{}
-	compressHeaders(compressible)(answer, asGet(r))
+	answer := make(headerRecorder, 4)
+	probeCompression(answer, asGet(r))
 	return http.Header(answer).Get("Content-Encoding")
 }
 
 // gzhttp skips HEAD requests and omits their compression headers.
 func asGet(r *http.Request) *http.Request {
+	if r.Method == http.MethodGet {
+		return r
+	}
 	get := r.WithContext(r.Context())
 	get.Method = http.MethodGet
 	return get
 }
 
-var compressible = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/plain")
-	w.Write(make([]byte, gzhttp.DefaultMinSize))
-})
+var (
+	compressiblePayload = make([]byte, gzhttp.DefaultMinSize)
+	placeholderByte     = []byte{0}
+
+	probeCompression = compressHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(compressiblePayload) // probe writes go to headerRecorder/discarder, which return nil
+	}))
+)
 
 type headerRecorder http.Header
 
@@ -212,7 +220,7 @@ func (w *headWriter) finish() {
 	if !hadType {
 		h["Content-Type"] = nil
 	}
-	_, _ = w.ResponseWriter.Write([]byte{0})
+	_, _ = w.ResponseWriter.Write(placeholderByte)
 	if !hadType {
 		delete(h, "Content-Type")
 	}
@@ -343,11 +351,6 @@ func reset(w http.ResponseWriter) {
 		tcp.SetLinger(0)
 	}
 	conn.Close()
-}
-
-//nolint:ireturn // http.ResponseController looks for this method
-func (lrw *logResponseWriter) Unwrap() http.ResponseWriter {
-	return lrw.rw
 }
 
 type notModifiedWriter struct {

@@ -7,16 +7,14 @@ import (
 
 var indexes = [...]string{"index.html", "index.htm"}
 
-// RedirectIndexes is a middleware that redirects requests for a directory
-// if the URL ends in a known index file back to the root of it, avoiding the
-// need for longer urls.
-
+// RedirectIndexes redirects requests whose path ends in a known index file
+// back to their directory path using statusCode.
 func RedirectIndexes(statusCode int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			for _, index := range indexes {
-				if strings.HasSuffix(r.URL.Path, index) {
-					target := KeepOnSite(strings.TrimSuffix(r.URL.Path, index))
+				if prefix, ok := strings.CutSuffix(r.URL.Path, index); ok {
+					target := KeepOnSite(prefix)
 					http.Redirect(w, r, target, statusCode) //nolint:gosec // target is the request path kept on this site, so it is always same-origin
 					return
 				}

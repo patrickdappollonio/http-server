@@ -48,11 +48,37 @@ func (w *privateCacheWriter) Write(p []byte) (int, error) {
 // when the request or the destination carries a JWT token.
 func NoStoreTokenRedirects(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hasToken := strings.TrimSpace(bearerToken(r)) != ""
+		if !hasToken {
+			if r.URL.Opaque != "" {
+				hasToken = hasTokenQueryParam(r.URL.RequestURI())
+			} else {
+				hasToken = hasTokenParam(r.URL.RawQuery)
+			}
+		}
+
 		next.ServeHTTP(&tokenRedirectWriter{
 			ResponseWriter: w,
-			requestToken:   strings.TrimSpace(bearerToken(r)) != "" || len(tokenParamSpans(r.URL.RequestURI())) > 0,
+			requestToken:   hasToken,
 		}, r)
 	})
+}
+
+func hasTokenQueryParam(rawURL string) bool {
+	_, rawQuery, hasQuery := strings.Cut(rawURL, "?")
+	return hasQuery && hasTokenParam(rawQuery)
+}
+
+func hasTokenParam(rawQuery string) bool {
+	if rawQuery == "" {
+		return false
+	}
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		if _, value, _ := strings.Cut(pair, "="); value != "" && IsTokenParam(pair) {
+			return true
+		}
+	}
+	return false
 }
 
 type tokenRedirectWriter struct {
@@ -62,7 +88,7 @@ type tokenRedirectWriter struct {
 
 func (w *tokenRedirectWriter) WriteHeader(statusCode int) {
 	location := w.Header().Get("Location")
-	if location != "" && (w.requestToken || len(tokenParamSpans(location)) > 0) {
+	if location != "" && (w.requestToken || hasTokenQueryParam(location)) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 

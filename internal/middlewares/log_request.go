@@ -60,26 +60,52 @@ func (lrw *logResponseWriter) WriteHeader(statusCode int) {
 	lrw.rw.WriteHeader(statusCode)
 }
 
+//nolint:ireturn // http.ResponseController looks for this method
+func (lrw *logResponseWriter) Unwrap() http.ResponseWriter {
+	return lrw.rw
+}
+
 // EscapeLogText escapes invalid UTF-8 bytes and invisible characters (e.g. \n,
 // \u202e, \xff), leaving spaces, visible characters, and backslashes unchanged.
 func EscapeLogText(text string) string {
-	var b strings.Builder
-	for i := 0; i < len(text); {
-		r, size := utf8.DecodeRuneInString(text[i:])
+	const hexDigits = "0123456789abcdef"
 
+	var b strings.Builder
+	written := 0
+	for i := 0; i < len(text); {
+		if c := text[i]; c >= 0x20 && c <= 0x7e {
+			i++
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(text[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			fmt.Fprintf(&b, `\x%02x`, text[i])
+			if b.Len() == 0 {
+				b.Grow(len(text) + 3)
+			}
+			b.WriteString(text[written:i])
+			b.WriteString(`\x`)
+			b.WriteByte(hexDigits[text[i]>>4])
+			b.WriteByte(hexDigits[text[i]&0x0f])
+			written = i + 1
 		case isInvisible(r):
+			if b.Len() == 0 {
+				b.Grow(len(text) + 5)
+			}
+			b.WriteString(text[written:i])
 			quoted := strconv.QuoteRuneToASCII(r)
 			b.WriteString(quoted[1 : len(quoted)-1])
-		default:
-			b.WriteRune(r)
+			written = i + size
 		}
 
 		i += size
 	}
 
+	if written == 0 {
+		return text
+	}
+	b.WriteString(text[written:])
 	return b.String()
 }
 

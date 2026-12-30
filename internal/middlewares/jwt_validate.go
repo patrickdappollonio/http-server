@@ -12,12 +12,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-func signMethod(signingKey []byte) func(*jwt.Token) (interface{}, error) {
-	return func(token *jwt.Token) (interface{}, error) {
-		// Validate the signing method
+func signMethod(signingKey []byte) func(*jwt.Token) (any, error) {
+	return func(token *jwt.Token) (any, error) {
 		hm, ok := token.Method.(*jwt.SigningMethodHMAC)
 		if !ok || hm.Hash != jwt.SigningMethodHS256.Hash {
-			// This error will be caught by the err check below
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 
@@ -35,33 +33,39 @@ var lineBreaks = strings.NewReplacer("\r", "", "\n", "")
 // RequestTokens returns signed-JWT-shaped values from r's Authorization header
 // and token query parameters, each as sent and with line breaks stripped.
 func RequestTokens(r *http.Request) *Tokens {
-	candidates := []string{authorizationToken(r)}
-
-	// r.URL.Query reads nothing from a query with more parameters than its limit.
-	for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
-		if !IsTokenParam(pair) {
-			continue
-		}
-
-		_, value, _ := strings.Cut(pair, "=")
-		if value, err := url.QueryUnescape(value); err == nil {
-			candidates = append(candidates, value)
-		}
+	tokens := &Tokens{}
+	if auth := authorizationToken(r); auth != "" {
+		tokens.values = appendToken(tokens.values, auth)
 	}
 
-	tokens := &Tokens{}
-	for _, token := range candidates {
-		if token = strings.TrimSpace(token); !hasTokenShape(token) {
-			continue
-		}
+	if r.URL.RawQuery != "" {
+		// r.URL.Query reads nothing from a query with more parameters than its limit.
+		for pair := range strings.SplitSeq(r.URL.RawQuery, "&") {
+			if !IsTokenParam(pair) {
+				continue
+			}
 
-		tokens.values = append(tokens.values, token)
-		if whole := lineBreaks.Replace(token); whole != token {
-			tokens.values = append(tokens.values, whole)
+			_, value, _ := strings.Cut(pair, "=")
+			if value, err := url.QueryUnescape(value); err == nil {
+				tokens.values = appendToken(tokens.values, value)
+			}
 		}
 	}
 
 	return tokens
+}
+
+func appendToken(values []string, raw string) []string {
+	token := strings.TrimSpace(raw)
+	if !hasTokenShape(token) {
+		return values
+	}
+
+	values = append(values, token)
+	if whole := lineBreaks.Replace(token); whole != token {
+		values = append(values, whole)
+	}
+	return values
 }
 
 func hasTokenShape(value string) bool {
@@ -123,7 +127,9 @@ func IsTokenParam(pair string) bool {
 
 // ValidateJWTHS256 validates an HS256 JWT passed in the Authorization header
 // or the "token" query parameter.
-func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFunction func(string), jwtSigningKey string, validateTimedJWT bool) func(http.Handler) http.Handler {
+func ValidateJWTHS256(warnFunctionf func(string, ...any), loggedInFunction func(string), jwtSigningKey string, validateTimedJWT bool) func(http.Handler) http.Handler {
+	keyFunc := signMethod([]byte(jwtSigningKey))
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var claims jwt.MapClaims
@@ -139,8 +145,7 @@ func ValidateJWTHS256(warnFunctionf func(string, ...interface{}), loggedInFuncti
 
 			urlPath := RequestTokens(r).HideInPath(r.URL.Path)
 
-			// Check for errors during parsing (includes signature validation errors and method mismatch errors)
-			tkn, err := jwt.ParseWithClaims(token, &claims, signMethod([]byte(jwtSigningKey)))
+			tkn, err := jwt.ParseWithClaims(token, &claims, keyFunc)
 			if err != nil {
 				warnFunctionf("error parsing token for URL %q: %s", urlPath, err.Error())
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -190,11 +195,11 @@ func validateTimedClaims(claims jwt.MapClaims, urlPath string) string {
 		return fmt.Sprintf("JWT token validation failed: token expired for url: %s", urlPath)
 	}
 
-	iss, err := claims.GetIssuedAt()
-	if msg := requireNumericDateClaim(claims, "iat", iss, err, urlPath); msg != "" {
+	iat, err := claims.GetIssuedAt()
+	if msg := requireNumericDateClaim(claims, "iat", iat, err, urlPath); msg != "" {
 		return msg
 	}
-	if now.Before(iss.Time) {
+	if now.Before(iat.Time) {
 		return fmt.Sprintf("JWT token validation failed: token issued in the future for url: %s", urlPath)
 	}
 
