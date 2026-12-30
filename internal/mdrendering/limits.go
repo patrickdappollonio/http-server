@@ -109,19 +109,17 @@ func Convert(source []byte, limits Limits, options ...goldmark.Option) (page []b
 	return w.Bytes(), err //nolint:wrapcheck // callers name the file
 }
 
-// overLimit is the panic that ends a conversion, and says which limit it is over.
 type overLimit string
 
-// overTime is the panic that ends a conversion that takes too long.
 type overTime struct{}
 
 // meter stops a conversion that goes over a limit. The parser uses it as its
 // context, so it sees every block that opens and every line.
 type meter struct {
 	parser.Context
-	late    *atomic.Bool // whether the time is up
-	reader  text.Reader  // of the blocks
-	line    int          // the last one counted
+	late    *atomic.Bool
+	reader  text.Reader
+	line    int // the last one counted
 	limits  Limits
 	left    Limits
 	escapes int // escaped pipes in all tables
@@ -133,8 +131,7 @@ func (m *meter) checkTime() {
 	}
 }
 
-// Get implements parser.Context. The parser calls it for each bracket, and
-// text full of brackets is what takes it the longest.
+// Get checks time on each bracket, where goldmark spends the most work.
 //
 //nolint:ireturn // parser.Context has this signature
 func (m *meter) Get(key parser.ContextKey) any {
@@ -157,8 +154,6 @@ func (m *meter) Parse(ast.Node, text.Reader, parser.Context) ast.Node {
 	return nil
 }
 
-// Set implements parser.Context. The parser keeps the references to footnotes
-// it has found so far here.
 func (m *meter) Set(key parser.ContextKey, value any) {
 	if references, ok := value.([]*extensionast.FootnoteLink); ok && len(references) > maxFootnoteReferences {
 		panic(overLimit(fmt.Sprintf("it has more than %d references to footnotes", maxFootnoteReferences)))
@@ -212,7 +207,6 @@ func (m *meter) RemoveDelimiter(d *parser.Delimiter) {
 	m.Context.RemoveDelimiter(d)
 }
 
-// timedProcessor checks the time whenever two marks of emphasis are compared.
 type timedProcessor struct {
 	parser.DelimiterProcessor
 	meter *meter
@@ -223,7 +217,6 @@ func (p timedProcessor) CanOpenCloser(opener, closer *parser.Delimiter) bool {
 	return p.DelimiterProcessor.CanOpenCloser(opener, closer)
 }
 
-// SetOpenedBlocks implements parser.Context.
 func (m *meter) SetOpenedBlocks(blocks []parser.Block) {
 	m.Context.SetOpenedBlocks(blocks)
 
@@ -301,7 +294,6 @@ func (m *meter) Transform(paragraph *ast.Paragraph, reader text.Reader, _ parser
 	}
 }
 
-// meteredWriter stops a conversion that writes more than its limit.
 type meteredWriter struct {
 	*bufio.Writer
 	meter *meter

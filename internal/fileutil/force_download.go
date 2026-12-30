@@ -7,10 +7,8 @@ import (
 	"strings"
 )
 
-// ShouldForceDownload checks if a file should be force-downloaded based on its extension.
-// It first checks if the file is in the skip list, whose entries must be equal to filename,
-// and if not, checks if it should be force-downloaded based on the filename or extension.
-// The second check is case-insensitive and also matches exact filenames (e.g., "Dockerfile").
+// ShouldForceDownload reports whether filename matches forceExtensions (case-insensitively,
+// by full path, base name, or extension) and is not equal to any entry in skipFiles.
 func ShouldForceDownload(filename string, forceExtensions, skipFiles []string) bool {
 	// Early return: if no force extensions are provided, nothing to force download
 	if len(forceExtensions) == 0 {

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Prints the shared image tags that releasing TAG may move, one per line:
-# "latest" when TAG is the highest stable version in the repository, and the
-# major tag (for example "v2") when TAG is the highest stable version of its
-# major. Pre-releases never move either.
+# Prints "latest" and/or the major tag ("vN") when TAG is the highest stable
+# vX.Y.Z release overall or in its major; pre-releases move neither.
 set -euo pipefail
 
 tag="${1:?usage: release-tags.sh TAG}"
