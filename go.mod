@@ -13,7 +13,7 @@ require (
 	github.com/yuin/goldmark v1.8.8
 	go.abhg.dev/goldmark/mermaid v0.6.0
 	go.uber.org/automaxprocs v1.6.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.51.0
 	oneyaml.dev/go v1.0.1
 )
 
